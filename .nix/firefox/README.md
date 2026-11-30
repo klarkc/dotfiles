@@ -828,3 +828,42 @@ compares actual GM journal digests for the original proof and all peers,
 checks one bounded delivery, and requires a distinct new Git pair before
 recurrence. Real old-document retirement, live native state and exact-source
 independent QA remain separate operational gates.
+
+### Quarantined unresolved REVIEW rollover (preactivation candidate)
+
+A virtualized old conversation does not prove the complete ordered history.
+Do not infer a latest or unique historical receipt from the mounted DOM.
+The Coordinator recurrent-terminal REVIEW and BusinessManager interrupted
+pre-click cancellation have a distinct, deliberately narrow successor
+migration. The original browser attempt stays UNKNOWN and must never be
+replayed. A terminal Git pair is not proof of provider effects or of the old
+browser receipt. The operator must independently verify the original incident,
+retire all old documents/leases, and verify the new same-account/project/model
+bootstrap, the exact source and independent QA. A confirmation alone is not
+that evidence.
+
+With all roles paused remotely, the old local role stopped, a distinct
+successor binding and unreviewed config, use **Quarantine old REVIEW and
+migrate binding (no send)**. It requires the exact original supervised
+journal and independent pinned Git pair, and the independently read latest OWN
+pair. The Coordinator path accepts only the original terminal-unverified
+REVIEW correlated to a latest WAITING Git pair. The BusinessManager path
+requires the original final-policy REVIEW and the exact persisted
+DRAFT_CLEAR_PENDING intent with its prior OWN Git proof; neither path claims
+to reconcile or clear the old receipt/draft. No old document is examined for
+complete history. The full previous envelope and supervised journal are
+retained in the private witnessed migration record, including the original
+pending cancellation. No peer journal, GATE, SUPERVISED, remote policy,
+composer or send is modified. An interrupted migration may finalize only the
+identical witnessed transaction.
+
+The successor is paused with the old REVIEW nested under historyMigration
+and explicit UNKNOWN_NO_REPLAY disposition. A separate bounded GO must verify
+the two historical Git pairs and reserve one distinct attempt. The original
+SUPERVISED journal must never be overwritten by a new supervised arm, including
+a race at delivery. Only a verified terminal for the new bounded delivery and
+a separate independently verified new Git pair can permit ordinary recurrence
+under a distinct GO. A pending/denied reservation is not permission to retry.
+Provider effects remain subject to the canonical agent reconciliation contract.
+All legacy gates remain OFF. This is source and disposable-fixture evidence
+only, not authorization to install, migrate or arm an actual role.

@@ -140,15 +140,83 @@ export function makeOperationalRuntime({
 				});
 		});
 	};
-	// Only this PM historical rollover is supported. The original route,
-	// STATE and SUPERVISED record remain private and immutable evidence.
+	// Historical rollovers preserve the exact old route, state and supervised
+	// journal. Quarantine is distinct from historical receipt reconciliation:
+	// no inference about unmounted turns, actor attribution or provider effects.
+	const quarantineRole = ["coordinator", "businessmanager"].includes(agent);
+	const retainSupervised = agent === "platformmanager" || quarantineRole;
+	const quarantineRecord = (record, latest) => {
+		const state = record?.previous?.state;
+		const q = record?.quarantine;
+		if (
+			!quarantineRole ||
+			state?.phase !== PHASES.REVIEW ||
+			!validAttempt(state.attemptId) ||
+			!same(q, {
+				disposition: "UNKNOWN_NO_REPLAY",
+				attemptId: state.attemptId,
+				providerEffectsVerified: false,
+			}) ||
+			!latest ||
+			latest.providerEffectsVerified !== false
+		)
+			return false;
+		const reason =
+			"Reconcile exact attempt " + state.attemptId + " before any retry (";
+		if (agent === "coordinator")
+			return (
+				state.pendingReason === reason + "Terminal reply unverified)" &&
+				!Object.hasOwn(state, "preclickReviews") &&
+				latest.attemptId === state.attemptId &&
+				latest.terminalStatus === "WAITING"
+			);
+		const { preclickReviews, ...original } = state;
+		if (
+			state.pendingReason !== reason + "Final Git policy not proven)" ||
+			!Array.isArray(preclickReviews) ||
+			preclickReviews.length < 1 ||
+			preclickReviews.length > 64 ||
+			latest.attemptId === state.attemptId ||
+			preclickReviews
+				.slice(0, -1)
+				.some((r) => r?.phase !== "CANCELLED_BEFORE_CLICK")
+		)
+			return false;
+		const pending = preclickReviews.at(-1);
+		return (
+			pending?.method ===
+				"EXACT_PRECLICK_REASON_DRAFT_AND_PRIOR_OWN_GIT_PAIR" &&
+			pending.phase === "DRAFT_CLEAR_PENDING" &&
+			same(pending.previousState, original) &&
+			same(pending.query, latestQuery(latest)) &&
+			sameProof(pending.priorGitProof, latest) &&
+			preclickReviews
+				.slice(0, -1)
+				.every((r) => r?.previousState?.attemptId !== state.attemptId)
+		);
+	};
+	const pausedHistoryState = (record) => {
+		const old = record.previous.state;
+		if (!record.quarantine) return old;
+		// The complete old REVIEW (including any pending cancellation) remains
+		// in previous.state; the new binding has no live copy of that attempt.
+		const { preclickReviews: _retired, ...rest } = old;
+		return {
+			...rest,
+			phase: PHASES.PAUSED,
+			attemptId: null,
+			nextEligibleAt: null,
+			pendingReason:
+				"Prior REVIEW quarantined UNKNOWN; no replay; separate bounded GO required",
+		};
+	};
 	const historicalRecord = (record, journal, config) => {
 		const old = record?.previous;
 		const state = old?.state;
 		const proof = sanitizePulseProof(journal?.gitProof);
 		const latest = sanitizePulseProof(record?.latestProof);
 		return (
-			agent === "platformmanager" &&
+			(agent === "platformmanager" || quarantineRole) &&
 			record?.version === 1 &&
 			["PREPARED", "COMMITTED"].includes(record.phase) &&
 			record.targetPath === path &&
@@ -159,12 +227,15 @@ export function makeOperationalRuntime({
 			!config.bindings.some((item) => item.path === old.path) &&
 			Object.keys(old).sort().join(",") === "path,state" &&
 			validState(state, agent) &&
-			state.phase === PHASES.PAUSED &&
+			(agent === "platformmanager"
+				? state.phase === PHASES.PAUSED && !Object.hasOwn(record, "quarantine")
+				: quarantineRecord(record, latest)) &&
 			state.cycle > 1 &&
 			opValidTime(state.lastReplyAt) &&
 			state.lastReplyAt <= clock() &&
 			!Object.hasOwn(state, "historyMigration") &&
-			(!Object.hasOwn(state, "preclickReviews") ||
+			(quarantineRole ||
+				!Object.hasOwn(state, "preclickReviews") ||
 				(Array.isArray(state.preclickReviews) &&
 					state.preclickReviews.every(
 						(r) => r?.phase === "CANCELLED_BEFORE_CLICK",
@@ -193,8 +264,10 @@ export function makeOperationalRuntime({
 		if (!historicalRecord(h, journal, config) || h.phase !== "COMMITTED")
 			return false;
 		const { historyMigration, ...rest } = state;
-		const old = h.previous.state,
+		const old = pausedHistoryState(h),
 			b = h.bounded;
+		if (h.quarantine && state.attemptId === h.quarantine.attemptId)
+			return false;
 		if (b === null) return same(rest, old);
 		const preserved = (value) =>
 			Object.fromEntries(
@@ -216,6 +289,7 @@ export function makeOperationalRuntime({
 			!validAttempt(b.attemptId) ||
 			b.attemptId === journal.attemptId ||
 			b.attemptId === h.latestProof.attemptId ||
+			b.attemptId === h.quarantine?.attemptId ||
 			!/^[0-9a-f]{40}$/.test(b.baselineMain ?? "") ||
 			!["RESERVED", "REPLY_TERMINAL"].includes(b.phase) ||
 			state.cycle < old.cycle ||
@@ -248,7 +322,7 @@ export function makeOperationalRuntime({
 		if (!envelope) return null;
 		if (envelope.path !== path || !validState(envelope.state, agent))
 			throw new Error("Prior role binding requires manual reconciliation");
-		if (agent === "platformmanager") {
+		if (retainSupervised) {
 			const journal = await read("SUPERVISED");
 			const hasHistory = Object.hasOwn(envelope.state, "historyMigration");
 			if (
@@ -438,6 +512,8 @@ export function makeOperationalRuntime({
 						throw new Error("Bounded reservation not proven");
 				}
 				if (l.mode === "supervised") {
+					if (retainSupervised && (await read("SUPERVISED")) !== null)
+						throw new Error("Original supervised journal must be preserved");
 					// Persist the exact final Git baseline before crossing the click
 					// boundary. A restart or uncertain send cannot manufacture proof.
 					await writeChecked("SUPERVISED", {
@@ -495,7 +571,7 @@ export function makeOperationalRuntime({
 		if (!binding(cfg)) return false;
 		const previous = await read("STATE");
 		if (
-			agent === "platformmanager" &&
+			retainSupervised &&
 			previous &&
 			(previous.path !== path ||
 				Object.hasOwn(previous.state ?? {}, "historyMigration"))
@@ -625,9 +701,9 @@ export function makeOperationalRuntime({
 		const initial = await readState();
 		const h = initial?.historyMigration;
 		if (
-			agent === "platformmanager" &&
+			retainSupervised &&
 			mode === "supervised" &&
-			(await read("SUPERVISED"))
+			(await read("SUPERVISED")) !== null
 		)
 			return false;
 		if (h && !locallyStopped(before)) return false;
@@ -672,6 +748,8 @@ export function makeOperationalRuntime({
 				return false;
 			let state = await readState();
 			if (!state || (h && !same(initial, state))) return false;
+			if (!proofMode && retainSupervised && (await read("SUPERVISED")) !== null)
+				return false;
 			if (proofMode) {
 				if (
 					!same(await read("SUPERVISED"), journal) ||
@@ -708,7 +786,13 @@ export function makeOperationalRuntime({
 			if (h) {
 				if (mode === "bounded") {
 					boundedAttemptId = "cqop-" + randomId();
-					if (!validAttempt(boundedAttemptId)) return false;
+					if (
+						!validAttempt(boundedAttemptId) ||
+						boundedAttemptId === h.quarantine?.attemptId ||
+						boundedAttemptId === h.latestProof.attemptId ||
+						boundedAttemptId === journal.attemptId
+					)
+						return false;
 					const baselineMain = evidence.value.heads.main;
 					historySpec = { ...historySpec, baselineMain };
 					state = {
@@ -1134,8 +1218,16 @@ export function makeOperationalRuntime({
 	}
 
 	async function migrateHistoricalBinding(attestation, requestedLatest) {
+		if (agent !== "platformmanager") return false;
+		return migrateHistory(attestation, requestedLatest, false);
+	}
+	async function migrateQuarantinedBinding(attestation, requestedLatest) {
+		if (!quarantineRole || attestation?.preserveUnknownNoReplay !== true)
+			return false;
+		return migrateHistory(attestation, requestedLatest, true);
+	}
+	async function migrateHistory(attestation, requestedLatest, quarantine) {
 		if (
-			agent !== "platformmanager" ||
 			!recoveryAttested(attestation) ||
 			attestation.oldDocumentsRetired !== true ||
 			!validatePulseQuery(requestedLatest) ||
@@ -1174,6 +1266,15 @@ export function makeOperationalRuntime({
 					journal,
 					latestProof: latest,
 					bounded: null,
+					...(quarantine
+						? {
+								quarantine: {
+									disposition: "UNKNOWN_NO_REPLAY",
+									attemptId: previous.state.attemptId,
+									providerEffectsVerified: false,
+								},
+							}
+						: {}),
 				};
 				const validEvidence = () =>
 					validPausedPacket(primary, primaryQuery) &&
@@ -1185,6 +1286,7 @@ export function makeOperationalRuntime({
 					latest?.terminalCommit === requestedLatest.terminalCommit &&
 					sameProof(latest, record.latestProof);
 				if (
+					!!record.quarantine !== quarantine ||
 					!historicalRecord(record, journal, config) ||
 					record.bounded !== null ||
 					!validEvidence()
@@ -1203,7 +1305,7 @@ export function makeOperationalRuntime({
 				const committed = {
 					path,
 					state: {
-						...snapshot(previous.state),
+						...snapshot(pausedHistoryState(record)),
 						historyMigration: snapshot({ ...record, phase: "COMMITTED" }),
 					},
 				};
@@ -1308,6 +1410,10 @@ export function makeOperationalRuntime({
 			configured: !!binding(cfg),
 			bindingMigrationRequired,
 			historicalMigration: state?.historyMigration?.phase ?? null,
+			quarantinedAttemptId:
+				state?.historyMigration?.quarantine?.attemptId ?? null,
+			quarantineDisposition:
+				state?.historyMigration?.quarantine?.disposition ?? null,
 			historicalBindingVerified:
 				!bindingMigrationRequired &&
 				!!state?.historyMigration &&
@@ -1341,5 +1447,6 @@ export function makeOperationalRuntime({
 		reconcilePreclickReview,
 		migratePristineBinding,
 		migrateHistoricalBinding,
+		migrateQuarantinedBinding,
 	};
 }

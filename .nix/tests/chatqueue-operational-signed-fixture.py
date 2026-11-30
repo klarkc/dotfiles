@@ -116,6 +116,14 @@ def run(args):
         });
         window.alert("Synthetic PM successor configured; no send");
     });
+    fixtureButton("Prepare synthetic Coordinator quarantine successor",async()=>{
+        const cfg=await GM.getValue(OPERATIONAL_CONFIG_KEY,null);
+        if(!cfg||!cfg.reviewed||!cfg.bindings.some(b=>b.agent==="coordinator"&&b.path===location.pathname))return;
+        await GM.setValue(OPERATIONAL_CONFIG_KEY,{
+            ...cfg, reviewed:false, bindings:cfg.bindings.map(b=>b.agent==="coordinator"?{...b,path:"/g/example-project/c/example-coordinator-successor-two"}:b)
+        });
+        window.alert("Synthetic Coordinator quarantine successor configured; no send");
+    });
     fixtureButton("Digest synthetic journals",async()=>{
         const digests={};
         for(const role of ["coordinator","platformmanager","businessmanager","qualitymanager"])
@@ -343,6 +351,69 @@ def run(args):
         events = fixture.events(driver)
         assert events[2]["at"] - events[1]["at"] >= fixture.COOLDOWN
         print("PASS: signed missing-proof refusal, distinct recurrence, cooldown, acknowledged Pause", flush=True)
+
+        # Generate a recurrent timeout in the disposable signed host, then
+        # retire the original document and migrate the real GM REVIEW.
+        role = "coordinator"
+        driver.switch_to.window(tabs[role])
+        driver.execute_script("localStorage.setItem('CQOP_DELAY:coordinator','20000')")
+        arm("recurrence")
+        wait(lambda _: count("send") == 3)
+        s = wait_status(lambda s: s["phase"] == "REVIEW" and s["stopped"], 30)
+        unknown = s["attemptId"]
+        original_cycle = s["cycle"]
+        assert s["pendingReason"].endswith("(Terminal reply unverified)")
+        wait(lambda _: count("reply") == 3)
+        latest = fixture.supply_history_proof(role, unknown, "prior")
+        original_supervised = s["supervisedAttemptId"]
+        driver.execute_script("localStorage.removeItem('CQOP_DELAY:coordinator')")
+        button("Digest synthetic journals").click()
+        before = json.loads(accept_alert())
+        button("Prepare synthetic Coordinator quarantine successor").click()
+        assert "Synthetic Coordinator quarantine successor configured" in accept_alert()
+        with fixture.MUTEX:
+            saved_pauses = set(fixture.PAUSED_ROLES)
+            fixture.PAUSED_ROLES.update(fixture.ROLES)
+        driver.get(origin + "/g/example-project/c/example-coordinator-successor-two")
+        await_menus()
+        s = status()
+        assert s["bindingMigrationRequired"] and s["phase"] == "REVIEW" and s["attemptId"] == unknown
+        button("Quarantine old REVIEW").click()
+        assert "UNKNOWN" in accept_alert()
+        prompt = wait(EC.alert_is_present(), 20)
+        assert "Latest completed OWN invocation evidence" in prompt.text
+        prompt.send_keys(json.dumps(latest))
+        prompt.accept()
+        assert "Old REVIEW preserved UNKNOWN" in accept_alert()
+        s = status()
+        assert s["historicalBindingVerified"] and s["quarantinedAttemptId"] == unknown and s["quarantineDisposition"] == "UNKNOWN_NO_REPLAY"
+        assert s["phase"] == "PAUSED" and s["cycle"] == original_cycle and s["stopped"]
+        button("Digest synthetic journals").click()
+        after = json.loads(accept_alert())
+        assert all(after[k] == v for k, v in before.items() if k != "CQOP_V1:coordinator:STATE")
+        assert count("send") == 3
+        driver.refresh()
+        await_menus()
+        assert status()["quarantinedAttemptId"] == unknown
+        button("Review synthetic config").click()
+        await_menus()
+        with fixture.MUTEX:
+            fixture.PAUSED_ROLES.remove(role)
+        arm("recurrence")
+        assert "Arm refused" in accept_alert()
+        arm("bounded")
+        s = wait_status(lambda s: s["boundedStatus"] == "REPLY_TERMINAL" and s["stopped"], 30)
+        assert s["supervisedAttemptId"] == original_supervised and s["quarantinedAttemptId"] == unknown
+        assert s["boundedAttemptId"] != unknown and count("send") == 4
+        button("Digest synthetic journals").click()
+        bounded = json.loads(accept_alert())
+        assert all(bounded[k] == v for k, v in before.items() if k not in ("CQOP_V1:coordinator:STATE", "CQOP_V1:coordinator:GATE"))
+        time.sleep(fixture.COOLDOWN / 1000 + .3)
+        assert count("send") == 4
+        with fixture.MUTEX:
+            fixture.PAUSED_ROLES.clear()
+            fixture.PAUSED_ROLES.update(saved_pauses)
+        print("PASS: signed GM quarantine migration, retained original and peer digests, reload, bounded one distinct send", flush=True)
 
         role = "qualitymanager"
         driver.switch_to.window(tabs[role])

@@ -133,7 +133,7 @@ PAGE = """
 <button id="stop" type="button" data-testid="stop-button" style="display:none">Stop</button>
 <script>
 (() => {
- const role=location.pathname.split("/").at(-1).replace("example-","").replace("-successor","");
+ const role=location.pathname.split("/").at(-1).replace("example-","").replace(/-successor(?:-two)?$/,"");
  document.getElementById("marker").textContent=role.toUpperCase()+"_BOOTSTRAP_READY";
  const messages=document.getElementById("messages"),form=document.getElementById("composer"),box=form.querySelector("[contenteditable]"),stop=document.getElementById("stop");
  const send=document.createElement("button");send.type="button";send.dataset.testid="send-button";send.textContent="Send";
@@ -186,7 +186,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if urlparse(self.path).path not in [
             f"/g/example-project/c/example-{r}" for r in ROLES
-        ] + ["/g/example-project/c/example-coordinator-successor", "/g/example-project/c/example-platformmanager-successor"]:
+        ] + ["/g/example-project/c/example-coordinator-successor", "/g/example-project/c/example-coordinator-successor-two", "/g/example-project/c/example-platformmanager-successor", "/g/example-project/c/example-businessmanager-successor"]:
             self.send_error(404)
             return
         self.respond(200, PAGE.encode(), "text/html; charset=utf-8")
@@ -354,7 +354,7 @@ def boot(driver, bundle, role, config=None, expected_path=None):
         driver.execute_script("localStorage.setItem('CQOP_V1:CONFIG',JSON.stringify(arguments[0]))", config)
     driver.execute_script(SHIM, bundle)
     WebDriverWait(driver, 10).until(
-        lambda d: d.execute_script("return window.__opTest?.menus?.length===arguments[0]", 10 if role == "platformmanager" else 8) and stopped(d, role)
+        lambda d: d.execute_script("return window.__opTest?.menus?.length===arguments[0]", 8 if role == "qualitymanager" else 10) and stopped(d, role)
     )
 
 
@@ -702,6 +702,61 @@ def main():
             PAUSED_ROLES.clear()
             PAUSED_ROLES.update(saved_pauses)
         print("PASS: PM historical binding migration preserves prior journals, bounded one send, no recurrence until distinct new Git pair", flush=True)
+
+        # Exact recurrent REVIEW: the old terminal is deliberately late,
+        # then the old document is retired. No global history claim is made.
+        role = "coordinator"
+        driver.switch_to.window(tabs[role])
+        driver.execute_script("localStorage.setItem('CQOP_DELAY:coordinator','20000')")
+        menu(driver, "Arm recurrence")
+        WebDriverWait(driver, 15).until(lambda d: count(d, "send") == 3 and state(d, role)["phase"] == "AWAITING_REPLY")
+        WebDriverWait(driver, 25).until(lambda d: state(d, role)["phase"] == "REVIEW" and stopped(d, role))
+        original = driver.execute_script("return JSON.parse(localStorage.getItem('CQOP_V1:coordinator:STATE'))")
+        unknown = original["state"]["attemptId"]
+        assert original["state"]["pendingReason"].endswith("(Terminal reply unverified)")
+        WebDriverWait(driver, 15).until(lambda d: count(d, "reply") == 3)
+        latest = supply_history_proof(role, unknown, "prior")
+        journal = driver.execute_script("return localStorage.getItem('CQOP_V1:coordinator:SUPERVISED')")
+        protected = driver.execute_script("return Object.fromEntries(Object.entries(localStorage).filter(([k])=>k.startsWith('CQOP_V1:')&&!k.endsWith(':CONFIG')&&k!=='CQOP_V1:coordinator:STATE'))")
+        driver.execute_script("localStorage.removeItem('CQOP_DELAY:coordinator')")
+        successor = "/g/example-project/c/example-coordinator-successor-two"
+        cfg["reviewed"] = False
+        cfg["bindings"][0]["path"] = successor
+        with MUTEX:
+            saved_pauses = set(PAUSED_ROLES)
+            PAUSED_ROLES.update(ROLES)
+        driver.get(f"http://127.0.0.1:{port}" + successor)
+        boot(driver, bundle, role, cfg, expected_path=successor)
+        driver.execute_script("window.__opTest.prompt=JSON.stringify(arguments[0])", latest)
+        menu(driver, "Quarantine old REVIEW")
+        WebDriverWait(driver, 15).until(lambda d: d.execute_script("return window.__opTest.alerts.some(a=>a.includes('Old REVIEW preserved UNKNOWN'))"))
+        migrated = state(driver, role)
+        assert migrated["historyMigration"]["previous"] == original
+        assert migrated["historyMigration"]["quarantine"] == {"disposition": "UNKNOWN_NO_REPLAY", "attemptId": unknown, "providerEffectsVerified": False}
+        assert migrated["phase"] == "PAUSED" and migrated["attemptId"] is None
+        assert driver.execute_script("return Object.fromEntries(Object.entries(localStorage).filter(([k])=>k.startsWith('CQOP_V1:')&&!k.endsWith(':CONFIG')&&k!=='CQOP_V1:coordinator:STATE'))") == protected
+        assert count(driver, "send") == 3
+        driver.refresh()
+        boot(driver, bundle, role, expected_path=successor)
+        assert state(driver, role) == migrated
+        cfg["reviewed"] = True
+        driver.refresh()
+        boot(driver, bundle, role, cfg, expected_path=successor)
+        with MUTEX:
+            PAUSED_ROLES.remove(role)
+        menu(driver, "Arm recurrence")
+        WebDriverWait(driver, 8).until(lambda d: d.execute_script("return window.__opTest.alerts.some(a=>a.includes('Arm refused'))"))
+        menu(driver, "Arm bounded history")
+        WebDriverWait(driver, 22).until(lambda d: (state(d, role).get("historyMigration", {}).get("bounded") or {}).get("phase") == "REPLY_TERMINAL" and stopped(d, role))
+        assert count(driver, "send") == 4 and last_attempt(driver) != unknown
+        assert state(driver, role)["historyMigration"]["previous"] == original
+        assert driver.execute_script("return localStorage.getItem('CQOP_V1:coordinator:SUPERVISED')") == journal
+        time.sleep(COOLDOWN / 1000 + .3)
+        assert count(driver, "send") == 4
+        with MUTEX:
+            PAUSED_ROLES.clear()
+            PAUSED_ROLES.update(saved_pauses)
+        print("PASS: successor quarantines exact recurrent REVIEW UNKNOWN, preserves all journals, bounded one distinct send, no replay", flush=True)
 
         role = ROLES[2]
         driver.switch_to.window(tabs[role])

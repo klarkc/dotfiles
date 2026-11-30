@@ -1462,3 +1462,305 @@ test("PM historical migration refuses incomplete audit and cannot fall back to o
 		assert.equal(f.base.clicks.length, 0);
 	}
 });
+
+const quarantineAttest = { ...historyAttest, preserveUnknownNoReplay: true };
+async function quarantineFixture(agent) {
+	const old = fixture(agent);
+	await old.runtime.boot();
+	const first = {
+		attemptId: "cqop-" + randomUUID(),
+		baselineMain: blob,
+		terminalCommit: "3".repeat(40),
+	};
+	const latest = {
+		attemptId: "cqop-" + randomUUID(),
+		baselineMain: "5".repeat(40),
+		terminalCommit: "8".repeat(40),
+	};
+	const unknown =
+		agent === "coordinator" ? latest.attemptId : "cqop-" + randomUUID();
+	const proofFor = (id, q) => {
+		if (q.attemptId === first.attemptId) return syntheticProof(id, first);
+		if (q.attemptId === latest.attemptId)
+			return {
+				...syntheticProof(id, latest),
+				startedCommit: "6".repeat(40),
+				startedBlob: "7".repeat(40),
+				terminalBlob: "9".repeat(40),
+				runId: "latest-run",
+				operationId: "latest-op",
+				terminalStatus: agent === "coordinator" ? "WAITING" : "PROGRESS",
+			};
+		return null;
+	};
+	const original = {
+		...old.base.data.get(old.key("STATE")).state,
+		phase: "REVIEW",
+		cycle: 6,
+		lastReplyAt: 900,
+		attemptId: unknown,
+		pendingReason:
+			"Reconcile exact attempt " +
+			unknown +
+			" before any retry (" +
+			(agent === "coordinator"
+				? "Terminal reply unverified"
+				: "Final Git policy not proven") +
+			")",
+		preservedUnknown: { status: "UNKNOWN", attempt: unknown },
+	};
+	const previous = { path: old.path, state: { ...original } };
+	if (agent === "businessmanager")
+		previous.state.preclickReviews = [
+			{
+				method: "EXACT_PRECLICK_REASON_DRAFT_AND_PRIOR_OWN_GIT_PAIR",
+				phase: "DRAFT_CLEAR_PENDING",
+				previousState: original,
+				query: {
+					attemptId: latest.attemptId,
+					baselineMain: latest.baselineMain,
+				},
+				priorGitProof: proofFor(agent, latest),
+			},
+		];
+	const journal = {
+		phase: "REPLY_TERMINAL",
+		path: old.path,
+		promptBlob: oid,
+		cycle: 1,
+		attemptId: first.attemptId,
+		baselineMain: first.baselineMain,
+		lastReplyAt: 500,
+		gitProof: proofFor(agent, first),
+		opaqueOriginalEvidence: { preserve: true },
+	};
+	old.base.data.set(old.key("STATE"), structuredClone(previous));
+	old.base.data.set(old.key("SUPERVISED"), structuredClone(journal));
+	old.base.config.reviewed = false;
+	old.base.config.bindings.find((b) => b.agent === agent).path =
+		"/g/example-project/c/" + agent + "-successor";
+	Object.assign(old.base, {
+		allow: false,
+		pausedRecovery: true,
+		proofAllowed: true,
+		proofOverride: proofFor,
+		peersPaused: true,
+	});
+	const f = fixture(agent, old.base);
+	return {
+		f,
+		previous,
+		journal,
+		latest,
+		unknown,
+		proofFor,
+		gate: structuredClone(f.base.data.get(f.key("GATE"))),
+	};
+}
+test("quarantine rollover preserves original REVIEW and full supervised journal without old DOM proof", async () => {
+	for (const agent of ["coordinator", "businessmanager"]) {
+		const { f, previous, journal, latest, unknown, gate } =
+			await quarantineFixture(agent);
+		assert.equal(
+			await f.runtime.migrateHistoricalBinding(historyAttest, latest),
+			false,
+		);
+		assert.equal(
+			await f.runtime.migrateQuarantinedBinding(quarantineAttest, latest),
+			true,
+		);
+		const state = f.base.data.get(f.key("STATE")).state;
+		assert.equal(state.phase, "PAUSED");
+		assert.equal(state.attemptId, null);
+		assert.equal(state.cycle, previous.state.cycle);
+		assert.equal(state.lastReplyAt, previous.state.lastReplyAt);
+		assert.deepEqual(state.historyMigration.previous, previous);
+		assert.deepEqual(state.historyMigration.journal, journal);
+		assert.deepEqual(state.historyMigration.quarantine, {
+			disposition: "UNKNOWN_NO_REPLAY",
+			attemptId: unknown,
+			providerEffectsVerified: false,
+		});
+		assert.equal(state.preclickReviews, undefined);
+		assert.deepEqual(f.base.data.get(f.key("SUPERVISED")), journal);
+		assert.deepEqual(f.base.data.get(f.key("GATE")), gate);
+		assert.equal(f.base.clicks.length, 0);
+		assert.equal(f.base.timers.size, 0);
+		assert.equal(
+			await f.runtime.migrateQuarantinedBinding(quarantineAttest, latest),
+			true,
+		);
+		assert.deepEqual(f.base.data.get(f.key("STATE")).state, state);
+	}
+});
+test("quarantine rollover denies incomplete attestation, active peers, old binding, wrong latest proof or altered cancellation", async () => {
+	for (const mode of [
+		"attestation",
+		"peers",
+		"same-route",
+		"proof",
+		"wrong-pin",
+		"pending",
+		"reviewed",
+		"not-idle",
+		"reason",
+	]) {
+		const { f, journal, latest, previous } =
+			await quarantineFixture("businessmanager");
+		let a = quarantineAttest,
+			q = latest;
+		if (mode === "attestation") a = { ...a, preserveUnknownNoReplay: false };
+		if (mode === "peers") f.base.peersPaused = false;
+		if (mode === "same-route") f.base.data.get(f.key("STATE")).path = f.path;
+		if (mode === "proof") f.base.proofAllowed = false;
+		if (mode === "wrong-pin") q = { ...q, terminalCommit: "e".repeat(40) };
+		if (mode === "pending")
+			f.base.data.get(f.key("STATE")).state.preclickReviews[0].phase =
+				"CANCELLED_BEFORE_CLICK";
+		if (mode === "reviewed") f.base.config.reviewed = true;
+		if (mode === "not-idle") f.setReady(false);
+		if (mode === "reason")
+			f.base.data.get(f.key("STATE")).state.pendingReason += " changed";
+		const before = structuredClone(f.base.data.get(f.key("STATE")));
+		assert.equal(await f.runtime.migrateQuarantinedBinding(a, q), false, mode);
+		assert.deepEqual(f.base.data.get(f.key("STATE")), before, mode);
+		assert.deepEqual(f.base.data.get(f.key("SUPERVISED")), journal, mode);
+		assert.equal(f.base.clicks.length, 0, mode);
+	}
+});
+test("quarantine rollover interrupted write preserves REVIEW and finalizes only identical proof", async () => {
+	const { f, latest, journal, previous } =
+		await quarantineFixture("coordinator");
+	f.base.writeHook = async (key, v) => {
+		if (key === "STATE" && v.path === f.path)
+			throw Error("interrupted successor write");
+	};
+	await assert.rejects(
+		f.runtime.migrateQuarantinedBinding(quarantineAttest, latest),
+	);
+	const staged = structuredClone(f.base.data.get(f.key("STATE")));
+	assert.equal(staged.state.phase, "REVIEW");
+	assert.equal(staged.state.historyMigration.phase, "PREPARED");
+	assert.deepEqual(staged.state.historyMigration.previous, previous);
+	delete f.base.writeHook;
+	assert.equal(
+		await f.runtime.migrateQuarantinedBinding(quarantineAttest, {
+			...latest,
+			terminalCommit: "e".repeat(40),
+		}),
+		false,
+	);
+	assert.deepEqual(f.base.data.get(f.key("STATE")), staged);
+	assert.equal(
+		await f.runtime.migrateQuarantinedBinding(quarantineAttest, latest),
+		true,
+	);
+	assert.deepEqual(f.base.data.get(f.key("SUPERVISED")), journal);
+	assert.equal(f.base.clicks.length, 0);
+});
+test("quarantine successor requires distinct bounded proof; supervised never overwrites original", async () => {
+	for (const agent of ["coordinator", "businessmanager"]) {
+		const { f, latest, journal, previous, proofFor, unknown } =
+			await quarantineFixture(agent);
+		assert.equal(
+			await f.runtime.migrateQuarantinedBinding(quarantineAttest, latest),
+			true,
+		);
+		f.base.config.reviewed = true;
+		f.base.allow = true;
+		f.base.pausedRecovery = false;
+		assert.equal(await f.runtime.arm("supervised", attest), false);
+		assert.equal(await f.runtime.arm("recurrence", attest), false);
+		assert.equal(await f.runtime.arm("bounded", attest), true);
+		await f.fire();
+		const status = await f.runtime.status();
+		assert.equal(status.cycle, previous.state.cycle + 1);
+		assert.equal(status.stopped, true);
+		assert.equal(f.base.clicks.length, 1);
+		assert.notEqual(f.base.clicks[0].id, unknown);
+		assert.deepEqual(f.base.data.get(f.key("SUPERVISED")), journal);
+		assert.deepEqual(
+			f.base.data.get(f.key("STATE")).state.historyMigration.previous,
+			previous,
+		);
+		assert.equal(await f.runtime.arm("recurrence", attest), false);
+		const a = f.base.clicks[0].id;
+		f.base.proofOverride = (id, q) =>
+			q.attemptId === a
+				? {
+						...syntheticProof(id, q),
+						startedCommit: "b".repeat(40),
+						startedBlob: "c".repeat(40),
+						terminalCommit: "d".repeat(40),
+						terminalBlob: "e".repeat(40),
+						runId: "bounded-run",
+						operationId: "bounded-op",
+					}
+				: proofFor(id, q);
+		assert.equal(await f.runtime.arm("bounded", attest), false);
+		assert.equal(await f.runtime.arm("recurrence", attest), true);
+		assert.deepEqual(f.base.data.get(f.key("SUPERVISED")), journal);
+		await f.runtime.pause();
+	}
+});
+
+test("existing BM and Coordinator supervised journals cannot be overwritten by a later or racing arm", async () => {
+	for (const agent of ["businessmanager", "coordinator"]) {
+		const f = fixture(agent);
+		await f.runtime.boot();
+		assert.equal(await f.runtime.arm("supervised", attest), true);
+		const original = {
+			phase: "REPLY_TERMINAL",
+			path: f.path,
+			promptBlob: oid,
+			cycle: 1,
+			attemptId: "cqop-" + randomUUID(),
+			baselineMain: blob,
+			lastReplyAt: 500,
+			opaqueOriginalEvidence: { preserve: true },
+		};
+		f.base.data.set(f.key("SUPERVISED"), structuredClone(original));
+		await f.fire();
+		assert.equal(f.base.clicks.length, 0);
+		assert.deepEqual(f.base.data.get(f.key("SUPERVISED")), original);
+		assert.equal((await f.runtime.status()).phase, "REVIEW");
+		assert.equal(await f.runtime.arm("supervised", attest), false);
+		assert.deepEqual(f.base.data.get(f.key("SUPERVISED")), original);
+	}
+});
+test("quarantined history cannot silently drop its UNKNOWN, original journal or binding", async () => {
+	for (const mode of [
+		"disposition",
+		"journal",
+		"lost-history",
+		"wrong-route",
+		"old-attempt",
+	]) {
+		const { f, latest, journal, unknown } =
+			await quarantineFixture("businessmanager");
+		assert.equal(
+			await f.runtime.migrateQuarantinedBinding(quarantineAttest, latest),
+			true,
+		);
+		const state = f.base.data.get(f.key("STATE")).state;
+		if (mode === "disposition")
+			state.historyMigration.quarantine.disposition = "RESOLVED";
+		if (mode === "journal")
+			state.historyMigration.journal.opaqueOriginalEvidence = null;
+		if (mode === "lost-history") delete state.historyMigration;
+		if (mode === "wrong-route")
+			state.historyMigration.targetPath = "/g/example-project/c/other";
+		if (mode === "old-attempt")
+			state.historyMigration.quarantine.attemptId = latest.attemptId;
+		f.base.config.reviewed = true;
+		f.base.allow = true;
+		f.base.pausedRecovery = false;
+		await assert.rejects(
+			f.runtime.arm("bounded", attest),
+			/Historical binding/,
+		);
+		assert.deepEqual(f.base.data.get(f.key("SUPERVISED")), journal);
+		assert.equal(f.base.clicks.length, 0);
+		assert.equal(f.base.timers.size, 0);
+	}
+});

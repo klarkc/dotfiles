@@ -595,6 +595,40 @@
 				});
 				menu("Arm bounded history (one tick)", () => arm("bounded"));
 			}
+			if (["coordinator", "businessmanager"].includes(binding.agent)) {
+				menu(
+					"Quarantine old REVIEW and migrate binding (no send)",
+					async () => {
+						await boot;
+						if (
+							!window.confirm(
+								"Quarantine the original unresolved REVIEW as UNKNOWN, never replay it, and migrate only to this distinct successor? Confirm retirement of all old documents/leases, exact new account/model/bootstrap, independent source QA and explicit authorization. No old-history completeness claim, no provider-effect claim, no send or arm.",
+							)
+						)
+							return;
+						const raw = window.prompt(
+							"Latest completed OWN invocation evidence: JSON with attemptId, baselineMain and terminalCommit. Verify the exact old REVIEW and original supervised journal first.",
+						);
+						if (!raw) return;
+						let query;
+						try {
+							query = JSON.parse(raw);
+						} catch {
+							return;
+						}
+						const ok = await runtime.migrateQuarantinedBinding(
+							{ ...recoveryAttestation(), preserveUnknownNoReplay: true },
+							query,
+						);
+						window.alert(
+							ok
+								? "Old REVIEW preserved UNKNOWN in quarantine; successor paused. Separate bounded GO required."
+								: "Original REVIEW retained or migration pending; no send. Check evidence.",
+						);
+					},
+				);
+				menu("Arm bounded history (one tick)", () => arm("bounded"));
+			}
 			menu("Arm supervised (one tick)", () => arm("supervised"));
 			menu("Arm recurrence (requires verified supervised Git pair)", () =>
 				arm("recurrence"),
