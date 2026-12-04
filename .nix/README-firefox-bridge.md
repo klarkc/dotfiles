@@ -1,0 +1,84 @@
+# Concurrent access to the existing Firefox session
+
+This optional runtime uses [Firefox Bridge](https://github.com/raychao-oao/firefox-bridge)
+and [MCPorter](https://github.com/openclaw/mcporter). ChatGPT via an authorized
+remote shell and OpenCode via the local shell use exactly the same commands.
+The existing Playwright integration and its permission rules are unchanged.
+
+## One-time operator activation
+
+The package does not change Firefox settings or install an extension. The
+operator reviews the extension's broad permissions and explicitly enables it.
+It is a trusted local add-on, not a security sandbox. Do not install an
+unsigned extension or weaken Firefox signing requirements.
+
+1. Install the dotfiles Nix profile and run `firefox-bridge-setup` as the
+   desktop user. The command registers the native host without overwriting a
+   different registration.
+2. Review the upstream signed Firefox Bridge 0.3.25 release:
+   <https://github.com/raychao-oao/firefox-bridge/releases/tag/v0.3.25>.
+   Verify the downloaded XPI SHA-256:
+   `c1d36316873c8da32e34d0d45bc83146ab435f0ea14c9c4de157f7c4f725ff34`.
+   Install it manually through Firefox. Leave the existing profile in place.
+   Re-review the extension and runtime together before upgrading either.
+3. In a separate XMonad workspace, open a **new window of the existing
+   Firefox instance**. In that window open and retain exactly one unleased
+   marker tab at `about:blank#agent-browser-workspace`. Use the regular
+   default container, not a private window or an alternate profile.
+   Switch away from the automation window. Do not place personal forms or
+   other manually operated tabs in the automation window.
+4. Run the following read-only readiness check. It should return an empty
+   managed tab list for a new handle.
+
+```sh
+run=$(browser-session new)
+browser-session call "$run" list_tabs '{}'
+```
+
+## Execution protocol (all runtimes)
+
+Create a fresh handle for each independent execution, including each
+parallel subagent. Persist the handle in that execution's own context
+between shell calls. Do not publish it or put it in shared configuration.
+
+```sh
+run=$(browser-session new)
+browser-session list "$run"
+browser-session call "$run" acquire_tab '{"url":"https://example.com/"}'
+# Use the actual numeric tabId returned above instead of 123.
+browser-session call "$run" read_page '{"tabId":123}'
+browser-session call "$run" close_tab '{"tabId":123}'
+```
+
+The adapter exposes only a restricted tool set and permits operations on
+new tabs that the current authenticated connection owns. It denies leasing
+existing tabs, switching focus, global browser data access, raw code execution,
+clipboard paste and upload. The upstream bridge may activate new tabs inside
+the dedicated automation window; the window must remain out of the user's
+focus. This is cooperative separation of tabs, not separate cookie jars,
+site accounts, profiles, or a guarantee against malicious local processes.
+
+MCPorter holds independent stdio connections across calls for each random
+execution identifier, with five-minute idle expiry. The native host releases
+leases on disconnection. A disconnected connection invalidates its old tab
+ownership; create a new tab rather than re-leasing an old one. Do not close
+unowned or abandoned tabs automatically: they may contain pending forms.
+Manually inspect and clean up abandoned tabs in the dedicated window.
+The runtime config directories are private and temporary (until logout or
+reboot); do not commit them.
+
+A missing/ambiguous marker or focused automation window fails promptly.
+Do not move the user's focus or wait indefinitely. Retry read-only operations
+only for transient failures and within the execution budget; continue other
+work and checkpoint pending actions if needed. Never retry a mutation with an
+unknown result without reconciling its effect. Server-side site state (cart,
+applications, account settings, etc.) is still shared: avoid duplicate
+mutations independently of tab ownership.
+
+Use DOM reads instead of screenshots where practical. Screenshots require
+the applicable approval; read only the returned private file and remove it
+after use. Do not include passwords, access tokens, or other secrets in CLI
+arguments, output, or logs. Respect all existing provider/tool access and
+operation-level approvals; this is not an alternative after a denied action.
+Never tunnel or expose the native socket or MCPorter daemon to the network.
+The local OS user and the signed extension remain trusted.

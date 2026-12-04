@@ -34,6 +34,23 @@
         "type": "github"
       }
     },
+    "firefox-bridge-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793166625,
+        "narHash": "sha256-uSoPcmc8t4QFMZl7FZpiZEc3ElyeAX1G7kGPSM7WhwU=",
+        "owner": "raychao-oao",
+        "repo": "firefox-bridge",
+        "rev": "e7bfb049801075500e5ddd7fb5cdbfe689f1feff",
+        "type": "github"
+      },
+      "original": {
+        "owner": "raychao-oao",
+        "ref": "v0.3.25",
+        "repo": "firefox-bridge",
+        "type": "github"
+      }
+    },
     "flake-compat": {
       "flake": false,
       "locked": {
@@ -299,6 +316,7 @@
       "inputs": {
         "alacritty-ligatures-src": "alacritty-ligatures-src",
         "desktop-commander-src": "desktop-commander-src",
+        "firefox-bridge-src": "firefox-bridge-src",
         "git-hooks": "git-hooks",
         "herdr": "herdr",
         "kolu": "kolu",

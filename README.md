@@ -213,6 +213,12 @@ CODING_AGENTS_MODEL=openai/gpt-5.6-sol CODING_AGENTS_TIMEOUT_SECONDS=360 ~/.loca
 
 Use `BITBUCKET_READ_BACKEND=rovo` or `rest` to force a backend for diagnosis (default `auto`). PR write guidance stays manual through `.agents/skills/atlassian-write-human-guidance/SKILL.md`.
 
+#### Concurrent authenticated Firefox (optional)
+
+See [the shared Firefox execution protocol](.nix/README-firefox-bridge.md)
+for independent remote-shell and OpenCode sessions using the same existing
+Firefox profile. Operator activation is required.
+
 #### OpenCode + Codex OAuth (Codex is an authentication helper only)
 
 The `codex` executable remains in the Nix profile **only** to perform or renew ChatGPT web OAuth login. It is not configured as a separate coding agent, MCP client, reviewer, or smoke-test target. The tracked `.codex/config.toml` and Codex-specific Atlassian MCP have been retired. Preserve the private runtime `~/.codex/auth.json`: it is still consumed by OpenCode's OAuth import wrapper.

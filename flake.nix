@@ -66,6 +66,12 @@
       url = "github:wonderwhy-er/DesktopCommanderMCP/ea3ed35a7be9f2a3ea3e89185ff9bbb03fe5ab57";
       flake = false;
     };
+    # Bump note: update the Firefox Bridge source, npm dependency hash, signed
+    # XPI version/checksum and session adapter contract together.
+    firefox-bridge-src = {
+      url = "github:raychao-oao/firefox-bridge/v0.3.25";
+      flake = false;
+    };
   };
 
   outputs =
@@ -228,6 +234,9 @@
           desktopCommanderMcpRuntime = pkgs.callPackage ./.nix/desktop-commander-mcp-runtime.nix {
             inherit desktopCommanderRuntime;
           };
+          firefoxBridgeRuntime = pkgs.callPackage ./.nix/firefox-bridge-runtime.nix {
+            firefox-bridge-src = inputs.firefox-bridge-src;
+          };
           nixProfile = pkgs.writeText "nix-profile" ''
             export NIX_PATH="nixpkgs=flake:${inputs.nixpkgs}"
           '';
@@ -261,6 +270,7 @@
               ledgeurRuntime
               mcpRemoteRuntime
               playwright-mcp
+              firefoxBridgeRuntime
               desktopCommanderRuntime
               desktopCommanderMcpRuntime
               zeroclawWithLandlock
@@ -347,6 +357,16 @@
         {
           formatter = treefmtEval.config.build.wrapper;
           checks = {
+            firefox-bridge-session =
+              pkgs.runCommand "firefox-bridge-session"
+                {
+                  nativeBuildInputs = [ pkgs.nodejs ];
+                }
+                ''
+                  node --test ${./.}/.nix/tests/firefox-bridge-session.test.mjs
+                  touch "$out"
+                '';
+
             # Guard against reintroducing the OpenCode 2.2.5 MCP first-step race.
             opencode-mcp-version = pkgs.runCommand "opencode-mcp-version" { } ''
               # The OpenCode binary initializes its user log directory even
@@ -740,6 +760,7 @@
           packages.ledgeur-runtime = ledgeurRuntime;
           packages.vllm-runtime = vllmRuntime;
           packages.mcp-remote-runtime = mcpRemoteRuntime;
+          packages.firefox-bridge-runtime = firefoxBridgeRuntime;
           packages.desktop-commander-runtime = desktopCommanderRuntime;
           packages.desktop-commander-mcp-runtime = desktopCommanderMcpRuntime;
           packages.zeroclaw = zeroclawWithLandlock;
