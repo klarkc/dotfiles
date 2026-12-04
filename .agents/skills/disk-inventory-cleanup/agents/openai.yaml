@@ -1,0 +1,3 @@
+interface:
+  display_name: "Disk Inventory and Cleanup"
+  short_description: "Inventory Linux disks and safely clean approved targets"
