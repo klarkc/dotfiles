@@ -296,6 +296,22 @@
         "type": "github"
       }
     },
+    "opencode-native-nixpkgs": {
+      "locked": {
+        "lastModified": 1794840529,
+        "narHash": "sha256-ySrWnmZB5UsZTYGHHnBjllT05O5iFjElCRS+mabtfP0=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "e21fec321d73511849707a7585e4ea155ee4bf40",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "e21fec321d73511849707a7585e4ea155ee4bf40",
+        "type": "github"
+      }
+    },
     "opencode-nixpkgs": {
       "locked": {
         "lastModified": 1795095985,
@@ -312,6 +328,27 @@
         "type": "github"
       }
     },
+    "opencode-upstream": {
+      "inputs": {
+        "nixpkgs": [
+          "opencode-native-nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1796254840,
+        "narHash": "sha256-EmFXHFviCxOLNTcOCof6dlLUsSCjni2cu1Ecf21TR5g=",
+        "owner": "anomalyco",
+        "repo": "opencode",
+        "rev": "5b84793faccfc258d866080ae3d9bdc3586c6ae9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "anomalyco",
+        "ref": "v2.4.4",
+        "repo": "opencode",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "alacritty-ligatures-src": "alacritty-ligatures-src",
@@ -325,7 +362,9 @@
         "nix-fast-build": "nix-fast-build",
         "nixGL": "nixGL",
         "nixpkgs": "nixpkgs",
+        "opencode-native-nixpkgs": "opencode-native-nixpkgs",
         "opencode-nixpkgs": "opencode-nixpkgs",
+        "opencode-upstream": "opencode-upstream",
         "sherpa-onnx-bin": "sherpa-onnx-bin",
         "treefmt-nix": "treefmt-nix",
         "utils": "utils",

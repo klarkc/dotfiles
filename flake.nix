@@ -5,6 +5,14 @@
     # still provides 2.2.5, which races against MCP tools on first requests.
     # Fixed upstream in #60490; pin a reviewed nixpkgs revision.
     opencode-nixpkgs.url = "github:NixOS/nixpkgs/19cfded70b91ca0981373973c5b1efffdd4d6647";
+    # Bump note: the upstream OpenCode source, its locked Bun/node_modules
+    # build, the inventory patch and native provider/permission compatibility
+    # must move together. Keep the installed package unchanged until the
+    # native integration and the complete repository gate pass.
+    opencode-upstream.url = "github:anomalyco/opencode/v2.4.4";
+    # Use the upstream release's exact Nixpkgs toolchain (Bun 1.4.4).
+    opencode-native-nixpkgs.url = "github:NixOS/nixpkgs/e21fec321d73511849707a7585e4ea155ee4bf40";
+    opencode-upstream.inputs.nixpkgs.follows = "opencode-native-nixpkgs";
     utils.url = "github:ursi/flake-utils";
     nix-fast-build.url = "github:Mic92/nix-fast-build";
     nix-fast-build.inputs.nixpkgs.follows = "nixpkgs";
@@ -181,6 +189,20 @@
             '';
           };
           opencodePackage = (import inputs.opencode-nixpkgs { inherit system; }).opencode;
+          opencodeUpstream = inputs.opencode-upstream.packages.${system}.opencode;
+          opencodeNative =
+            (opencodeUpstream.override {
+              # Bump note: v2.4.4 changes bun.lock after the upstream hashes
+              # update (b0cda201). Recompute with upstream node_modules_updater
+              # and the upstream nixpkgs/Bun pin when upgrading; do not reuse
+              # this hash for a different source or architecture.
+              node_modules = opencodeUpstream.node_modules.override {
+                hash = "sha256-9UT1bxXzWyavSQuQed8P7jBGd21qIPQYIA7fnn2K2jI=";
+              };
+            }).overrideAttrs
+              (old: {
+                patches = (old.patches or [ ]) ++ [ ./.nix/opencode-explicit-tool-inventory.patch ];
+              });
           opencodeWithCodexAuth = pkgs.callPackage ./.nix/opencode-with-codex-auth.nix {
             inherit opencodePackage;
           };
@@ -743,6 +765,9 @@
           };
 
           packages.opencode-with-codex-auth = opencodeWithCodexAuth;
+          # Build the upstream source plus patch; do not vendor a local binary
+          # or activate a second developer profile. Promotion is a separate gate.
+          packages.opencode-native = opencodeNative;
           packages.default = pkgs.buildEnv {
             name = "klarkc-dotfiles_profile";
             paths = profileCommonPaths ++ [ vllmRuntime ];
