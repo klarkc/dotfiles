@@ -20,6 +20,7 @@ stdenv.mkDerivation {
     ./opencode-chatgpt-web-strict-models.patch
     ./opencode-chatgpt-web-existing-private-install.patch
     ./opencode-chatgpt-web-image-catalog.patch
+    ./opencode-chatgpt-web-manual-approval.patch
   ];
   nativeBuildInputs = [
     patchelf
@@ -44,6 +45,9 @@ stdenv.mkDerivation {
     patchelf --set-interpreter "$(cat ${stdenv.cc}/nix-support/dynamic-linker)" "$bundle/runtime/bun"
     test "$("$bundle/runtime/bun" --version)" = 1.4.0
     ln -s "$bundle/app/node_modules" node_modules
+    # Exercise the patched production implementation against synthetic approval
+    # cards before bundling; no browser, credentials or external network.
+    "$bundle/runtime/bun" test tests/manual-approval-budget.test.ts
     "$bundle/runtime/bun" build src/cli.ts \
       --target=bun --minify --packages=external --external=playwright-core \
       --outfile="$bundle/app/cli.js"

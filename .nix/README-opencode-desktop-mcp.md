@@ -61,6 +61,13 @@ sending them to a different provider or user. A connector confirmation is
 a separate authorization step: use only normal, operation-specific approval.
 Do not switch to blanket action approval to make an automated test pass.
 
+For an active turn, the pinned bridge waits up to three minutes for each
+recognized manual connector confirmation (automatic confirmation keeps its
+original 60-second budget). An outer cancellation or turn deadline can end
+the wait earlier. This does not extend desktop leases or snapshot lifetimes.
+Approve only the current request; a retired turn remains invalid. If a
+request expires, verify whether any action ran before starting a new turn.
+
 ## Model capabilities and validation
 
 The automatic Web provider catalog must declare image input. Native

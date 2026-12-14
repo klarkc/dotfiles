@@ -1,0 +1,153 @@
+diff --git a/src/adapters/chatgpt-web/browser-worker.ts b/src/adapters/chatgpt-web/browser-worker.ts
+--- a/src/adapters/chatgpt-web/browser-worker.ts
++++ b/src/adapters/chatgpt-web/browser-worker.ts
+@@ -176,6 +176,9 @@
+ export const CHATGPT_COMPLETION_ACTION_GRACE_MS = 10 * 60_000;
+ export const CHATGPT_COMPLETION_SETTLE_MS = 2_000;
+ export const CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS = 60_000;
++// Only the human's decision window is longer. Automatic actions, cancellation,
++// turn deadlines, broker revocation and desktop snapshot/lease expiry are unchanged.
++export const CHATGPT_MANUAL_TOOL_CONFIRMATION_TIMEOUT_MS = 180_000;
+ export const MAX_CHATGPT_CONNECTOR_TRIGGER_ATTEMPTS = 3;
+ /**
+  * ChatGPT's connector mention picker filters on a prefix of the connector's display
+@@ -705,7 +708,7 @@
+   appName: string,
+   autoApprove: boolean,
+   signal?: AbortSignal,
+-  timeoutMs = CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS,
++  timeoutMs = autoApprove ? CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS : CHATGPT_MANUAL_TOOL_CONFIRMATION_TIMEOUT_MS,
+   onVisible?: () => Promise<void>,
+   onApprovalPending?: (pending: boolean) => Promise<void>,
+ ): Promise<boolean> {
+@@ -5655,7 +5658,7 @@
+           this.config.appName,
+           this.config.autoApproveToolCalls,
+           turn.abortSignal,
+-          CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS,
++          undefined, // Use the manual or automatic confirmation budget.
+           () => diagnostics.capture(page, "tool-confirmation-visible"),
+           async pending => {
+             if (!launcherSurfaceId) return;
+diff --git a/src/adapters/chatgpt-web/adapter-error.ts b/src/adapters/chatgpt-web/adapter-error.ts
+--- a/src/adapters/chatgpt-web/adapter-error.ts
++++ b/src/adapters/chatgpt-web/adapter-error.ts
+@@ -39,7 +39,7 @@
+ export function chatGptToolApprovalRequiredError(): ChatGptWebAdapterError {
+   return new ChatGptWebAdapterError(
+-    "ChatGPT is waiting for plugin permission. Open the plugin's settings in ChatGPT, "
+-    + 'then Permissions → Allow all actions, and retry this turn.',
++    "ChatGPT is waiting for plugin permission. Approve only the specific request while its turn is active. "
++    + "If the turn has ended, do not approve its stale request. Check whether any action ran before starting a new turn.",
+     { status: 403, errorType: "permission_error", code: "chatgpt_tool_approval_required", retryable: false },
+   );
+ }
+diff --git a/tests/tool-approval-dom.test.ts b/tests/tool-approval-dom.test.ts
+--- a/tests/tool-approval-dom.test.ts
++++ b/tests/tool-approval-dom.test.ts
+@@ -31,7 +31,7 @@
+       await expect(throwIfChatGptToolApprovalRequired(page.locator('[data-turn-key="current"]')))
+         .rejects.toMatchObject({ code: "chatgpt_tool_approval_required", status: 403, retryable: false });
+       await expect(throwIfChatGptToolApprovalRequired(page.locator('[data-turn-key="current"]')))
+-        .rejects.toThrow("Permissions → Allow all actions");
++        .rejects.toThrow("Approve only the specific request");
+       expect(await page.locator("body").getAttribute("data-clicked")).toBeNull();
+     }
+   });
+diff --git a/tests/chatgpt-web-harness.test.ts b/tests/chatgpt-web-harness.test.ts
+--- a/tests/chatgpt-web-harness.test.ts
++++ b/tests/chatgpt-web-harness.test.ts
+@@ -1439,7 +1439,7 @@
+     [chatGptStoppedThinkingError, "chatgpt_stopped_thinking", "usage limit may have been reached", 502, "server_error"],
+     [() => chatGptResponseIncompleteError("ChatGPT stopped showing generation or tool activity without a final answer."),
+       "chatgpt_response_incomplete", "without a final answer", 502, "server_error"],
+-    [chatGptToolApprovalRequiredError, "chatgpt_tool_approval_required", "Permissions → Allow all actions", 403, "permission_error"],
++    [chatGptToolApprovalRequiredError, "chatgpt_tool_approval_required", "Approve only the specific request", 403, "permission_error"],
+   ] as const)("browser failure preserves its exact explanation without an automatic retry (%s, %s)", async (failure, code, explanation, status, errorType) => {
+     const socketPath = brokerTestEndpoint(`cgw-${code}-${process.pid}-${Date.now()}`);
+     const provider: CodexProviderConfig = {
+diff --git a/tests/manual-approval-budget.test.ts b/tests/manual-approval-budget.test.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/manual-approval-budget.test.ts
+@@ -0,0 +1,80 @@
++import { expect, spyOn, test } from "bun:test";
++import type { Page } from "playwright-core";
++import {
++  CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS,
++  CHATGPT_MANUAL_TOOL_CONFIRMATION_TIMEOUT_MS,
++  resolveChatGptToolConfirmation,
++} from "../src/adapters/chatgpt-web/browser-worker";
++import { chatGptToolApprovalRequiredError } from "../src/adapters/chatgpt-web/adapter-error";
++
++// A clock-driven synthetic permission card. No real browser, account,
++// permission changes or model requests are involved in these tests.
++function manualCard(disappearAfter?: number) {
++  let elapsed = 0;
++  let reads = 0;
++  const pending: boolean[] = [];
++  const dialog = {
++    filter: () => dialog,
++    first: () => dialog,
++    count: async () => 1,
++    isVisible: async () => {
++      reads += 1;
++      elapsed = Math.min(180_000, 11_000 + reads * 50_000);
++      return disappearAfter === undefined || reads < disappearAfter;
++    },
++    getByRole: () => { throw new Error("Manual approval must never choose a button"); },
++  };
++  const page = {
++    getByText: () => ({}),
++    locator: () => dialog,
++  } as unknown as Page;
++  return { page, pending, now: () => elapsed, reads: () => reads };
++}
++
++test("manual approval budget is 180 seconds; automatic stays at 60", () => {
++  expect(CHATGPT_MANUAL_TOOL_CONFIRMATION_TIMEOUT_MS).toBe(180_000);
++  expect(CHATGPT_TOOL_CONFIRMATION_TIMEOUT_MS).toBe(60_000);
++});
++
++test("manual approval budget permits a human decision after the old deadline", async () => {
++  const f = manualCard(3);
++  const clock = spyOn(Date, "now").mockImplementation(f.now);
++  try {
++    expect(await resolveChatGptToolConfirmation(f.page, "Example", false, undefined, undefined,
++      undefined, async value => { f.pending.push(value); })).toBeTrue();
++    expect(f.now()).toBe(161_000);
++    expect(f.pending).toEqual([true, false]);
++  } finally { clock.mockRestore(); }
++});
++
++test("manual approval budget expires without approving or retrying", async () => {
++  const f = manualCard();
++  const clock = spyOn(Date, "now").mockImplementation(f.now);
++  try {
++    await expect(resolveChatGptToolConfirmation(f.page, "Example", false, undefined, undefined,
++      undefined, async value => { f.pending.push(value); })).rejects.toMatchObject({
++        code: "chatgpt_tool_approval_required", status: 403, retryable: false,
++      });
++    expect(f.now()).toBe(180_000);
++    expect(f.reads()).toBe(5);
++    expect(f.pending).toEqual([true, false]);
++  } finally { clock.mockRestore(); }
++});
++
++test("manual approval budget does not prevent cancellation", async () => {
++  const f = manualCard();
++  const controller = new AbortController();
++  await expect(resolveChatGptToolConfirmation(f.page, "Example", false, controller.signal, undefined,
++    undefined, async value => { f.pending.push(value); if (value) controller.abort(); }))
++    .rejects.toMatchObject({ name: "AbortError" });
++  expect(f.reads()).toBe(0);
++  expect(f.pending).toEqual([true, false]);
++});
++
++test("permission error requires specific active approval and warns against stale requests", () => {
++  const failure = chatGptToolApprovalRequiredError();
++  expect(failure.message).toContain("Approve only the specific request");
++  expect(failure.message).toContain("do not approve its stale request");
++  expect(failure.message).not.toContain("Allow all actions");
++  expect(failure).toMatchObject({ code: "chatgpt_tool_approval_required", status: 403, retryable: false });
++});
