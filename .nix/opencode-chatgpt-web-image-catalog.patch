@@ -1,0 +1,14 @@
+diff --git a/src/opencode/provider-catalog.ts b/src/opencode/provider-catalog.ts
+--- a/src/opencode/provider-catalog.ts
++++ b/src/opencode/provider-catalog.ts
+@@ -39,7 +39,9 @@ export function buildOpenCodeProviderEntry(
+     return [suffix, {
+       name: route.displayName,
+       modelID: `${OPENCODE_PROVIDER_ID}/${suffix}`,
+-      capabilities: { tools: true, input: ["text"], output: ["text"] },
++      // Match the automatic Web routes in model-catalog.ts. Native OpenCode
++      // otherwise replaces user and MCP images with unsupported-input errors.
++      capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
+       // Expose the practical pre-compaction budget, not the raw window: OpenCode
+       // compacts near limit.context, and a compaction summary that approaches the
+       // measured ChatGPT Web window is rejected by the browser-side size guard.

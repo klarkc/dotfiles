@@ -211,6 +211,15 @@ CODING_AGENTS_MODEL=openai/gpt-5.6-sol ~/.local/bin/coding-agents-smoke-test api
 CODING_AGENTS_MODEL=openai/gpt-5.6-sol CODING_AGENTS_TIMEOUT_SECONDS=360 ~/.local/bin/coding-agents-smoke-test full
 ```
 
+For repeatable live smoke tests, optionally set `BITBUCKET_SMOKE_PR_ID` to
+a positive integer in your private `~/.profile_override`. Choose a real,
+already merged PR with a small, nonempty diff in the configured repository.
+Both backends still test real PR listing, metadata, diff, comments and
+write rejection; the explicit reference is used for the latter four
+operations. A failing configured reference fails the test, with no fallback
+to another PR. When unset, the smoke retains its listed-PR selection.
+This setting affects only the direct Bitbucket smoke test.
+
 Use `BITBUCKET_READ_BACKEND=rovo` or `rest` to force a backend for diagnosis (default `auto`). PR write guidance stays manual through `.agents/skills/atlassian-write-human-guidance/SKILL.md`.
 
 #### Concurrent authenticated Firefox (optional)
@@ -218,6 +227,13 @@ Use `BITBUCKET_READ_BACKEND=rovo` or `rest` to force a backend for diagnosis (de
 See [the shared Firefox execution protocol](.nix/README-firefox-bridge.md)
 for independent remote-shell and OpenCode sessions using the same existing
 Firefox profile. Operator activation is required.
+
+#### Supervised local desktop MCP (opt-in)
+
+See [the local desktop MCP protocol](.nix/README-opencode-desktop-mcp.md)
+for the separately authorized stdio screenshot and input tools. The server
+is disabled by default and creates no network listener. Prefer the managed
+Firefox workflow for non-interfering browser navigation.
 
 #### OpenCode Web provider (single-session MVP)
 

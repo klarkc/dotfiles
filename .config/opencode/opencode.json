@@ -218,6 +218,11 @@
 		}
 	},
 	"permission": {
+		"desktop_local_status": "allow",
+		"desktop_local_capture": "ask",
+		"desktop_local_click": "ask",
+		"desktop_local_key": "ask",
+		"desktop_local_type_text": "ask",
 		"doom_loop": "allow",
 		"external_directory": {
 			"~/.cache/**": "allow",
@@ -238,6 +243,13 @@
 		"atlassian_executeDestructive": "deny"
 	},
 	"mcp": {
+		"desktop_local": {
+			"type": "local",
+			"command": ["opencode-desktop-mcp", "serve"],
+			"enabled": false,
+			"codemode": false,
+			"timeout": 30000
+		},
 		"atlassian": {
 			"type": "remote",
 			"url": "https://mcp.atlassian.com/v2/mcp",

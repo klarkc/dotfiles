@@ -19,6 +19,7 @@ stdenv.mkDerivation {
   patches = [
     ./opencode-chatgpt-web-strict-models.patch
     ./opencode-chatgpt-web-existing-private-install.patch
+    ./opencode-chatgpt-web-image-catalog.patch
   ];
   nativeBuildInputs = [
     patchelf
