@@ -1,18 +1,28 @@
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    # Keep OpenCode 2.3.0 pinned separately; nixpkgs-unstable in this flake
-    # still provides 2.2.5, which races against MCP tools on first requests.
-    # Fixed upstream in #60490; pin a reviewed nixpkgs revision.
-    opencode-nixpkgs.url = "github:NixOS/nixpkgs/19cfded70b91ca0981373973c5b1efffdd4d6647";
     # Bump note: the upstream OpenCode source, its locked Bun/node_modules
-    # build, the inventory patch and native provider/permission compatibility
-    # must move together. Keep the installed package unchanged until the
-    # native integration and the complete repository gate pass.
+    # build, the inventory/catalog readiness patches, provider/permission compatibility,
+    # version contract and wrapped profile/dev-shell smoke must move together.
+    # Includes the upstream MCP first-request registration fix (#60490).
     opencode-upstream.url = "github:anomalyco/opencode/v2.4.4";
     # Use the upstream release's exact Nixpkgs toolchain (Bun 1.4.4).
     opencode-native-nixpkgs.url = "github:NixOS/nixpkgs/e21fec321d73511849707a7585e4ea155ee4bf40";
     opencode-upstream.inputs.nixpkgs.follows = "opencode-native-nixpkgs";
+    # Bump note: source and standalone dependency/runtime archive are one
+    # upstream release. See .nix/opencode-chatgpt-web-runtime.nix.
+    opencode-chatgpt-web-src = {
+      url = "github:ristiisa/opencode-chatgpt-web/v6.1.18-rc3.oc.2";
+      flake = false;
+    };
+    opencode-chatgpt-web-release = {
+      url = "tarball+https://github.com/ristiisa/opencode-chatgpt-web/releases/download/v6.1.18-rc3.oc.2/codex-chatgpt-web-linux-amd64.tar.gz";
+      flake = false;
+    };
+    opencode-chatgpt-web-launcher-src = {
+      url = "file+https://github.com/ristiisa/opencode-chatgpt-web/releases/download/v6.1.18-rc3.oc.2/codex-web-gpt-6.1.18-rc3.oc.2-linux-x64.AppImage";
+      flake = false;
+    };
     utils.url = "github:ursi/flake-utils";
     nix-fast-build.url = "github:Mic92/nix-fast-build";
     nix-fast-build.inputs.nixpkgs.follows = "nixpkgs";
@@ -188,7 +198,6 @@
               exec "${nixGLNvidiaDrv}/bin/nixGLNvidia-${nvidiaVersion}" "${alacrittyWithLigatures}/bin/alacritty" "$@"
             '';
           };
-          opencodePackage = (import inputs.opencode-nixpkgs { inherit system; }).opencode;
           opencodeUpstream = inputs.opencode-upstream.packages.${system}.opencode;
           opencodeNative =
             (opencodeUpstream.override {
@@ -201,12 +210,26 @@
               };
             }).overrideAttrs
               (old: {
-                patches = (old.patches or [ ]) ++ [ ./.nix/opencode-explicit-tool-inventory.patch ];
+                patches = (old.patches or [ ]) ++ [
+                  ./.nix/opencode-explicit-tool-inventory.patch
+                  ./.nix/opencode-run-catalog-readiness.patch
+                ];
               });
+          opencodePackage = opencodeNative;
           opencodeWithCodexAuth = pkgs.callPackage ./.nix/opencode-with-codex-auth.nix {
             inherit opencodePackage;
           };
           opencodeCodexAuthTools = pkgs.callPackage ./.nix/opencode-codex-auth-tools.nix { };
+          opencodeChatgptWebRuntime = pkgs.callPackage ./.nix/opencode-chatgpt-web-runtime.nix {
+            inherit (inputs) opencode-chatgpt-web-src opencode-chatgpt-web-release;
+          };
+          opencodeChatgptWebLauncher = pkgs.callPackage ./.nix/opencode-chatgpt-web-launcher-runtime.nix {
+            inherit (inputs) opencode-chatgpt-web-src opencode-chatgpt-web-launcher-src;
+            inherit opencodeChatgptWebRuntime;
+          };
+          opencodeChatgptWebIsolation =
+            pkgs.callPackage ./.nix/opencode-chatgpt-web-isolation-runtime.nix
+              { };
           zeroclawWithLandlock = pkgs.rustPlatform.buildRustPackage {
             pname = "zeroclaw";
             version = "0.8.5";
@@ -285,6 +308,9 @@
               codex
               opencodeWithCodexAuth
               opencodeCodexAuthTools
+              opencodeChatgptWebRuntime
+              opencodeChatgptWebLauncher
+              opencodeChatgptWebIsolation
               backupTools.packScript
               backupTools.testScript
               kolu
@@ -397,7 +423,7 @@
               export XDG_DATA_HOME="$TMPDIR/opencode-data"
               export XDG_CONFIG_HOME="$TMPDIR/opencode-config"
               actual="$(${opencodePackage}/bin/opencode --version)"
-              if [ "$actual" != "opencode v2.3.0" ]; then
+              if [ "$actual" != "opencode v2.4.4+5b84793" ]; then
                 echo "Unexpected pinned OpenCode version: $actual" >&2
                 exit 1
               fi
@@ -589,6 +615,12 @@
             #       `.config/opencode/opencode.json`. Otherwise
             #       `llm-config` cannot keep opencode in sync with
             #       the active vLLM target.
+            opencode-instant-policy-contract =
+              pkgs.runCommand "opencode-instant-policy-contract" { nativeBuildInputs = [ pkgs.python3 ]; }
+                ''
+                  python3 -B ${./.nix/tests/opencode-instant-policy.py} ${./.local/bin/opencode-model-policy} ${./.config/opencode/opencode.json}
+                  touch "$out"
+                '';
             vllm-opencode-contract =
               pkgs.runCommand "vllm-opencode-contract"
                 {
@@ -765,9 +797,12 @@
           };
 
           packages.opencode-with-codex-auth = opencodeWithCodexAuth;
-          # Build the upstream source plus patch; do not vendor a local binary
-          # or activate a second developer profile. Promotion is a separate gate.
+          # Unwrapped source-built package for isolated runtime tests.
+          # The main profile and dev shell use the same package with OAuth import.
           packages.opencode-native = opencodeNative;
+          packages.opencode-chatgpt-web-runtime = opencodeChatgptWebRuntime;
+          packages.opencode-chatgpt-web-launcher-runtime = opencodeChatgptWebLauncher;
+          packages.opencode-chatgpt-web-isolation-runtime = opencodeChatgptWebIsolation;
           packages.default = pkgs.buildEnv {
             name = "klarkc-dotfiles_profile";
             paths = profileCommonPaths ++ [ vllmRuntime ];

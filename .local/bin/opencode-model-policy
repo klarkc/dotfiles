@@ -5,6 +5,8 @@ Modes:
   local: primary agents and subagents use the currently served vLLM model.
   gpt:  GPT-6.1 Sol for primary agents, vLLM for subagents.
   full-gpt: GPT-6.1 Sol for primary agents, GPT-6 Luna for subagents.
+  instant: select GPT-6.2 Instant through the installed native Web provider.
+  extra-high: select GPT-6.2 Extra High through the installed native Web provider.
 The systemd vLLM patcher calls --mode keep on every restart to preserve the
 selected mode (including full-gpt). Compaction inherits the TUI's own model.
 """
@@ -15,9 +17,19 @@ import os
 from pathlib import Path
 import stat
 import tempfile
+from urllib.parse import urlsplit
 
 GPT_MODEL = "openai/gpt-6.1-sol"
 GPT_ECONOMY_MODEL = "openai/gpt-6-luna"
+INSTANT_PROVIDER = "opencode-chatgpt-web"
+INSTANT_MODEL_KEY = "gpt-6.2-instant"
+INSTANT_MODEL = f"{INSTANT_PROVIDER}/{INSTANT_MODEL_KEY}"
+EXTRA_HIGH_MODEL_KEY = "gpt-6.2-extra-high"
+EXTRA_HIGH_MODEL = f"{INSTANT_PROVIDER}/{EXTRA_HIGH_MODEL_KEY}"
+WEB_MODELS = {"instant": INSTANT_MODEL, "extra-high": EXTRA_HIGH_MODEL}
+WEB_MODEL_KEYS = {"instant": INSTANT_MODEL_KEY, "extra-high": EXTRA_HIGH_MODEL_KEY}
+INSTANT_PACKAGE = "@opencode/ai/providers/openai/responses"
+MODES = ("gpt", "full-gpt", "local", *WEB_MODELS)
 # High-capability primary agents still use normal/medium reasoning in order
 # to preserve users' existing Business quota; small agents use Luna.
 FULL_GPT_VARIANTS = {
@@ -61,26 +73,143 @@ def read_env(path):
         values[key] = value.strip().strip('"').strip("'")
     return values
 
+def require_web_provider(data, mode):
+    """Select only the already installed native provider. Never create a
+    provider, modify its endpoint, grant permissions, or install credentials.
+
+    This is a configuration check, not proof of live bridge authentication.
+    The bridge's installer and signed turn verifier remain authoritative.
+    """
+    providers = data.get("providers")
+    provider = providers.get(INSTANT_PROVIDER) if isinstance(providers, dict) else None
+    settings = provider.get("settings") if isinstance(provider, dict) else None
+    models = provider.get("models") if isinstance(provider, dict) else None
+    model_key = WEB_MODEL_KEYS[mode]
+    if (
+        not isinstance(settings, dict)
+        or provider.get("package") != INSTANT_PACKAGE
+        or settings.get("explicitToolInventory") is not True
+        or not isinstance(models, dict)
+        or model_key not in models
+        or not set(models) <= set(WEB_MODEL_KEYS.values())
+    ):
+        raise SystemExit("Web mode requires the installed GPT-6.2 provider with explicit tool inventory")
+    for name, model in models.items():
+        if (
+            not isinstance(model, dict)
+            or model.get("modelID") != f"{INSTANT_PROVIDER}/{name}"
+            or model.get("disabled") is True
+            or model.get("body")
+            or model.get("headers")
+            or model.get("settings")
+            or model.get("variants")
+            or model.get("package", INSTANT_PACKAGE) != INSTANT_PACKAGE
+        ):
+            raise SystemExit("Unexpected Web provider model overrides must be reconciled")
+    try:
+        route = urlsplit(settings.get("baseURL", ""))
+        valid = (
+            route.scheme == "http"
+            and route.hostname == "127.0.0.1"
+            and route.port is not None
+            and route.username is None
+            and route.password is None
+            and route.path == "/v1"
+            and not route.query
+            and not route.fragment
+        )
+    except (ValueError, TypeError, AttributeError):
+        valid = False
+    if not valid:
+        raise SystemExit("Web mode requires the authenticated bridge's loopback route")
+    legacy = data.get("provider", {})
+    if (
+        (isinstance(legacy, dict) and INSTANT_PROVIDER in legacy)
+        or provider.get("body")
+        or provider.get("headers")
+    ):
+        raise SystemExit("Unexpected Web provider overrides must be reconciled")
+    # Don't let a native override silently win over the legacy model policy.
+    if data.get("agents") or data.get("mode"):
+        raise SystemExit("Native agent overrides must be reconciled before selecting a Web mode")
+    agents = data.get("agent", {})
+    if not isinstance(agents, dict):
+        raise SystemExit("OpenCode agent configuration must be an object")
+    known = set(PRIMARY_AGENTS + LOCAL_SUBAGENTS + LOCAL_HELPERS + ("compaction",))
+    if any(
+        not isinstance(agent, dict) or (name not in known and agent.get("model"))
+        for name, agent in agents.items()
+    ):
+        raise SystemExit("Unmanaged agent model overrides must be reconciled before selecting a Web mode")
+
+
+def apply_web_mvp_scope(data, enabled, marker):
+    """Disable native delegation during Web mode, retaining the exact prior depth.
+
+    The marker contains only a generated rollback record, never credentials.
+    Refuse conflicting manual changes rather than overwrite them.
+    """
+    experimental = data.get("experimental", {})
+    if not isinstance(experimental, dict):
+        raise SystemExit("Experimental configuration must be an object")
+    current = experimental.get("subagent_depth")
+    if "subagent_depth" in experimental and (type(current) is not int or current < 0):
+        raise SystemExit("Invalid subagent_depth")
+    saved = None
+    if marker.exists():
+        try:
+            saved = json.loads(marker.read_text(encoding="utf-8"))
+            if (
+                not isinstance(saved, dict)
+                or set(saved) != {"had_experimental", "had_depth", "depth"}
+                or type(saved["had_experimental"]) is not bool
+                or type(saved["had_depth"]) is not bool
+                or (saved["had_depth"] and (
+                    not saved["had_experimental"]
+                    or type(saved["depth"]) is not int
+                    or saved["depth"] < 0
+                ))
+                or (not saved["had_depth"] and saved["depth"] is not None)
+            ):
+                raise ValueError("invalid rollback record")
+        except (OSError, ValueError, KeyError, TypeError):
+            raise SystemExit("Web MVP delegation rollback record is invalid")
+        previous_matches = (
+            ("subagent_depth" in experimental) == saved["had_depth"]
+            and current == saved["depth"]
+        )
+        if current != 0 and not previous_matches:
+            raise SystemExit("Web MVP delegation setting was changed manually; reconcile before switching")
+    if enabled:
+        if saved is None:
+            saved = {
+                "had_experimental": "experimental" in data,
+                "had_depth": "subagent_depth" in experimental,
+                "depth": current,
+            }
+            atomic_write(marker, json.dumps(saved) + "\n", 0o600)
+        data.setdefault("experimental", {})["subagent_depth"] = 0
+    elif saved is not None:
+        if saved["had_depth"]:
+            data.setdefault("experimental", {})["subagent_depth"] = saved["depth"]
+        elif "experimental" in data:
+            data["experimental"].pop("subagent_depth", None)
+            if not saved["had_experimental"] and not data["experimental"]:
+                data.pop("experimental")
+    return not enabled and saved is not None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("gpt", "full-gpt", "local", "keep"), default="keep")
-    parser.add_argument("--local-key", required=True)
+    parser.add_argument("--mode", choices=(*MODES, "keep"), default="keep")
+    parser.add_argument("--local-key")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--config-path", type=Path, default=Path.home() / ".config/opencode/opencode.json")
     parser.add_argument("--env-directory", type=Path, default=Path.home() / ".config/vllm")
     args = parser.parse_args()
     config_path = args.config_path
     mode_path = config_path.parent / ".llm-primary-mode"
-    model_env = read_env(args.env_directory / (args.local_key + ".env"))
-    local_id = model_env.get("SERVED_MODEL_NAME")
-    if not local_id:
-        raise SystemExit("SERVED_MODEL_NAME missing in vLLM model environment")
-    local_model = f"vllm/{local_id}"
-    output = int(model_env.get("DEFAULT_MAX_TOKENS", 4096))
-    raw_context = int(model_env.get("MAX_MODEL_LEN", 49152))
-    context = max(1024, raw_context - (output * 3 // 2))
-    base_url = f"http://localhost:{int(model_env.get('PORT', 8000))}/v1"
-
+    mvp_marker = config_path.parent / ".llm-web-mvp-delegation.json"
     if not config_path.is_file():
         raise SystemExit(f"Missing OpenCode config: {config_path}")
     lock_path = config_path.parent / ".llm-model-policy.lock"
@@ -90,24 +219,61 @@ def main():
         if not isinstance(data, dict):
             raise SystemExit("OpenCode config root must be a JSON object")
         saved_mode = mode_path.read_text(encoding="utf-8").strip() if mode_path.is_file() else None
-        if saved_mode not in ("gpt", "full-gpt", "local"):
+        configured_web_mode = next(
+            (mode for mode, model in WEB_MODELS.items() if data.get("model") == model), None
+        )
+        if configured_web_mode:
+            # Preserve the exact selected Web route across vLLM restarts,
+            # regardless of stale mode markers; never silently switch effort.
+            saved_mode = configured_web_mode
+        elif saved_mode not in MODES:
             if str(data.get("model", "")).startswith("openai/"):
                 saved_mode = ("full-gpt" if data.get("small_model") == GPT_ECONOMY_MODEL
                               else "gpt")
             else:
                 saved_mode = "local"
         selected_mode = saved_mode if args.mode == "keep" else args.mode
-        primary = GPT_MODEL if selected_mode in ("gpt", "full-gpt") else local_model
-        subagents = GPT_ECONOMY_MODEL if selected_mode == "full-gpt" else local_model
+        if selected_mode in WEB_MODELS and not args.status:
+            require_web_provider(data, selected_mode)
+        if args.local_key:
+            model_env = read_env(args.env_directory / (args.local_key + ".env"))
+            local_id = model_env.get("SERVED_MODEL_NAME")
+            if not local_id:
+                raise SystemExit("SERVED_MODEL_NAME missing in vLLM model environment")
+            local_model = f"vllm/{local_id}"
+            output = int(model_env.get("DEFAULT_MAX_TOKENS", 4096))
+            raw_context = int(model_env.get("MAX_MODEL_LEN", 49152))
+            context = max(1024, raw_context - (output * 3 // 2))
+            base_url = f"http://localhost:{int(model_env.get('PORT', 8000))}/v1"
+        elif selected_mode not in WEB_MODELS:
+            raise SystemExit("--local-key is required for local and existing GPT policies")
+        else:
+            local_model = None
+            context = output = None
+
+        if selected_mode in WEB_MODELS:
+            primary = subagents = WEB_MODELS[selected_mode]
+        else:
+            primary = GPT_MODEL if selected_mode in ("gpt", "full-gpt") else local_model
+            subagents = GPT_ECONOMY_MODEL if selected_mode == "full-gpt" else local_model
 
         if args.status:
             agents = data.get("agent", {})
-            backend = "Full GPT" if saved_mode == "full-gpt" else (
-                "GPT + local subagents" if saved_mode == "gpt" else "vLLM")
+            backend = {
+                "instant": "GPT-6.2 Instant Web",
+                "extra-high": "GPT-6.2 Extra High Web",
+                "full-gpt": "Full GPT",
+                "gpt": "GPT + local subagents",
+                "local": "vLLM",
+            }[saved_mode]
             print(f"primary-model={data.get('model')} backend={backend} mode={saved_mode}")
             print(f"subagent-model={agents.get('general', {}).get('model', '(inherited)')}")
             print(f"small-model={data.get('small_model')}")
-            print(f"vllm-current={local_model} vllm-context={context} vllm-output={output}")
+            if saved_mode in WEB_MODELS:
+                depth = data.get("experimental", {}).get("subagent_depth")
+                print("delegation=disabled (Web MVP)" if depth == 0 else "delegation=NOT CONFIGURED (Web MVP requires depth 0)")
+            if local_model is not None:
+                print(f"vllm-current={local_model} vllm-context={context} vllm-output={output}")
             for agent in PRIMARY_AGENTS + LOCAL_SUBAGENTS + LOCAL_HELPERS + ("compaction",):
                 config = agents.get(agent, {})
                 extra = f" variant={config['variant']}" if config.get("variant") else ""
@@ -139,18 +305,22 @@ def main():
         # OpenCode 1.18.31 uses the session's selected model when this
         # override is absent. A live TUI compact stays in its own event stream.
         agents.setdefault("compaction", {}).pop("model", None)
-        vllm = data.setdefault("provider", {}).setdefault("vllm", {})
-        vllm.setdefault("options", {})["baseURL"] = base_url
-        models = vllm.setdefault("models", {})
-        detail = models.get(local_id)
-        if not isinstance(detail, dict):
-            detail = {}
-        detail["name"] = model_env.get("DISPLAY_MODEL_NAME", local_id)
-        detail.setdefault("limit", {})["context"] = context
-        detail["limit"]["output"] = output
-        models[local_id] = detail
+        if args.local_key:
+            vllm = data.setdefault("provider", {}).setdefault("vllm", {})
+            vllm.setdefault("options", {})["baseURL"] = base_url
+            models = vllm.setdefault("models", {})
+            detail = models.get(local_id)
+            if not isinstance(detail, dict):
+                detail = {}
+            detail["name"] = model_env.get("DISPLAY_MODEL_NAME", local_id)
+            detail.setdefault("limit", {})["context"] = context
+            detail["limit"]["output"] = output
+            models[local_id] = detail
+        clear_mvp_marker = apply_web_mvp_scope(data, selected_mode in WEB_MODELS, mvp_marker)
         original_mode = stat.S_IMODE(config_path.stat().st_mode)
         atomic_write(config_path, json.dumps(data, indent="\t", ensure_ascii=False) + "\n", original_mode)
+        if clear_mvp_marker:
+            mvp_marker.unlink()
         inherit_marker = config_path.parent / ".compaction-inherits-session-model-since"
         if old_compactor_pinned or not inherit_marker.is_file():
             # Processes already running before this marker may still cache a
@@ -160,7 +330,8 @@ def main():
             atomic_write(inherit_marker, str(time.time()) + "\n", 0o600)
         if args.mode != "keep" or not mode_path.is_file():
             atomic_write(mode_path, selected_mode + "\n", 0o600)
-        print(f"OpenCode primary={primary}; subagents={subagents}; local-context={context}; mode={selected_mode}")
+        delegation = "disabled (Web MVP)" if selected_mode in WEB_MODELS else subagents
+        print(f"OpenCode primary={primary}; subagents={delegation}; local-context={context}; mode={selected_mode}")
 
 if __name__ == "__main__":
     main()

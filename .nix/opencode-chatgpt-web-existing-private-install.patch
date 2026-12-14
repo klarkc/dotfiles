@@ -1,0 +1,231 @@
+--- a/src/setup.ts
++++ b/src/setup.ts
+@@ -1,14 +1,15 @@
+ import { PRODUCT_NAME } from "./branding";
+-import { existsSync } from "node:fs";
++import { accessSync, constants, existsSync, lstatSync } from "node:fs";
+ import { randomBytes } from "node:crypto";
+ import { createServer } from "node:net";
+-import { join } from "node:path";
++import { dirname, join } from "node:path";
+ import type { AppConfig, BrowserInteractionMode, RuntimeMode, SubagentProtocol } from "./config";
+ import {
+   currentRuntimeCommand,
+   defaultBrokerEndpoint,
+   defaultConfig,
+   getConfigPath,
++  loadConfig,
+   loadConfigForSetup,
+   resolveInteractionConnectorIdentities,
+   saveConfig,
+@@ -44,7 +45,7 @@
+   restartService,
+   uninstallService,
+ } from "./service";
+-import { connectTunnel, createTunnelConfig, installRuntimeKey, installRuntimeKeyBytes, installTunnelClient, managedRuntimeKeyPath, stopTunnel, waitForTunnelReady } from "./tunnel";
++import { connectTunnel, createTunnelConfig, installRuntimeKey, installRuntimeKeyBytes, installTunnelClient, managedRuntimeKeyPath, stopTunnel, tunnelStatus, waitForTunnelReady } from "./tunnel";
+ import { getTunnelServiceStatus, installTunnelService, restartTunnelService, stopTunnelService, tunnelServiceDefinitionMatches, uninstallTunnelService } from "./tunnel-service";
+ import { VERSION } from "./version";
+ import { isOpenCodeWebsiteConnectorName, openCodeWebsiteConnectorName, type WebsiteMcpContract } from "./opencode/website-connector";
+@@ -581,6 +582,75 @@
+   }
+ }
+
++/**
++ * Attach the native provider to an already configured private Full Harness.
++ * This is deliberately separate from native tunnel setup and migration.
++ * No tunnel provisioning, controller startup, browser login, permission
++ * changes, service changes, or legacy-runtime cleanup are performed here.
++ * The reviewed enclosing private runtime is still required.
++ */
++export async function installExistingPrivateIngress(options: {
++  acknowledgedUnofficial: boolean;
++}): Promise<{ models: number }> {
++  if (!options.acknowledgedUnofficial) {
++    throw new Error("Explicit acknowledgement is required");
++  }
++  const config = loadConfig();
++  if (process.platform !== "linux" || config.mode !== "full"
++    || config.releaseVersion !== VERSION || config.host !== "127.0.0.1"
++    || config.purpose !== undefined || config.browserHost !== "launcher"
++    || config.browserInteractionMode !== "automatic"
++    || config.websiteMcpContract !== "opencode" || !config.browserHostDescriptorPath
++    || config.autoApproveToolCalls !== false || config.experimentalBiggerContext !== false
++    || !config.cloudflareMcp || config.tunnel || config.automaticTunnel || config.manualTunnel) {
++    throw new Error("An existing, dedicated private Full Harness configuration is required");
++  }
++  const uid = process.getuid?.();
++  if (uid === undefined || uid === 0) throw new Error("A private unprivileged runtime is required");
++  const privateFile = (path: string) => {
++    const info = lstatSync(path);
++    const parent = lstatSync(dirname(path));
++    if (!info.isFile() || info.uid !== uid || (info.mode & 0o077)
++      || !parent.isDirectory() || parent.uid !== uid || (parent.mode & 0o077)) {
++      throw new Error("Existing private runtime files and their directories must be owner-only");
++    }
++  };
++  privateFile(getConfigPath());
++  privateFile(config.cloudflareMcp.controllerPath);
++  privateFile(config.cloudflareMcp.configPath);
++  privateFile(config.browserHostDescriptorPath);
++  accessSync(config.cloudflareMcp.controllerPath, constants.X_OK);
++  const service = getServiceStatus();
++  const tunnelService = getTunnelServiceStatus();
++  if (service.installed || service.loaded || tunnelService.installed || tunnelService.loaded) {
++    throw new Error("Private launcher setup cannot migrate or replace an existing system service");
++  }
++  const requireReady = () => {
++    const status = tunnelStatus(config);
++    if (!status.ok || !status.ready || !status.healthy || !status.processRunning) {
++      throw new Error("Existing private ingress is not verified and ready");
++    }
++  };
++  requireReady();
++  preflightOpenCodeIntegration();
++  const capabilities = await inspectLauncherBrowserHost(config.browserHostDescriptorPath, {
++    detectCapabilities: true,
++    expectedProfile: "production",
++  });
++  if (capabilities.solAvailable !== true || capabilities.extraHighAvailable !== true) {
++    throw new Error("The authenticated launcher does not establish GPT-6.2 Extra High availability");
++  }
++  if (config.solAvailable !== capabilities.solAvailable
++    || config.extraHighAvailable !== capabilities.extraHighAvailable
++    || config.proAvailable !== capabilities.proAvailable) {
++    throw new Error("Configured model capabilities differ from authenticated launcher evidence");
++  }
++  const pluginBundle = await loadOpenCodeIdentityPluginBundle();
++  requireReady();
++  const integration = installOpenCodeIntegration(config, { pluginBundle });
++  return { models: integration.installed.models };
++}
++
+ export async function setup(options: SetupOptions): Promise<SetupResult> {
+   const { existing, config, launcherOwned } = prepareSetup(options);
+   preflightOpenCodeIntegration();
+--- a/src/cli.ts
++++ b/src/cli.ts
+@@ -30,7 +30,7 @@
+ import { runCommand } from "./process";
+ import { startServer } from "./server";
+ import { assertServiceIdle, cancelActiveTurns, getServiceStatus, installService, interruptActiveTurn, restartService, startService, stopService, uninstallService } from "./service";
+-import { existingFullSetupCredentials, preflightSetup, setup, type SetupOptions } from "./setup";
++import { existingFullSetupCredentials, installExistingPrivateIngress, preflightSetup, setup, type SetupOptions } from "./setup";
+ import { installRuntimeKeyBytes, managedRuntimeKeyPath, stopTunnel, tunnelStatus, waitForTunnelReady } from "./tunnel";
+ import { getTunnelServiceStatus, restartTunnelService, startTunnelService, stopTunnelService, uninstallTunnelService } from "./tunnel-service";
+ import { VERSION } from "./version";
+@@ -43,6 +43,7 @@
+ Usage:
+   codex-chatgpt-web setup --browser-only [options]
+   codex-chatgpt-web setup --full --tunnel-id ID --runtime-key-file PATH [options]
++  codex-chatgpt-web setup-existing-private  (attach provider to an already verified private runtime)
+   codex-chatgpt-web login
+   codex-chatgpt-web doctor [--json]
+   codex-chatgpt-web route <status|connect|disconnect>
+@@ -402,6 +403,18 @@
+   stdout.write("Restart OpenCode once so it loads the opencode-chatgpt-web provider and identity plugin.\n");
+ }
+
++async function existingPrivateSetupCommand(args: string[]): Promise<void> {
++  assertNoArgs(args);
++  stdout.write("This attaches OpenCode to an existing verified private launcher/ingress. "
++    + "It does not create, start, or migrate a tunnel. The software uses unofficial "
++    + "browser automation and must not evade usage limits or access controls.\n");
++  if (!await confirm("Install the provider into this private runtime?")) {
++    throw new Error("Setup cancelled");
++  }
++  const result = await installExistingPrivateIngress({ acknowledgedUnofficial: true });
++  stdout.write(`OpenCode integration installed: ${result.models} models. Restart OpenCode to load it.\n`);
++}
++
+ async function doctorCommand(args: string[]): Promise<void> {
+   const json = takeFlag(args, "--json");
+   assertNoArgs(args);
+@@ -610,6 +623,7 @@
+   }
+   if (command === "help") stdout.write(HELP);
+   else if (command === "setup") await setupCommand(args);
++  else if (command === "setup-existing-private") await existingPrivateSetupCommand(args);
+   else if (command === "login") await loginCommand(args);
+   else if (command === "doctor" || command === "status") await doctorCommand(args);
+   else if (command === "route") await routeCommand(args);
+--- /dev/null
++++ b/tests/setup-existing-private.test.ts
+@@ -0,0 +1,77 @@
++import { expect, spyOn, test } from "bun:test";
++import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import * as configModule from "../src/config";
++import * as integration from "../src/opencode/host-integration";
++import * as service from "../src/service";
++import * as tunnel from "../src/tunnel";
++import * as tunnelService from "../src/tunnel-service";
++import * as browserHost from "../src/launcher-browser-host";
++import { installExistingPrivateIngress } from "../src/setup";
++
++test("private provider installation requires explicit acknowledgement and an existing verified ingress", async () => {
++  const root = mkdtempSync(join(tmpdir(), "private-install-"));
++  const core = join(root, "core");
++  const control = join(root, "control");
++  mkdirSync(core, { mode: 0o700 });
++  mkdirSync(control, { mode: 0o700 });
++  const configPath = join(core, "config.json");
++  const descriptor = join(control, "browser.json");
++  const controller = join(control, "controller");
++  const controllerConfig = join(control, "ingress.json");
++  for (const p of [configPath, descriptor, controllerConfig]) writeFileSync(p, "{}", { mode: 0o600 });
++  writeFileSync(controller, "fixture, never executed", { mode: 0o700 });
++  const config = {
++    ...configModule.defaultConfig("full"),
++    browserHost: "launcher" as const,
++    browserHostDescriptorPath: descriptor,
++    websiteMcpContract: "opencode" as const,
++    extraHighAvailable: true,
++    cloudflareMcp: { controllerPath: controller, configPath: controllerConfig },
++  };
++  const load = spyOn(configModule, "loadConfig").mockReturnValue(config);
++  const status = spyOn(tunnel, "tunnelStatus").mockReturnValue({
++    ok: false, ready: false, healthy: false, processRunning: false, detail: "not ready",
++  });
++  const inspect = spyOn(browserHost, "inspectLauncherBrowserHost").mockResolvedValue({
++    url: "https://example.invalid", solAvailable: true, extraHighAvailable: true, proAvailable: false,
++  });
++  const install = spyOn(integration, "installOpenCodeIntegration").mockReturnValue({
++    installed: { models: 2 },
++  } as never);
++  const mocks = [load, status, inspect, install,
++    spyOn(configModule, "getConfigPath").mockReturnValue(configPath),
++    spyOn(integration, "preflightOpenCodeIntegration").mockImplementation(() => {}),
++    spyOn(integration, "loadOpenCodeIdentityPluginBundle").mockResolvedValue("export default {}"),
++    spyOn(service, "getServiceStatus").mockReturnValue({ installed: false, loaded: false } as never),
++    spyOn(tunnelService, "getTunnelServiceStatus").mockReturnValue({ installed: false, loaded: false } as never),
++  ];
++  try {
++    const run = () => installExistingPrivateIngress({ acknowledgedUnofficial: true });
++    await expect(installExistingPrivateIngress({ acknowledgedUnofficial: false })).rejects.toThrow("acknowledgement");
++    expect(load).not.toHaveBeenCalled();
++    await expect(run()).rejects.toThrow("not verified and ready");
++    expect(inspect).not.toHaveBeenCalled();
++    expect(install).not.toHaveBeenCalled();
++    status.mockReturnValue({ ok: true, ready: true, healthy: true, processRunning: true, detail: "fixture" });
++    inspect.mockResolvedValue({ url: "https://example.invalid", solAvailable: true, extraHighAvailable: false, proAvailable: false });
++    await expect(run()).rejects.toThrow("Extra High availability");
++    expect(install).not.toHaveBeenCalled();
++    inspect.mockResolvedValue({ url: "https://example.invalid", solAvailable: true, extraHighAvailable: true, proAvailable: true });
++    await expect(run()).rejects.toThrow("capabilities differ");
++    expect(install).not.toHaveBeenCalled();
++    inspect.mockResolvedValue({ url: "https://example.invalid", solAvailable: true, extraHighAvailable: true, proAvailable: false });
++    expect(await run()).toEqual({ models: 2 });
++    expect(install).toHaveBeenCalledTimes(1);
++    expect(install.mock.calls[0]?.[0]).toEqual(config);
++    // A readiness loss during capability inspection must not install.
++    status.mockReturnValueOnce({ ok: true, ready: true, healthy: true, processRunning: true, detail: "fixture" })
++      .mockReturnValueOnce({ ok: false, ready: false, healthy: false, processRunning: false, detail: "lost" });
++    await expect(run()).rejects.toThrow("not verified and ready");
++    expect(install).toHaveBeenCalledTimes(1);
++  } finally {
++    for (const mock of mocks.reverse()) mock.mockRestore();
++    rmSync(root, { recursive: true, force: true });
++  }
++});

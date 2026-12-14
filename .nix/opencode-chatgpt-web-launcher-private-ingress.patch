@@ -1,0 +1,210 @@
+--- a/electron/runtime-supervisor.cjs
++++ b/electron/runtime-supervisor.cjs
+@@ -314,7 +314,18 @@
+       }
+     }
+   };
+-  if (config.mode === "full") {
++  if (config.cloudflareMcp !== undefined) {
++    const cf = config.cloudflareMcp;
++    if (platform !== "linux" || config.mode !== "full" || config.websiteMcpContract !== "opencode"
++      || config.browserInteractionMode !== "automatic" || config.browserHost !== "launcher"
++      || config.autoApproveToolCalls !== false || config.experimentalBiggerContext === true
++      || config.tunnel || config.automaticTunnel || config.manualTunnel
++      || !cf || typeof cf !== "object" || Array.isArray(cf)
++      || Object.keys(cf).sort().join(",") !== "configPath,controllerPath"
++      || ![cf.controllerPath, cf.configPath].every(x => typeof x === "string" && path.isAbsolute(x))) {
++      throw new Error("Invalid isolated Cloudflare MCP transport");
++    }
++  } else if (config.mode === "full") {
+     validateTunnel(config.tunnel, "tunnel");
+     if (config.automaticTunnel !== undefined) validateTunnel(config.automaticTunnel, "automaticTunnel");
+     if (config.manualTunnel !== undefined) validateTunnel(config.manualTunnel, "manualTunnel");
+@@ -603,6 +614,16 @@
+   }
+
+   assertTunnelClientReady(config) {
++    if (config.cloudflareMcp) {
++      for (const key of ["controllerPath", "configPath"]) {
++        const info = fs.lstatSync(config.cloudflareMcp[key]);
++        if (!info.isFile() || info.uid !== process.getuid() || (info.mode & 0o077)) {
++          throw new Error("Cloudflare MCP controller/config must be private regular files");
++        }
++      }
++      fs.accessSync(config.cloudflareMcp.controllerPath, fs.constants.X_OK);
++      return;
++    }
+     const tunnel = config.tunnel;
+     if (!tunnel || !fs.existsSync(tunnel.binaryPath)) {
+       throw new Error(`Tunnel client is missing: ${tunnel?.binaryPath || "not configured"}`);
+@@ -656,6 +677,25 @@
+   }
+
+   async readTunnelHealth(config) {
++    if (config.cloudflareMcp) {
++      try {
++        const result = await this.runCloudflareCommand(config, "status");
++        if (result.code !== 0) throw new Error("Cloudflare status failed");
++        const state = JSON.parse(result.output);
++        if (state.backend !== "cloudflare" || typeof state.ready !== "boolean"
++          || typeof state.processRunning !== "boolean" || typeof state.healthy !== "boolean"
++          || typeof state.statusKnown !== "boolean" || typeof state.absent !== "boolean"
++          || !["stopped", "starting", "ready", "degraded", "unknown", "blocked"].includes(state.state)
++          || !(state.pid === null || Number.isSafeInteger(state.pid) && state.pid > 1)
++          || (state.ready && (!state.statusKnown || !state.healthy || !state.processRunning || state.state !== "ready" || !state.pid))) {
++          throw new Error("Invalid Cloudflare status");
++        }
++        return {...state, detail: "Cloudflare MCP: " + state.state};
++      } catch {
++        return {ready:false, pid:null, state:"unknown", processRunning:undefined, healthy:undefined,
++          absent:false, statusKnown:false, detail:"Cloudflare MCP readiness could not be verified"};
++      }
++    }
+     const tunnel = config.tunnel;
+     // `runtimes status` performs an optional control-plane lookup when the saved runtime key is
+     // available. The cleanup dry run is the official local-only inventory and never removes
+@@ -869,6 +909,16 @@
+   }
+
+   async waitForTunnelMcpTransport(config, timeoutMs = 10_000) {
++    if (config.cloudflareMcp) {
++      const deadline = Date.now() + timeoutMs;
++      do {
++        const health = await this.readTunnelHealth(config);
++        if (health.ready) return health;
++        if (tunnelRuntimeStopped(health)) throw new Error("Cloudflare MCP stopped");
++        await sleep(TUNNEL_HEALTH_POLL_INTERVAL_MS);
++      } while (Date.now() < deadline);
++      throw new Error("Cloudflare MCP ingress/transport readiness not verified");
++    }
+     if (!this.tunnelHealthBaseUrl) await this.discoverTunnelHealthBaseUrl(config);
+     const deadline = Date.now() + timeoutMs;
+     let health;
+@@ -938,6 +988,7 @@
+   }
+
+   async observeTunnelForMonitor(config) {
++    if (config.cloudflareMcp) return this.readTunnelHealth(config);
+     const local = await this.readLocalTunnelHealth();
+     if (local.statusKnown) return local;
+     try {
+@@ -1005,6 +1056,10 @@
+         }
+         return health;
+       }
++      if (config.cloudflareMcp && health.state === "blocked") {
++        this.stopping = true;
++        throw new Error("Cloudflare MCP authorization proof blocked activation");
++      }
+       if (tunnelRuntimeStopped(health)) {
+         throw new Error(`Tunnel managed runtime stopped during startup: ${health.detail}`);
+       }
+@@ -1032,6 +1087,10 @@
+     this.tunnelHealthBaseUrl = null;
+     try {
+       const existing = await this.waitForKnownTunnelStatus(config);
++      if (config.cloudflareMcp && existing.state === "blocked") {
++        this.stopping = true;
++        throw new Error("Cloudflare MCP authorization proof blocked activation");
++      }
+       if (existing.ready && !forceRestart) {
+         this.tunnel = {
+           pid: existing.pid,
+@@ -1088,6 +1147,7 @@
+   }
+
+   async runTunnelConnectCommand(config) {
++    if (config.cloudflareMcp) return this.runCloudflareCommand(config, "start", TUNNEL_START_TIMEOUT_MS);
+     const connection = await tunnelConnectionEnvironment({ resolveProxy: this.resolveProxy });
+     const contract = config.websiteMcpContract === "opencode"
+       ? "opencode"
+@@ -1158,6 +1218,13 @@
+             message: health.detail,
+           });
+         }
++        if (config.cloudflareMcp && health.state === "blocked") {
++          this.stopping = true;
++          this.stopTunnelMonitor();
++          this.tryWriteState("failed", "Cloudflare MCP authorization proof failed; automatic recovery disabled");
++          this.publishOperation?.({name:"runtime-recovery",status:"failed",message:"Cloudflare authorization proof failed"});
++          return;
++        }
+         if (health.ready) {
+           this.tunnelMonitorFailures = 0;
+           if (this.tunnel?.pid !== health.pid) {
+@@ -1595,8 +1662,7 @@
+       this.tunnel = null;
+       return;
+     }
+-    const tunnel = config.tunnel;
+-    if (!tunnel) throw new Error("launcher-owned tunnel has no runtime configuration");
++    if (!config.tunnel && !config.cloudflareMcp) throw new Error("launcher-owned tunnel has no runtime configuration");
+     this.stopTunnelMonitor();
+     let result;
+     try {
+@@ -1644,6 +1710,7 @@
+   }
+
+   async runTunnelStopCommand(config) {
++    if (config.cloudflareMcp) return this.runCloudflareCommand(config, "stop", 15_000);
+     const tunnel = config.tunnel;
+     if (!tunnel) throw new Error("launcher-owned tunnel has no runtime configuration");
+     return await this.runTunnelCommand(
+@@ -1654,12 +1721,27 @@
+     );
+   }
+
++  async runCloudflareCommand(config, action, timeoutMs = 5_000) {
++    this.assertTunnelClientReady(config);
++    const cf = config.cloudflareMcp;
++    // The subprocess sees only the dedicated lab environment. The config file
++    // supplies its private runtime directory and no API/admin token is needed.
++    const env = Object.fromEntries(["HOME","PATH","LANG","LC_ALL","SSL_CERT_FILE","SSL_CERT_DIR"]
++      .filter(key => process.env[key] !== undefined).map(key => [key,process.env[key]]));
++    return this.runManagedCommand(cf.controllerPath, path.dirname(cf.configPath),
++      [action, cf.configPath], timeoutMs, "Cloudflare MCP controller", env);
++  }
++
+   async runTunnelCommand(config, args, timeoutMs, label, env = process.env) {
+     const tunnel = config.tunnel;
+     if (!tunnel) throw new Error("launcher-owned tunnel has no runtime configuration");
++    return this.runManagedCommand(tunnel.binaryPath, tunnel.profileDir, args, timeoutMs, label, env);
++  }
++
++  async runManagedCommand(executable, cwd, args, timeoutMs, label, env) {
+     return await new Promise((resolve, reject) => {
+-      const child = spawn(tunnel.binaryPath, args, {
+-        cwd: tunnel.profileDir,
++      const child = spawn(executable, args, {
++        cwd,
+         env,
+         detached: DETACH_OWNED_CHILD,
+         stdio: ["ignore", "pipe", "pipe"],
+--- a/electron/runtime.cjs
++++ b/electron/runtime.cjs
+@@ -488,6 +488,14 @@
+     const interactionMode = requestedMode ?? config?.browserInteractionMode ?? "automatic";
+     if (interactionMode !== "automatic" && interactionMode !== "manual") {
+       throw new Error("Browser interaction mode must be automatic or manual");
++    }
++    if (config?.cloudflareMcp) {
++      return interactionMode === "automatic" && ["controllerPath","configPath"].every(key => {
++        try {
++          const info = fs.lstatSync(config.cloudflareMcp[key]);
++          return info.isFile() && info.uid === process.getuid() && (info.mode & 0o077) === 0;
++        } catch { return false; }
++      });
+     }
+     const explicitTunnel = interactionMode === "manual"
+       ? config?.manualTunnel
+@@ -1370,6 +1378,10 @@
+     if (this.currentOperation()) throw new Error(`Another launcher operation is active: ${this.currentOperation()}`);
+     const existing = this.runtimeConfigSnapshot();
+     const currentVersion = this.app.getVersion();
++    if (existing.config?.cloudflareMcp) {
++      if (existing.config.releaseVersion !== currentVersion) throw new Error("Explicit Cloudflare lab upgrade required");
++      return { updated: false };
++    }
+     const connectorMigrationRequired = existing.mode === "full"
+       && isLegacyConnectorName(validateConnectorName(existing.config?.appName));
+     const interactionMode = existing.config?.browserInteractionMode ?? "automatic";

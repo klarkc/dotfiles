@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import urlsplit
 
 TOOL = "bitbucket_read_bitbucketPullRequest"
 ROOT = Path(__file__).resolve().parents[2]
@@ -93,14 +94,93 @@ def token_available() -> bool:
         return False
 
 
+WEB_PROVIDER = "opencode-chatgpt-web"
+WEB_MODELS = {f"{WEB_PROVIDER}/{name}" for name in ("gpt-6.2-extra-high", "gpt-6.2-instant")}
+
+
+def validate_web_smoke_config(config: dict, model: str) -> None:
+    """Check the declared Web route and MVP scope before any model request.
+
+    Configuration is not proof of authentication. The bridge still verifies
+    the actual signed request and enforces its own ingress and approvals.
+    """
+    if model not in WEB_MODELS:
+        fail("unsupported configured Web smoke model")
+    providers = config.get("providers")
+    provider = providers.get(WEB_PROVIDER) if isinstance(providers, dict) else None
+    settings = provider.get("settings") if isinstance(provider, dict) else None
+    models = provider.get("models") if isinstance(provider, dict) else None
+    if (
+        not isinstance(settings, dict)
+        or provider.get("package") != "@opencode/ai/providers/openai/responses"
+        or settings.get("explicitToolInventory") is not True
+        or not isinstance(models, dict)
+        or model.split("/", 1)[1] not in models
+        or not set(models) <= {name.split("/", 1)[1] for name in WEB_MODELS}
+    ):
+        fail("selected Web smoke model is not installed; no provider fallback")
+    for key, entry in models.items():
+        if (
+            not isinstance(entry, dict)
+            or entry.get("modelID") != WEB_PROVIDER + "/" + key
+            or entry.get("disabled") is True
+            or entry.get("package", provider["package"]) != provider["package"]
+            or any(entry.get(name) for name in ("settings", "body", "headers", "variants"))
+        ):
+            fail("Web smoke model overrides are not supported")
+    if (
+        set(settings) - {"baseURL", "apiKey", "explicitToolInventory"}
+        or not isinstance(settings.get("apiKey"), str)
+        or not settings["apiKey"]
+        or provider.get("body")
+        or provider.get("headers")
+        or WEB_PROVIDER in (config.get("provider") or {})
+    ):
+        fail("Web smoke requires the installed authenticated provider configuration")
+    try:
+        route = urlsplit(settings.get("baseURL", ""))
+        loopback = (
+            route.scheme == "http"
+            and route.hostname == "127.0.0.1"
+            and route.port is not None
+            and route.username is None
+            and route.password is None
+            and route.path == "/v1"
+            and not route.query
+            and not route.fragment
+        )
+    except (ValueError, TypeError, AttributeError):
+        loopback = False
+    if not loopback:
+        fail("Web smoke requires the installed bridge's loopback route")
+    experimental = config.get("experimental")
+    if (
+        not isinstance(experimental, dict)
+        or type(experimental.get("subagent_depth")) is not int
+        or experimental["subagent_depth"] != 0
+    ):
+        fail("Web smoke requires MVP delegation depth zero")
+
+
 def choose_model(config: dict) -> str:
     explicit = os.environ.get("CODING_AGENTS_MODEL")
+    selected = config.get("model", "")
+    # A Web selection is authoritative, including when the provider has been
+    # disconnected. Fail rather than silently running the legacy OAuth smoke
+    # on another provider or at a different reasoning effort.
+    if isinstance(selected, str) and selected.startswith(WEB_PROVIDER + "/"):
+        if explicit and explicit != selected:
+            fail("explicit smoke model conflicts with selected Web model")
+        validate_web_smoke_config(config, selected)
+        return selected
+    if explicit and explicit.startswith(WEB_PROVIDER + "/"):
+        fail("select the installed Web MVP model before requesting its live smoke")
     if explicit:
         return explicit
     openai_models = list(config.get("provider", {}).get("openai", {}).get("models", {}))
     if token_available() and openai_models:
         return "openai/" + openai_models[0]
-    return config.get("model", "")
+    return selected
 
 
 
@@ -328,6 +408,64 @@ def selftest() -> None:
         fail("selftest: accepted non-OpenAI or non-OAuth credentials")
     if registered_openai_oauth({"openai": True}) or registered_openai_oauth(None):
         fail("selftest: accepted malformed credential registry")
+    # Web mode must never trigger the conventional OAuth model selection.
+    from unittest.mock import patch
+    web_fixture = {
+        "experimental": {"subagent_depth": 0},
+        "provider": {"openai": {"models": {"gpt-5.6-sol": {}}}},
+        "providers": {WEB_PROVIDER: {
+            "package": "@opencode/ai/providers/openai/responses",
+            "settings": {
+                "baseURL": "http://127.0.0.1:17841/v1",
+                "apiKey": "FIXTURE_ONLY",
+                "explicitToolInventory": True,
+            },
+            "models": {model.split("/", 1)[1]: {"modelID": model} for model in WEB_MODELS},
+        }},
+    }
+    for model in WEB_MODELS:
+        with patch.dict(os.environ, {"CODING_AGENTS_MODEL": ""}):
+            assert choose_model({**web_fixture, "model": model}) == model
+            try:
+                choose_model({**web_fixture, "model": model, "providers": {}})
+            except SystemExit as exc:
+                assert "no provider fallback" in str(exc)
+            else:
+                fail("selftest accepted disconnected Web fallback")
+        with patch.dict(os.environ, {"CODING_AGENTS_MODEL": "openai/gpt-5.6-sol"}):
+            try:
+                choose_model({**web_fixture, "model": model})
+            except SystemExit as exc:
+                assert "conflicts" in str(exc)
+            else:
+                fail("selftest accepted conflicting OAuth smoke model")
+    # Exercise invalid declared configurations without contacting a provider.
+    import copy
+
+    web_model = WEB_PROVIDER + "/gpt-6.2-extra-high"
+    for case in ("wrong_endpoint", "missing_key", "body_override", "model_override", "depth", "explicit_only"):
+        bad = copy.deepcopy(web_fixture)
+        bad["model"] = web_model
+        settings = bad["providers"][WEB_PROVIDER]["settings"]
+        if case == "wrong_endpoint":
+            settings["baseURL"] = "https://example.invalid/v1"
+        elif case == "missing_key":
+            settings.pop("apiKey")
+        elif case == "body_override":
+            bad["providers"][WEB_PROVIDER]["body"] = {"tools": []}
+        elif case == "model_override":
+            bad["providers"][WEB_PROVIDER]["models"]["gpt-6.2-extra-high"]["settings"] = {"reasoningEffort": "low"}
+        elif case == "depth":
+            bad["experimental"]["subagent_depth"] = 1
+        elif case == "explicit_only":
+            bad["model"] = "vllm/fixture"
+        with patch.dict(os.environ, {"CODING_AGENTS_MODEL": web_model}):
+            try:
+                choose_model(bad)
+            except SystemExit:
+                pass
+            else:
+                fail("selftest accepted invalid Web configuration: " + case)
     if model_timeout_seconds("openai/gpt-5.6-sol") != 180:
         fail("selftest: remote model timeout changed")
     if model_timeout_seconds("vllm/qwen3.8-27b") != 1200:
@@ -349,6 +487,8 @@ def selftest() -> None:
         fail("selftest: v2 only-approved-tool policy absent")
     if v2["agents"]["check"]["permissions"][0]["effect"] != "deny":
         fail("selftest: v2 fail-closed policy absent")
+    if v2["experimental"]["subagent_depth"] != 0:
+        fail("selftest: native smoke must be a single primary session")
     if opencode_runtime_args("Flags: --pure") != ["--pure"]:
         fail("selftest: old CLI pure mode not detected")
     if opencode_runtime_args("Flags: --standalone") != ["--standalone"]:
@@ -414,6 +554,7 @@ def v2_smoke_config(config: dict, mcp: dict, agent_name: str,
         },
     }
     result["default_agent"] = agent_name
+    result["experimental"] = {**(result.get("experimental") or {}), "subagent_depth": 0}
     return result
 
 
@@ -450,6 +591,8 @@ def main() -> None:
         fail("OpenCode OAuth credentials unavailable")
 
     runtime_args = opencode_runtime_args_live(os.environ.copy())
+    if model in WEB_MODELS and runtime_args != ["--standalone"]:
+        fail("Web MVP smoke requires the native OpenCode runtime")
 
     with tempfile.TemporaryDirectory(prefix="bitbucket-agent-e2e-") as tmp:
         test_config = smoke_tool_output_config(config)
@@ -540,7 +683,7 @@ def main() -> None:
                 category = "model endpoint refused connection"
             elif "unsupported" in details and "vllm/" in details:
                 category = "configured vLLM model unsupported by current OpenCode runtime"
-            elif "model not found" in details or "modelnotfound" in details:
+            elif any(marker in details for marker in ("model not found", "modelnotfound", "model unavailable", "modelunavailableerror")):
                 category = "configured model unavailable"
             elif "unauthorized" in details or "status 401" in details:
                 category = "provider authorization failed"

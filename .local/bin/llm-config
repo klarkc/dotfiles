@@ -17,7 +17,7 @@ choices=(
 
 usage() {
   cat <<'EOF'
-Usage: llm-config [gpt|full-gpt|qwen3.6-35B-a3b|qwen3.6-27B]
+Usage: llm-config [extra-high|instant|gpt|full-gpt|qwen3.6-35B-a3b|qwen3.6-27B]
        llm-config [--status|--sessions|--preflight|--restore-environment]
        llm-config --handoff SESSION_ID
        llm-config --queue
@@ -25,6 +25,8 @@ Usage: llm-config [gpt|full-gpt|qwen3.6-35B-a3b|qwen3.6-27B]
        llm-config --queue-cancel SESSION_ID
 
 Primary OpenCode models:
+  extra-high          Select GPT-6.2 Extra High Web (MVP, no subagents)
+  instant             Select GPT-6.2 Instant Web (MVP, no subagents)
   gpt                 GPT-6.1 Sol for Build, Plan, Design, Learn; vLLM for subagents
   full-gpt            GPT-6.1 Sol (medium) for Build, Plan, Design, Learn;
                       GPT-6 Luna (low/none) for General, Explore, Scout and helpers
@@ -50,6 +52,8 @@ Set
 LLM_CONFIG_CONFIRM_TIMEOUT to change the timeout PER AGENT TYPE.
 --sessions lists OpenCode processes without making changes.
 In full-gpt, the default and small models are GPT; vLLM is not needed.
+Web modes require a verified native bridge installation and do not run
+the legacy TUI transition queue. Finish existing sessions before switching.
 Luna is lighter than Sol, but that does not guarantee a longer ChatGPT
 five-hour usage window. The compaction agent inherits the TUI's current model.
 For old OpenCode TUIs
@@ -291,9 +295,18 @@ route_primary() {
   finish_transition
 }
 case "$pick" in
+  extra-high|instant)
+    # No vLLM target, automatic session migration, or service restart.
+    exec "$policy" --mode "$1"
+    ;;
   gpt|openai/gpt-6.1-sol) route_primary gpt; exit 0 ;;
   full-gpt) route_primary full-gpt; exit 0 ;;
-  --status|status) "$policy" --status --local-key "$(active_local_model)"; exit 0 ;;
+  --status|status)
+    if key="$(active_local_model 2>/dev/null)"; then
+      exec "$policy" --status --local-key "$key"
+    fi
+    exec "$policy" --status
+    ;;
   --preflight) "$HOME/.local/bin/opencode-context-preflight"; exit 0 ;;
   --sessions|--list-sessions) "$transition" list; exit 0 ;;
 esac

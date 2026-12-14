@@ -1,0 +1,622 @@
+--- a/src/chatgpt-web-models.ts
++++ b/src/chatgpt-web-models.ts
+@@ -22,7 +22,7 @@
+
+ export type ChatGptWebCodexEffort = "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
+ export type ChatGptWebAdapterEffort = "low" | "medium" | "high" | "xhigh" | "max";
+-export type ChatGptWebModelFamily = "5.6" | "6";
++export type ChatGptWebModelFamily = "5.6" | "6" | "6.2";
+
+ /**
+  * Measured Plus browser transport windows, including the fixed hidden ChatGPT platform reserve.
+@@ -123,6 +123,8 @@
+   effort: ChatGptWebAdapterEffort,
+   modelFamily?: ChatGptWebModelFamily,
+ ): boolean {
++  // The experimental 6.2 smoke uses standard context only.
++  if (modelFamily === "6.2") return false;
+   if (backendModel === CHATGPT_WEB_LUNA_BACKEND_MODEL) return effort === "low" || effort === "medium";
+   return backendModel === CHATGPT_WEB_BACKEND_MODEL && (
+     modelFamily !== "6" || effort !== "low"
+@@ -537,8 +539,38 @@
+   },
+ ];
+
++// Local validation variant: no reasoning model or manual route is exposed.
++export const INSTANT_VALIDATION_ROUTE: ChatGptWebAutomaticModelRoute = {
++  slug: "chatgpt-web/gpt-6.2-instant",
++  displayName: "GPT-6.2 Instant (Web)",
++  description: "GPT-6.2 with fixed Instant effort; no automatic model fallback.",
++  interactionMode: "automatic",
++  backendModel: CHATGPT_WEB_BACKEND_MODEL,
++  modelFamily: "6.2",
++  codexEffort: "low",
++  adapterEffort: "low",
++  supportedCodexEfforts: ["low"],
++  requiresPro: false,
++};
++
++// Explicit fixed-effort routes: a requested model cannot fall back to
++// another model or another reasoning effort. The existing Instant-only
++// experiment remains preserved in its original source tree.
++export const GPT62_EXTRA_HIGH_ROUTE: ChatGptWebAutomaticModelRoute = {
++  ...INSTANT_VALIDATION_ROUTE,
++  slug: "chatgpt-web/gpt-6.2-extra-high",
++  displayName: "GPT-6.2 Extra High (Web)",
++  description: "GPT-6.2 with fixed Extra High effort when available to the account.",
++  codexEffort: "xhigh",
++  adapterEffort: "xhigh",
++  supportedCodexEfforts: ["xhigh"],
++  requiresExtraHigh: true,
++};
++
+ const routesBySlug = new Map(
+   [
++    INSTANT_VALIDATION_ROUTE,
++    GPT62_EXTRA_HIGH_ROUTE,
+     CHATGPT_WEB_ZERO_RISK_MODEL_ROUTE,
+     CHATGPT_WEB_ZERO_RISK_PRO_MODEL_ROUTE,
+     ...CHATGPT_WEB_LUNA_MODEL_ROUTES,
+@@ -558,23 +590,13 @@
+   capabilities: ChatGptWebAccountCapabilities,
+   includeLegacy = false,
+ ): readonly ChatGptWebModelRoute[] {
+-  if (capabilities.browserInteractionMode === "manual") {
+-    if (capabilities.experimentalBiggerContext) {
+-      throw new Error("Zero Risk does not support Bigger Context");
+-    }
+-    return capabilities.zeroRiskProEnabled
+-      ? [CHATGPT_WEB_ZERO_RISK_MODEL_ROUTE, CHATGPT_WEB_ZERO_RISK_PRO_MODEL_ROUTE]
+-      : [CHATGPT_WEB_ZERO_RISK_MODEL_ROUTE];
+-  }
+-  if (!capabilities.solAvailable) return includeLegacy
+-    ? [...CHATGPT_WEB_LUNA_MODEL_ROUTES, CHATGPT_WEB_LEGACY_LUNA_MODEL_ROUTE, CHATGPT_WEB_LUNA_THINK_MODEL_ROUTE]
+-    : CHATGPT_WEB_LUNA_MODEL_ROUTES;
+-  const candidates = includeLegacy
+-    ? [...CHATGPT_WEB_MODEL_ROUTES, ...CHATGPT_WEB_LEGACY_MODEL_ROUTES]
+-    : CHATGPT_WEB_MODEL_ROUTES;
+-  return candidates.filter(route =>
+-    (!route.requiresPro || capabilities.proAvailable)
+-    && (!route.requiresExtraHigh || capabilities.extraHighAvailable));
++  if (capabilities.browserInteractionMode === "manual" || !capabilities.solAvailable
++    || capabilities.experimentalBiggerContext) {
++    return [];
++  }
++  return capabilities.extraHighAvailable === true
++    ? [GPT62_EXTRA_HIGH_ROUTE, INSTANT_VALIDATION_ROUTE]
++    : [INSTANT_VALIDATION_ROUTE];
+ }
+
+ /** Live per-model limits the bridge enforces: the measured window plus the
+@@ -607,37 +629,12 @@
+   capabilities: ChatGptWebAccountCapabilities,
+   reasoning?: string,
+ ): ChatGptWebModelRoute {
+-  if (capabilities.browserInteractionMode === "manual" && capabilities.experimentalBiggerContext) {
+-    throw new Error("Zero Risk does not support Bigger Context");
+-  }
+-  const route = routesBySlug.get(modelId);
+-  if (!route) throw new Error(`ChatGPT web model is not enabled: ${modelId}`);
+-  if (capabilities.browserInteractionMode === "manual") {
+-    if (route.interactionMode !== "manual") {
+-      throw new Error(`${route.displayName} is not available while Zero Risk is enabled`);
+-    }
+-    if (route === CHATGPT_WEB_ZERO_RISK_PRO_MODEL_ROUTE && !capabilities.zeroRiskProEnabled) {
+-      throw new Error(`${route.displayName} is not enabled in Zero Risk model settings`);
+-    }
+-    return route;
+-  }
+-  if (route.interactionMode === "manual") {
+-    throw new Error(`${route.displayName} is only available while Zero Risk is enabled`);
+-  }
+-  if (route.backendModel === CHATGPT_WEB_LUNA_BACKEND_MODEL) {
+-    if (capabilities.solAvailable) {
+-      throw new Error(`${route.displayName} is only available for Luna-only accounts`);
+-    }
+-    return resolveRouteEffort(route, capabilities, reasoning);
+-  }
+-  if (!capabilities.solAvailable) {
+-    throw new Error(`${route.displayName} is not available for this Luna-only account`);
+-  }
+-  if ((route.requiresPro && !capabilities.proAvailable)
+-    || (route.requiresExtraHigh && !capabilities.extraHighAvailable)) {
+-    throw new Error(`${route.displayName} is not available for this account`);
+-  }
+-  return resolveRouteEffort(route, capabilities, reasoning);
++  const route = availableChatGptWebModelRoutes(capabilities).find(candidate => candidate.slug === modelId);
++  if (!route || route.interactionMode !== "automatic"
++    || (reasoning !== undefined && reasoning !== route.codexEffort)) {
++    throw new Error("GPT-6.2 Web route rejected an unavailable model or mismatched effort before submission");
++  }
++  return route;
+ }
+
+ function resolveRouteEffort(
+--- a/src/config.ts
++++ b/src/config.ts
+@@ -99,6 +99,13 @@
+   profileDir: string;
+   profileName: string;
+   alias: string;
++}
++
++/** Dedicated Linux lab transport. The controller owns the Cloudflare process
++ * and verifies the protected ingress; the native OpenAI tunnel is not used. */
++export interface CloudflareMcpConfig {
++  controllerPath: string;
++  configPath: string;
+ }
+
+ export interface AppConfig {
+@@ -140,6 +147,7 @@
+   controlToken: string;
+   runtimeCommand: string[];
+   acknowledgedUnofficialAt?: string;
++  cloudflareMcp?: CloudflareMcpConfig;
+   tunnel?: TunnelConfig;
+   automaticTunnel?: TunnelConfig;
+   manualTunnel?: TunnelConfig;
+@@ -403,6 +411,7 @@
+   const path = getConfigPath();
+   if (!existsSync(path)) throw new Error(`Configuration is missing: ${path}. Run codex-chatgpt-web setup first.`);
+   const raw = JSON.parse(stripUtf8Bom(readFileSync(path, "utf8"))) as Record<string, unknown>;
++  if (raw.cloudflareMcp !== undefined) throw new Error("Cloudflare lab requires explicit setup; native tunnel migration refused");
+   if (raw.version === 1 && raw.mode === "pro-only") {
+     raw.version = 2;
+     raw.mode = "browser-only";
+@@ -530,7 +539,18 @@
+       }
+     }
+   };
+-  if (parsed.mode === "full") {
++  if (parsed.cloudflareMcp !== undefined) {
++    const cf = parsed.cloudflareMcp;
++    if (process.platform !== "linux" || parsed.mode !== "full" || parsed.websiteMcpContract !== "opencode"
++      || browserInteractionMode !== "automatic" || parsed.browserHost !== "launcher"
++      || parsed.autoApproveToolCalls !== false || parsed.experimentalBiggerContext === true
++      || parsed.tunnel || parsed.automaticTunnel || parsed.manualTunnel
++      || !cf || typeof cf !== "object" || Array.isArray(cf)
++      || Object.keys(cf).sort().join(",") !== "configPath,controllerPath"
++      || ![cf.controllerPath, cf.configPath].every(x => typeof x === "string" && isAbsolute(x))) {
++      throw new Error("Invalid isolated Cloudflare MCP transport");
++    }
++  } else if (parsed.mode === "full") {
+     validateTunnel(parsed.tunnel, "tunnel");
+     if (parsed.automaticTunnel !== undefined) validateTunnel(parsed.automaticTunnel, "automaticTunnel");
+     if (parsed.manualTunnel !== undefined) validateTunnel(parsed.manualTunnel, "manualTunnel");
+--- a/src/doctor.ts
++++ b/src/doctor.ts
+@@ -216,7 +216,13 @@
+   }
+   checks.push(...await proxyChecks(config));
+
+-  if (config.mode === "full") {
++  if (config.cloudflareMcp) {
++    const runtime = tunnelStatus(config);
++    checks.push({id:"tunnel-runtime", status:runtime.ok ? "ok" : "error",
++      message:runtime.ok ? "Dedicated Cloudflare MCP ingress is ready" : "Cloudflare MCP ingress is not verified",
++      detail:runtime.detail});
++    checks.push({id:"connector", status:"warning", message:"Verify the private OAuth connector in ChatGPT before tool turns"});
++  } else if (config.mode === "full") {
+     const settings = config.tunnel!;
+     if (!existsSync(settings.binaryPath)) {
+       checks.push({ id: "tunnel-binary", status: "error", message: `tunnel-client is missing: ${settings.binaryPath}` });
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -1,3 +1,4 @@
++import { tunnelStatus as privateMcpStatus } from "./tunnel";
+ import { chatGptWebTraceId, createChatGptWebAdapter } from "./adapters/chatgpt-web";
+ import { closeChatGptBrowserWorkers } from "./adapters/chatgpt-web/browser-worker";
+ import { closeTurnBrokers, TurnBroker } from "./adapters/chatgpt-web/turn-broker";
+@@ -1454,6 +1455,11 @@
+           headers: { "content-type": "text/plain; charset=utf-8" },
+         });
+       }
++      if (config.cloudflareMcp && req.method === "POST"
++        && ["/v1/responses", "/v1/responses/compact"].includes(url.pathname)
++        && !privateMcpStatus(config).ok) {
++        return formatErrorResponse(503, "server_error", "Private Cloudflare MCP ingress is not verified");
++      }
+       if (req.method === "POST" && url.pathname === "/v1/responses") {
+         if (draining) return formatErrorResponse(503, "server_error", "codex-chatgpt-web is draining for a requested service operation");
+         return httpTurns.track(
+--- a/src/tunnel.ts
++++ b/src/tunnel.ts
+@@ -447,6 +447,17 @@
+ }
+
+ export function tunnelStatus(config: AppConfig): TunnelRuntimeStatus {
++  if (config.cloudflareMcp) {
++    try {
++      const result = runCommand(config.cloudflareMcp.controllerPath, ["status", config.cloudflareMcp.configPath], {timeout: 4000});
++      const x = JSON.parse(result.stdout);
++      const ready = result.status === 0 && x.backend === "cloudflare" && x.statusKnown === true
++        && x.ready === true && x.healthy === true && x.processRunning === true
++        && x.state === "ready" && Number.isSafeInteger(x.pid) && x.pid > 1;
++      return {ok:ready, ready, healthy:ready, processRunning:x.processRunning === true,
++        state:ready ? "ready" : "unknown", detail:ready ? "Cloudflare MCP verified" : "Cloudflare MCP not verified"};
++    } catch { return {ok:false,ready:false,healthy:false,processRunning:false,detail:"Cloudflare MCP status unavailable"}; }
++  }
+   const settings = tunnel(config);
+   if (!existsSync(settings.binaryPath)) {
+     return { ok: false, processRunning: false, healthy: false, ready: false, detail: `Missing ${settings.binaryPath}` };
+--- a/src/types.ts
++++ b/src/types.ts
+@@ -8,7 +8,7 @@
+   options: CodexRequestOptions;
+   _rawBody?: unknown;
+   /** Set only by the trusted Web route, never parsed from caller-supplied model metadata. */
+-  _chatgptModelFamily?: "5.6" | "6";
++  _chatgptModelFamily?: "5.6" | "6" | "6.2";
+   /** Authenticated OpenCode owner, attached inside the bridge after signature verification. */
+   _openCodeTurn?: Readonly<OpenCodeTurnClaims>;
+   /** Number of leading raw input items restored from local previous_response_id state. */
+--- a/src/chatgpt-ui/model-picker.ts
++++ b/src/chatgpt-ui/model-picker.ts
+@@ -40,8 +40,21 @@
+ const GPT56_ROW = /^GPT[-\s]?5\.6\s+Sol(?:\s+Pro)?$/i;
+
+ export async function chatGptModelOption(menu: Locator, requested: {
+-  version: "5.6" | "6"; name: "sol" | "astra";
++  version: "5.6" | "6" | "6.2"; name: "sol" | "astra";
+ }): Promise<Locator> {
++  if (requested.version === "6.2") {
++    // Prefer the explicit visible version. An already selected Latest row can be
++    // the target on the alternate rollout, but never supplies version evidence.
++    const explicit = menu.getByRole("menuitemradio", {
++      name: /^GPT[-\s]?6\.2$/i, exact: true, includeHidden: true,
++    });
++    if (await explicit.count() !== 0) return explicit;
++    const latest = menu.getByRole("menuitemradio", {
++      name: /^Latest$/i, exact: true, includeHidden: true,
++    });
++    if (await latest.count() === 1 && await latest.getAttribute("aria-checked") === "true") return latest;
++    return explicit;
++  }
+   if (requested.version === "6") {
+     const named = menu.getByRole("menuitemradio", {
+       name: NAMED_GPT6_ROWS[requested.name], exact: true, includeHidden: true,
+--- a/src/opencode/provider-catalog.ts
++++ b/src/opencode/provider-catalog.ts
+@@ -20,7 +20,7 @@
+ export interface OpenCodeProviderEntry {
+   name: string;
+   package: string;
+-  settings: { baseURL: string; apiKey: string };
++  settings: { baseURL: string; apiKey: string; explicitToolInventory: true };
+   models: Record<string, OpenCodeProviderModel>;
+ }
+
+@@ -46,9 +46,9 @@
+       limit: { context: limits.autoCompactTokenLimit, output: Math.min(16_384, Math.floor(limits.contextWindow / 8)) },
+     } satisfies OpenCodeProviderModel];
+   }));
+-  const defaultRoute = routes.find(route => route.slug === "chatgpt-web/gpt-6-sol") ?? routes[0]!;
++  const defaultRoute = routes.find(route => route.slug === "chatgpt-web/gpt-6.2-extra-high") ?? routes[0]!;
+   return {
+-    provider: { name: OPENCODE_PROVIDER_NAME, package: OPENCODE_PROVIDER_PACKAGE, settings: { baseURL, apiKey }, models },
++    provider: { name: OPENCODE_PROVIDER_NAME, package: OPENCODE_PROVIDER_PACKAGE, settings: { baseURL, apiKey, explicitToolInventory: true }, models },
+     defaultModel: `${OPENCODE_PROVIDER_ID}/${defaultRoute.slug.slice("chatgpt-web/".length)}`,
+   };
+ }
+--- a/src/adapters/chatgpt-web/browser-helper-main.ts
++++ b/src/adapters/chatgpt-web/browser-helper-main.ts
+@@ -26,7 +26,7 @@
+     traceId: string;
+     modelId: string;
+     reasoning?: string;
+-    modelFamily?: "5.6" | "6";
++    modelFamily?: "5.6" | "6" | "6.2";
+     capabilities: ChatGptWebCapabilities;
+     nativeConnector?: boolean;
+     resumeAvailable?: boolean;
+--- a/src/adapters/chatgpt-web/browser-worker.ts
++++ b/src/adapters/chatgpt-web/browser-worker.ts
+@@ -644,7 +644,7 @@
+ }
+
+ type SelectedChatGptWebModelMode = ChatGptWebModelMode & {
+-  modelFamily?: "5.6" | "6";
++  modelFamily?: "5.6" | "6" | "6.2";
+   selection?: { url: string; label: string };
+   usageModel?: ChatGptUsageModel;
+ };
+@@ -1118,7 +1118,7 @@
+   traceId: string;
+   modelId: string;
+   reasoning?: string;
+-  modelFamily?: "5.6" | "6";
++  modelFamily?: "5.6" | "6" | "6.2";
+   capabilities: ChatGptWebCapabilities;
+   prepare: () => Promise<CompiledChatGptWebPrompt & { release: () => void }>;
+   prepareResume?: () => Promise<CompiledChatGptWebPrompt & { release: () => void }>;
+@@ -2386,8 +2386,13 @@
+     capabilities: ChatGptWebCapabilities,
+     captureDiagnostic?: (checkpoint: string) => Promise<void>,
+     trackUsage = false,
+-    modelFamily?: "5.6" | "6",
++    modelFamily?: "5.6" | "6" | "6.2",
+   ): Promise<SelectedChatGptWebModelMode> {
++    if (modelFamily !== "6.2" || modelId !== CHATGPT_WEB_MODEL_ID
++      || (reasoning !== "low" && reasoning !== "xhigh")
++      || (reasoning === "xhigh" && capabilities.extraHighAvailable !== true)) {
++      throw new Error("GPT-6.2 Web route rejected an unavailable model or mismatched effort before submission");
++    }
+     const mode = resolveChatGptWebModelMode(modelId, reasoning, capabilities);
+     const composer = await this.activeComposer(page);
+     const composerForm = composer.locator("xpath=ancestor::form[1]");
+@@ -2547,7 +2552,12 @@
+   }
+
+   private async assertSelectedEffort(page: Page, mode: SelectedChatGptWebModelMode, verifyFamily = true): Promise<void> {
+-    if (!mode.selection) return;
++    if (!mode.selection) {
++      if (mode.modelFamily === "6.2") {
++        throw chatGptModelControlUnavailableAdapterError("Missing verified GPT-6.2 selection before submission");
++      }
++      return;
++    }
+     const composer = await this.activeComposer(page);
+     const controls = composer.locator("xpath=ancestor::form[1]")
+       .locator(CHATGPT_EFFORT_CONTROL_SELECTOR).filter({ visible: true });
+@@ -2562,9 +2572,29 @@
+         "ChatGPT did not retain the selected effort in its ready composer; the message was not submitted",
+       );
+     }
++    // Instant retains its exact versioned composer check. The observed
++    // Extra High rollout has a separate effort-only trigger. That label
++    // proves effort, not model identity: the checked model row and exact
++    // menu announcements are mandatory in selectModelAndEffort and again
++    // in the final onSendActivated check.
++    const exact62 = mode.effort === "low"
++      ? /^\s*(?:GPT[-\s]?)?6\.2\s+Instant\s*$/i
++      : mode.effort === "xhigh"
++        ? /^\s*(?:(?:GPT[-\s]?)?6\.2\s+)?Extra High\s*$/i
++        : undefined;
++    if (mode.modelFamily === "6.2" && (!exact62 || !exact62.test(mode.selection.label))) {
++      throw new ChatGptWebAdapterError(
++        "GPT-6.2 requested effort was not positively verified in the ready composer; no message was sent",
++        { status: 400, errorType: "invalid_request_error", code: "model_version_unavailable", retryable: false },
++      );
++    }
+     if (verifyFamily && mode.modelFamily && mode.uiEffortIndex !== null) {
+       const menu = await activateChatGptEffortMenu(page, control);
+       try {
++        const available = await readChatGptEffortSnapshot(menu.sliderContainer);
++        if (!available.available[mode.uiEffortIndex]) {
++          throw chatGptModelControlUnavailableAdapterError("Requested effort is no longer available; no message was sent");
++        }
+         await assertChatGptModelFamily(menu, mode.modelFamily, mode.effort, mode.uiEffortIndex);
+       } finally {
+         await page.keyboard.press("Escape");
+@@ -4061,7 +4091,7 @@
+         // Smoke owns its model selection; capability inspection only reads the resulting range.
+         const activation = await activateChatGptEffortMenu(page, control);
+         abortSignal?.throwIfAborted();
+-        const selected = await selectChatGptModelFamily(activation, "5.6", () => activateChatGptEffortMenu(page, control));
++        const selected = await selectChatGptModelFamily(activation, "6.2", () => activateChatGptEffortMenu(page, control), "low");
+         account = await readChatGptEffortCapabilities(selected, { signal: abortSignal });
+       } finally {
+         await page.keyboard.press("Escape").catch(() => {});
+@@ -4070,14 +4100,20 @@
+     // Core smoke runs before the optional MCP connector is configured, so it must remain a
+     // browser-only transport check. Connector setup has its own explicit verification operation.
+     const capabilities: ChatGptWebCapabilities = { ...account, localToolsEnabled: false };
+-    const modelId = account.solAvailable ? CHATGPT_WEB_MODEL_ID : CHATGPT_WEB_LUNA_MODEL_ID;
+-    const reasoning = account.solAvailable ? "high" : "low";
++    if (!account.solAvailable) {
++      throw new Error("Instant-only validation requires a positively identified paid model picker; no message was sent");
++    }
++    const modelId = CHATGPT_WEB_MODEL_ID;
++    const reasoning = "low";
+     const mode = resolveChatGptWebModelMode(modelId, reasoning, capabilities);
++    if (mode.displayLabel !== "Instant") {
++      throw new Error("Instant-only validation rejected a non-Instant mode; no message was sent");
++    }
+     const traceId = `smoke_${randomUUID().replaceAll("-", "")}`;
+     const response = await this.runBrowserTurn({
+       traceId,
+       modelId,
+-      modelFamily: account.solAvailable ? "5.6" : undefined,
++      modelFamily: "6.2",
+       reasoning,
+       capabilities,
+       prepare: async () => ({ text: CHATGPT_SMOKE_TEXT, images: [], release: () => {} }),
+@@ -4974,6 +5010,11 @@
+     const browserCapabilities = turn.nativeConnector
+       ? { ...turn.capabilities, localToolsEnabled: true }
+       : turn.capabilities;
++    if (turn.modelFamily !== "6.2" || turn.modelId !== CHATGPT_WEB_MODEL_ID
++      || (turn.reasoning !== "low" && turn.reasoning !== "xhigh")
++      || (turn.reasoning === "xhigh" && browserCapabilities.extraHighAvailable !== true)) {
++      throw new Error("GPT-6.2 Web route rejected an unavailable model or mismatched effort before submission");
++    }
+     const requestedMode = resolveChatGptWebModelMode(turn.modelId, turn.reasoning, browserCapabilities);
+     const prepare = reuseConversation ? turn.prepareResume : turn.prepare;
+     if (!prepare) throw new Error("The retained ChatGPT conversation has no continuation prompt");
+--- a/src/adapters/chatgpt-web/mcp-server.ts
++++ b/src/adapters/chatgpt-web/mcp-server.ts
+@@ -2,6 +2,7 @@
+ import { createHash, randomBytes } from "node:crypto";
+ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
++import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
+ import * as z from "zod/v4";
+ import { namespacedToolName, type CodexTool } from "../../types";
+ import { VERSION } from "../../version";
+@@ -521,6 +522,7 @@
+ export async function runChatGptMcpServer(options: {
+   brokerSocketPath: string;
+   contract?: ChatGptMcpContract;
++  transport?: Transport;
+ }): Promise<void> {
+   const contract = options.contract ?? "native";
+   const server = new McpServer(
+@@ -830,7 +832,7 @@
+         }
+       }),
+     );
+-    await server.connect(observeMcpToolCalls(new StdioServerTransport(), BRIDGE_TOOL_NAMES));
++    await server.connect(observeMcpToolCalls(options.transport ?? new StdioServerTransport(), BRIDGE_TOOL_NAMES));
+     return;
+   }
+
+@@ -1203,5 +1205,5 @@
+     );
+   }
+
+-  await server.connect(observeMcpToolCalls(new StdioServerTransport(), BRIDGE_TOOL_NAMES));
+-}
++  await server.connect(observeMcpToolCalls(options.transport ?? new StdioServerTransport(), BRIDGE_TOOL_NAMES));
++}
+--- a/src/adapters/chatgpt-web/model-selection.ts
++++ b/src/adapters/chatgpt-web/model-selection.ts
+@@ -32,6 +32,7 @@
+   effort?: ChatGptWebAdapterEffort,
+ ): Promise<EffortMenu> {
+   try {
++    if (family === "6.2" && effort !== "low" && effort !== "xhigh") throw familyError(family);
+     const option = await familyOption(menu, family, effort);
+     if (await option.count() > 1) throw familyError(family);
+     if (await option.count() === 1 && await option.getAttribute("aria-checked") === "true") return menu;
+@@ -63,6 +64,7 @@
+ ): boolean {
+   // GPT-6 uses Sol below Pro and Astra at Pro. An old Latest picker can still use
+   // 5.6 at lower efforts; that is not proof of an explicitly requested GPT-6 turn.
++  if (family === "6.2" && effort !== "low" && effort !== "xhigh") return false;
+   const expectedName = family === "6" && effort === "max" ? "astra" : "sol";
+   const expectedMode = { low: "instant", medium: "medium", high: "high", xhigh: "extra high", max: "pro" }[effort];
+   const states = descriptions.flatMap(text => {
+--- /dev/null
++++ b/src/adapters/chatgpt-web/private-mcp-http.ts
+@@ -0,0 +1,130 @@
++/**
++ * Isolated experimental resource-server boundary. Does not start a listener,
++ * configure a tunnel, or issue credentials. Use an established external IdP.
++ * The existing OpenCode turn broker remains the second authorization boundary.
++ */
++import { randomUUID } from "node:crypto";
++import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
++import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
++import { runChatGptMcpServer } from "./mcp-server";
++
++export interface PrivateMcpPolicy {
++  issuer: string;
++  jwksUri: string;
++  resource: string;
++  metadataUrl: string;
++  subject: string;
++  clientId: string;
++  scope: string;
++}
++
++function https(value: string) {
++  const u = new URL(value);
++  if (u.protocol !== "https:" || u.username || u.password || u.hash || u.search || /[\s"\\]/.test(value)) {
++    throw new Error("Private MCP requires explicit HTTPS identifiers");
++  }
++  return u;
++}
++
++export function createPrivateMcpHandler(
++  policy: PrivateMcpPolicy,
++  brokerSocketPath: string,
++  // Only an in-process test seam. No network endpoint or configuration can set this.
++  testKeys?: JWTVerifyGetKey,
++) {
++  policy = Object.freeze({ ...policy });
++  https(policy.issuer); const jwks = https(policy.jwksUri);
++  https(policy.resource); const metadata = https(policy.metadataUrl);
++  for (const value of [policy.subject, policy.clientId, policy.scope]) {
++    if (!value || /[\s"\\]/.test(value)) throw new Error("Explicit individual access policy required");
++  }
++  const keys = testKeys ?? createRemoteJWKSet(jwks, { timeoutDuration: 5000, cooldownDuration: 30000 });
++  const sessions = new Map<string, { transport: WebStandardStreamableHTTPServerTransport; expires: number }>();
++  const denied = (status: 401 | 403) => new Response(null, {
++    status, headers: {
++      "Cache-Control": "no-store",
++      "WWW-Authenticate": 'Bearer resource_metadata="' + policy.metadataUrl + '", scope="' + policy.scope + '"' +
++        (status === 403 ? ', error="insufficient_scope"' : ''),
++    },
++  });
++  let closed = false;
++  const close = async () => {
++    closed = true;
++    const all = [...sessions.values()]; sessions.clear();
++    await Promise.allSettled(all.map(x => x.transport.close()));
++  };
++  const fetch = async (request: Request): Promise<Response> => {
++    if (closed) return new Response(null, { status: 503 });
++    const path = new URL(request.url).pathname;
++    if (path === metadata.pathname && request.method === "GET") {
++      return Response.json({
++        resource: policy.resource,
++        authorization_servers: [policy.issuer],
++        scopes_supported: [policy.scope],
++        bearer_methods_supported: ["header"],
++      }, { headers: { "Cache-Control": "no-store" } });
++    }
++    if (path !== "/mcp") return new Response(null, { status: 404 });
++    // Authenticate before session lookup, transport creation, parsing, or broker access.
++    const header = request.headers.get("authorization") ?? "";
++    const match = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/i.exec(header);
++    if (!match || header.length > 16384) return denied(401);
++    const token = match[1]!;
++    let claims;
++    try {
++      ({ payload: claims } = await jwtVerify(token, keys, {
++        issuer: policy.issuer, audience: policy.resource, algorithms: ["RS256"],
++        typ: "at+jwt", requiredClaims: ["sub", "iat", "exp", "client_id", "jti", "scope"],
++        maxTokenAge: "15m", clockTolerance: 0,
++      }));
++    } catch { return denied(401); }
++    if (closed) return new Response(null, { status: 503 });
++    // Require the exact resource rather than a multi-audience token.
++    if (claims.aud !== policy.resource
++      || claims.sub !== policy.subject
++      || claims.client_id !== policy.clientId
++      || typeof claims.jti !== "string" || !claims.jti
++      || typeof claims.scope !== "string"
++      || !claims.scope.split(" ").includes(policy.scope)
++      || typeof claims.exp !== "number" || typeof claims.iat !== "number"
++      || claims.exp - claims.iat > 900) return denied(403);
++    // No unauthenticated GET/SSE stream; standalone SSE is optional in Streamable HTTP.
++    if (request.method !== "POST" && request.method !== "DELETE") {
++      return new Response(null, { status: 405, headers: { Allow: "POST, DELETE" } });
++    }
++    const now = Date.now();
++    for (const [id, session] of sessions) {
++      if (session.expires <= now) { sessions.delete(id); await session.transport.close(); }
++    }
++    const supplied = request.headers.get("mcp-session-id");
++    if (supplied && !sessions.has(supplied)) return new Response(null, { status: 404 });
++    const authInfo = {
++      token, clientId: policy.clientId, scopes: [policy.scope],
++      expiresAt: claims.exp, resource: new URL(policy.resource),
++      extra: { subject: policy.subject },
++    };
++    if (supplied) {
++      const existing = sessions.get(supplied)!;
++      return existing.transport.handleRequest(request, { authInfo });
++    }
++    if (request.method !== "POST") return new Response(null, { status: 400 });
++    if (sessions.size >= 16) return new Response(null, { status: 503 });
++    const id = randomUUID();
++    const transport = new WebStandardStreamableHTTPServerTransport({
++      sessionIdGenerator: () => id, enableJsonResponse: true, maxRequestBodySize: 1_048_576,
++      onsessionclosed: () => { sessions.delete(id); },
++    });
++    sessions.set(id, { transport, expires: now + 15 * 60_000 });
++    try {
++      await runChatGptMcpServer({ brokerSocketPath, contract: "opencode", transport });
++      if (closed) { sessions.delete(id); await transport.close(); return new Response(null, { status: 503 }); }
++      const result = await transport.handleRequest(request, { authInfo });
++      if (!transport.sessionId || !result.ok) { sessions.delete(id); await transport.close(); }
++      return result;
++    } catch {
++      sessions.delete(id); await transport.close().catch(() => {});
++      return new Response(null, { status: 500 });
++    }
++  };
++  return { fetch, close };
++}

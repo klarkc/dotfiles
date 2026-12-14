@@ -219,14 +219,86 @@ See [the shared Firefox execution protocol](.nix/README-firefox-bridge.md)
 for independent remote-shell and OpenCode sessions using the same existing
 Firefox profile. Operator activation is required.
 
+#### OpenCode Web provider (single-session MVP)
+
+The pinned `opencode-chatgpt-web-runtime` package rebuilds the upstream
+standalone bridge against the exact production dependencies from its
+matching locked release archive. The matching
+`opencode-chatgpt-web-launcher-runtime` package includes the graphical
+launcher with that verified embedded runtime, the private-ingress
+supervisor contract, and a required Chromium sandbox. It refuses to
+start when sandbox prerequisites are absent instead of disabling them.
+Packaging does not configure or start a browser, service, tunnel, or
+connector, and does not install credentials. A working, individually
+authenticated private ingress/controller and the signed OpenCode
+provider installation are prerequisites.
+
+The private ingress requires exact-host Cloudflare Access JWT enforcement
+and an individually authorized connector. Local loopback transport relies on
+an explicitly accepted single-operator host trust boundary; a loopback
+listener alone is not individual-identity access control. On a shared or
+unverified host, require additional local isolation before activation.
+The separate experimental OAuth resource-handler module was tested locally;
+it is not an operational resource server in the packaged CLI.
+
+The pinned `opencode-chatgpt-web-isolation-runtime` includes the
+namespace, network, Xvfb, proxy and Python dependencies under
+`libexec/opencode-chatgpt-web-isolation/bin`, without an executable
+startup entrypoint on the profile PATH. Before activation, the reviewed
+runtime must establish the applicable local trust boundary, verify the current
+individual access policy and exact ingress, and confirm normal user
+authorization. Never expose the loopback origin to an untrusted network or
+host user, reuse retired experiment state, or treat a packaged dependency
+as authorization to open a listener.
+
+For an already configured, running and independently verified private
+Full Harness, the interactive `codex-chatgpt-web setup-existing-private`
+command attaches the native OpenCode provider using the original
+transactional installer. It requires owner-only runtime files, a ready
+private ingress, the authenticated launcher and matching model
+capabilities; it does not configure or start a controller or tunnel,
+migrate system services, change permissions, or perform website login.
+Normal native tunnel setup retains its refusal to migrate a private
+Cloudflare configuration. The command is not an isolation or
+authorization mechanism and must only run inside the reviewed private
+runtime. A live private runtime remains a prerequisite.
+
+After installation and the normal live smoke gate, `llm-config extra-high`
+selects GPT-6.2 Extra High; `llm-config instant` selects GPT-6.2 Instant
+explicitly. The selector never creates the provider or falls back to OAuth.
+The initial Web MVP uses a fresh, single primary session, with native
+delegation depth set to zero. Project/managed configuration must not
+override that scope. Finish existing sessions before switching modes.
+Returning to the existing local/GPT policy restores the previous
+delegation setting. No changes are made to tool permissions or MCP grants.
+Async delegation, parallel sessions, OptMem and compaction/recovery as
+an integrated production workflow remain outside this MVP's acceptance
+scope. Keep the existing broker available.
+
+Post-MVP follow-up: improve authenticated session renewal. Determine which
+browser session or OAuth grant expires, verify the documented renewal and
+refresh behavior, and evaluate supported ways to reduce frequent manual
+reauthentication.
+Preserve individual authorization, revocation, normal reauthentication,
+and fail-closed behavior; do not weaken authentication or bypass expiry.
+Evaluate Cloudflare Managed OAuth refresh-token support, policy revalidation,
+revocation, and compatibility with the ChatGPT connector before considering
+any session-duration changes. This investigation is deferred until the
+single-session MVP is complete.
+
 #### OpenCode + Codex OAuth (Codex is an authentication helper only)
 
 The `codex` executable remains in the Nix profile **only** to perform or renew ChatGPT web OAuth login. It is not configured as a separate coding agent, MCP client, reviewer, or smoke-test target. The tracked `.codex/config.toml` and Codex-specific Atlassian MCP have been retired. Preserve the private runtime `~/.codex/auth.json`: it is still consumed by OpenCode's OAuth import wrapper.
 
-The Nix profile pins **OpenCode 2.3.0** through a separate reviewed Nixpkgs
-revision to preserve the MCP first-step tool-registration fix. The development
-shell uses that same wrapped binary so full commit hooks test the release they
-will install. OpenCode 2.x maintains its own credential registry; verify
+The Nix profile pins **OpenCode 2.4.4** from upstream source, using the
+release's locked toolchain, a local opt-in explicit-tool-inventory patch, and
+a CLI catalog-readiness patch that checks the selected model without enabling
+an excluded model or changing providers.
+The development shell uses that same wrapped binary so full commit hooks test
+the release they will install. These patches do not change the default provider,
+permissions or authentication. Native background subagents are asynchronous;
+provider integrations must support their completion lifecycle before use.
+OpenCode 2.x maintains its own credential registry; verify
 stored authentication with `opencode auth list --format json` and inspect
 **only** provider/method metadata, never tokens. For backward compatibility,
 the wrapper can still import Codex OAuth into the legacy private auth file

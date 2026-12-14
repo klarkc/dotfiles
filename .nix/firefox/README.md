@@ -53,8 +53,8 @@ This source patch was prepared in the isolated worktree
 `fix/solo098-firefox-bootstrap-20261118`. Do not treat the worktree alone
 as a published commit or a deployed NixOS configuration.
 
-- OpenCode is fixed at **2.3.0** from a reviewed `opencode-nixpkgs` pin,
-  independent of the older primary Nixpkgs input. This includes the
+- At the time of this validation, OpenCode was fixed at **2.3.0** from a
+  reviewed separate Nixpkgs pin, independent of the older primary Nixpkgs input. This includes the
   upstream fix for MCP tools missing from the first model call (#60490).
   The Nix profile **and** `nix develop` use the same wrapped binary, with a
   Nix version contract.
