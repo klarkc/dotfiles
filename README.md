@@ -222,18 +222,20 @@ This setting affects only the direct Bitbucket smoke test.
 
 Use `BITBUCKET_READ_BACKEND=rovo` or `rest` to force a backend for diagnosis (default `auto`). PR write guidance stays manual through `.agents/skills/atlassian-write-human-guidance/SKILL.md`.
 
-#### Concurrent authenticated Firefox (optional)
+#### Concurrent authenticated Firefox (preferred browser workflow)
 
 See [the shared Firefox execution protocol](.nix/README-firefox-bridge.md)
 for independent remote-shell and OpenCode sessions using the same existing
-Firefox profile. Operator activation is required.
+Firefox profile. Operator activation is required. The legacy Brave/Playwright
+MCP is disabled by default; use independently scoped session handles.
 
-#### Supervised local desktop MCP (opt-in)
+#### Supervised local desktop CLI (opt-in)
 
-See [the local desktop MCP protocol](.nix/README-opencode-desktop-mcp.md)
-for the separately authorized stdio screenshot and input tools. The server
-is disabled by default and creates no network listener. Prefer the managed
-Firefox workflow for non-interfering browser navigation.
+See [the supervised desktop CLI](.nix/README-opencode-desktop.md) for
+session-bound screenshot and input operations invoked through the shell.
+No desktop MCP registration, daemon, listener or additional connector is
+needed. Prefer managed Firefox for non-interfering browser navigation.
+Image delivery through the Web provider remains an independent limitation.
 
 #### OpenCode Web provider (single-session MVP)
 

@@ -279,7 +279,7 @@
           desktopCommanderMcpRuntime = pkgs.callPackage ./.nix/desktop-commander-mcp-runtime.nix {
             inherit desktopCommanderRuntime;
           };
-          opencodeDesktopMcpRuntime = pkgs.callPackage ./.nix/opencode-desktop-mcp-runtime.nix { };
+          opencodeDesktopRuntime = pkgs.callPackage ./.nix/opencode-desktop-runtime.nix { };
           firefoxBridgeRuntime = pkgs.callPackage ./.nix/firefox-bridge-runtime.nix {
             firefox-bridge-src = inputs.firefox-bridge-src;
           };
@@ -322,7 +322,7 @@
               firefoxBridgeRuntime
               desktopCommanderRuntime
               desktopCommanderMcpRuntime
-              opencodeDesktopMcpRuntime
+              opencodeDesktopRuntime
               zeroclawWithLandlock
             ];
           treefmtEval = inputs.treefmt-nix.lib.evalModule pkgs {
@@ -489,11 +489,11 @@
                   python3 ${./.nix/tests/desktop-commander-mcp-cloudflare-contract.py} ${./.}/.nix/desktop-commander-mcp-cloudflare.py
                   touch $out
                 '';
-            opencode-desktop-mcp-x11-contract = opencodeDesktopMcpRuntime.x11Contract;
-            opencode-desktop-mcp-contract =
-              pkgs.runCommand "opencode-desktop-mcp-contract" { nativeBuildInputs = [ pkgs.python3 ]; }
+            opencode-desktop-x11-contract = opencodeDesktopRuntime.x11Contract;
+            opencode-desktop-contract =
+              pkgs.runCommand "opencode-desktop-contract" { nativeBuildInputs = [ pkgs.python3 ]; }
                 ''
-                  python3 -B ${./.nix/tests/opencode-desktop-mcp-contract.py} ${./.nix/opencode-desktop-mcp.py} ${./.config/opencode/opencode.json}
+                  python3 -B ${./.nix/tests/opencode-desktop-contract.py} ${./.nix/opencode-desktop.py} ${./.config/opencode/opencode.json}
                   touch "$out"
                 '';
             # Offline contract for isolated browser settings and MCP safety.
@@ -799,7 +799,7 @@
               opencodeWithCodexAuth
               treefmtEval.config.build.wrapper
               desktopCommanderMcpRuntime
-              opencodeDesktopMcpRuntime
+              opencodeDesktopRuntime
               pkgs.python3
               # Bump note: Gitleaks follows locked nixpkgs. Review CLI/report-schema
               # changes against the git-privacy-audit wrapper, run its smoke tests,
@@ -835,7 +835,7 @@
           packages.firefox-bridge-runtime = firefoxBridgeRuntime;
           packages.desktop-commander-runtime = desktopCommanderRuntime;
           packages.desktop-commander-mcp-runtime = desktopCommanderMcpRuntime;
-          packages.opencode-desktop-mcp-runtime = opencodeDesktopMcpRuntime;
+          packages.opencode-desktop-runtime = opencodeDesktopRuntime;
           packages.zeroclaw = zeroclawWithLandlock;
         }
       );

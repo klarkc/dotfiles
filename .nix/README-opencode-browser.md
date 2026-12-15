@@ -1,5 +1,9 @@
 # OpenCode background browser (Brave + Playwright MCP)
 
+Legacy opt-in browser integration. Prefer the managed Firefox `browser-session`
+workflow. The Playwright MCP configuration is disabled by default; enable it
+explicitly only when the independent Brave profile is actually needed.
+
 OpenCode connects to one shared Playwright MCP server through Streamable HTTP
 on http://localhost:18927/mcp. Its systemd service binds only 127.0.0.1
 and uses --shared-browser-context so multiple OpenCode clients use the same

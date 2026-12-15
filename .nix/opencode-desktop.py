@@ -1,11 +1,10 @@
-"""Local stdio desktop MCP. Explicit operator lease and native tool permissions.
+"""Supervised local desktop CLI. Explicit operator lease for one session.
 
-This coordinates a single trusted Unix account. It is not a sandbox against
-other processes running as that account. Never expose this server directly.
+This coordinates a single trusted Unix account, not a sandbox against other
+processes with the same UID. No server, network listener or MCP registration.
 """
 
 import argparse
-import base64
 import contextlib
 import ctypes as C
 import fcntl
@@ -29,6 +28,8 @@ QUIET_MS = 1500
 INPUT_TOLERANCE_MS = 250
 MAX_PIXELS = 8_500_000
 MAX_PNG_BYTES = 5_000_000
+SESSION_PATTERN = r"[A-Za-z0-9_-]{8,64}"
+SNAPSHOT_PATTERN = r"[a-f0-9]{32}"
 KEYS = (
     "Return", "Tab", "Escape", "BackSpace", "Delete", "space",
     "Left", "Right", "Up", "Down", "Home", "End", "Page_Up", "Page_Down",
@@ -57,7 +58,7 @@ class LeaseStore:
     def __init__(self, root=None):
         parent = Path("/run/user") / str(os.getuid()) if root is None else Path(root)
         private_path(parent, directory=True)
-        self.root = parent / "opencode-desktop-mcp"
+        self.root = parent / "opencode-desktop"
         self.root.mkdir(mode=0o700, exist_ok=True)
         private_path(self.root, directory=True)
         self.path = self.root / "lease.json"
@@ -97,8 +98,45 @@ class LeaseStore:
         finally:
             Path(name).unlink(missing_ok=True)
 
+    def image_path(self, sid):
+        require(isinstance(sid, str) and re.fullmatch(SNAPSHOT_PATTERN, sid),
+                "Invalid snapshot identifier")
+        return self.root / f"capture-{sid}.png"
+
+    def purge_images(self):
+        # Only our generated filenames in the private runtime directory.
+        # Unlink, never follow a symlink or traverse another directory.
+        for p in self.root.glob("capture-*.png"):
+            if re.fullmatch(r"capture-[a-f0-9]{32}\.png", p.name):
+                p.unlink(missing_ok=True)
+
+    def clear_snapshot(self, lease):
+        # Persist consumption before any physical input is possible.
+        lease["snapshot"] = None
+        self.write(lease)
+        self.purge_images()
+
+    def current(self, clock=time.monotonic):
+        lease = self.read()
+        if lease is None:
+            self.purge_images()
+            return None
+        require(isinstance(lease, dict), "Invalid desktop lease")
+        if isinstance(lease.get("expires"), (float, int)) and lease["expires"] <= clock():
+            self.revoke()
+            return None
+        snapshot = lease.get("snapshot")
+        if isinstance(snapshot, dict) and clock() - snapshot["captured"] > SNAPSHOT_SECONDS:
+            self.clear_snapshot(lease)
+        elif snapshot is None:
+            # Recover an abandoned PNG if capture was interrupted before
+            # its metadata was committed, or cleanup was interrupted.
+            self.purge_images()
+        return lease
+
     def revoke(self):
         self.path.unlink(missing_ok=True)
+        self.purge_images()
 
 
 def socket_identity(display):
@@ -112,7 +150,8 @@ def socket_identity(display):
 def valid_lease(lease):
     require(isinstance(lease, dict) and lease.get("uid") == os.getuid(),
             "No operator-authorized desktop lease")
-    require(lease.get("scope") == "desktop" and
+    require(lease.get("scope") == "desktop-cli" and
+            re.fullmatch(SESSION_PATTERN, str(lease.get("session", ""))) and
             isinstance(lease.get("expires"), (int, float)) and
             time.monotonic() < lease["expires"],
             "Desktop authorization expired or absent")
@@ -213,9 +252,9 @@ class X11:
         require(idle.isdigit(), "Unable to verify desktop input activity")
         idle_ms = int(idle)
         require(idle_ms >= QUIET_MS, "Desktop is in use; no concurrent input is allowed")
-        return {"window": window, "desktop": desktop, "size": (width, height),
+        return {"window": window, "desktop": desktop, "size": [width, height],
                 "identity": hashlib.sha256(identity + geometry).hexdigest(),
-                "pointer": pointer, "last_input_ms": (before + after) * 500 - idle_ms}
+                "pointer": hashlib.sha256(pointer).hexdigest(), "last_input_ms": (before + after) * 500 - idle_ms}
 
     def screenshot(self, size, directory):
         from PIL import Image
@@ -226,7 +265,7 @@ class X11:
         try:
             self.run("scrot", "-D", self.lease["display"], "-z", "-o", str(f))
             with Image.open(f) as raw:
-                require(raw.size == size and raw.width * raw.height <= MAX_PIXELS,
+                require(raw.size == tuple(size) and raw.width * raw.height <= MAX_PIXELS,
                         "Desktop geometry changed during capture")
                 pixels = raw.convert("RGB").tobytes()
             pixel_hash = hashlib.sha256(pixels).hexdigest()
@@ -254,70 +293,92 @@ def same_context(a, b):
 
 
 class Desktop:
-    def __init__(self, store, backend=X11, clock=time.monotonic):
+    def __init__(self, store, session=None, backend=X11, clock=time.monotonic):
         self.store = store
+        self.session = session
         self.backend = backend
         self.clock = clock
-        self.consumer = secrets.token_hex(16)
-        self.snapshot = None
 
     def lease(self):
-        lease = valid_lease(self.store.read())
-        require(lease.get("consumer") in (None, self.consumer),
-                "Another MCP instance holds the desktop; operator must revoke or reauthorize")
+        lease = valid_lease(self.store.current(self.clock))
+        require(self.session == lease["session"],
+                "Desktop lease belongs to another execution; ask the operator")
         return lease
 
     def status(self):
         with self.store.locked():
             try:
-                lease = self.lease()
+                lease = valid_lease(self.store.current(self.clock))
+                if self.session is not None:
+                    require(self.session == lease["session"], "Another session holds the lease")
             except (Refused, OSError, KeyError, TypeError, ValueError):
                 return {"authorized": False}
-            return {"authorized": True, "scope": "desktop",
+            return {"authorized": True, "scope": "desktop-cli",
                     "remaining_seconds": max(0, int(lease["expires"] - self.clock()))}
 
     def capture(self):
         with self.store.locked():
-            self.snapshot = None
             lease = self.lease()
+            self.store.clear_snapshot(lease)
             x = self.backend(lease)
             before = x.sample()
             png, pixel_hash = x.screenshot(before["size"], self.store.root)
             after = x.sample()
             require(same_context(before, after), "Desktop changed during capture")
             valid_lease(lease)
-            lease["consumer"] = self.consumer
-            self.store.write(lease)
             sid = secrets.token_hex(16)
-            self.snapshot = (sid, lease["id"], after, pixel_hash, self.clock())
+            path = self.store.image_path(sid)
+            snapshot = {"id": sid, "lease_id": lease["id"], "context": after,
+                        "pixel_hash": pixel_hash, "captured": self.clock()}
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(png)
+                    f.flush()
+                    os.fsync(f.fileno())
+                valid_lease(lease)
+                lease["snapshot"] = snapshot
+                self.store.write(lease)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
             w, h = after["size"]
-            return {"content": [
-                {"type": "text", "text": json.dumps({"snapshot": sid, "width": w,
-                                                     "height": h, "expires_in": SNAPSHOT_SECONDS})},
-                {"type": "image", "mimeType": "image/png",
-                 "data": base64.b64encode(png).decode()},
-            ]}
+            return {"snapshot": sid, "image": str(path), "width": w, "height": h,
+                    "expires_in": min(SNAPSHOT_SECONDS,
+                                      max(0, int(lease["expires"] - self.clock())))}
 
-    def action(self, name, args):
-        # Invalidate the capture even when a command fails or has an uncertain outcome.
-        snapshot, self.snapshot = self.snapshot, None
-        require(snapshot is not None, "Capture the desktop before each input operation")
-        sid, lease_id, previous, pixel_hash, captured = snapshot
-        require(args.get("snapshot") == sid and self.clock() - captured <= SNAPSHOT_SECONDS,
-                "Screenshot is stale or does not belong to this MCP instance")
+    def discard_image(self, sid):
         with self.store.locked():
             lease = self.lease()
-            require(lease["id"] == lease_id and lease.get("consumer") == self.consumer,
-                    "Desktop authorization changed")
+            snapshot = lease.get("snapshot")
+            require(isinstance(snapshot, dict) and snapshot["id"] == sid,
+                    "Screenshot is stale or belongs to another capture")
+            self.store.image_path(sid).unlink(missing_ok=True)
+            return {"image_removed": True}
+
+    def action(self, name, args):
+        with self.store.locked():
+            lease = self.lease()
+            snapshot = lease.get("snapshot")
+            # Consume before validation and before input. A different session
+            # cannot reach this point; a failed or uncertain action cannot replay.
+            self.store.clear_snapshot(lease)
+            require(isinstance(snapshot, dict), "Capture the desktop before each input operation")
+            require(args.get("snapshot") == snapshot["id"] and
+                    self.clock() - snapshot["captured"] <= SNAPSHOT_SECONDS and
+                    lease["id"] == snapshot["lease_id"],
+                    "Screenshot is stale or does not belong to this authorization")
             x = self.backend(lease)
             before = x.sample()
-            require(same_context(previous, before),
+            require(same_context(snapshot["context"], before),
                     "Focus, workspace, pointer, or operator input changed; capture again")
             _, current_hash = x.screenshot(before["size"], self.store.root)
             after = x.sample()
-            require(current_hash == pixel_hash and same_context(before, after),
+            require(current_hash == snapshot["pixel_hash"] and same_context(before, after),
                     "Desktop contents or input changed; capture again")
             valid_lease(lease)
+            require(self.clock() - snapshot["captured"] <= SNAPSHOT_SECONDS,
+                    "Screenshot expired during validation; capture again")
             if name == "click":
                 xx, yy = args.get("x"), args.get("y")
                 w, h = before["size"]
@@ -340,134 +401,89 @@ class Desktop:
             return {"performed": True, "recapture_required": True}
 
 
-def schema(props, required=()):
-    return {"type": "object", "properties": props, "required": list(required),
-            "additionalProperties": False}
-
-
-SID = {"type": "string", "pattern": "^[a-f0-9]{32}$"}
-TOOLS = [
-    {"name": "status", "description": "Check whether a local operator desktop authorization is available.",
-     "inputSchema": schema({}), "annotations": {"readOnlyHint": True}},
-    {"name": "capture", "description": "Capture the explicitly authorized local desktop. May contain private information. Requires operator permission; returns a PNG and a snapshot identifier.",
-     "inputSchema": schema({}), "annotations": {"readOnlyHint": True}},
-    {"name": "click", "description": "Click one point on the verified recent desktop snapshot. Do not replay an uncertain action.",
-     "inputSchema": schema({"snapshot": SID, "x": {"type": "integer", "minimum": 0},
-                            "y": {"type": "integer", "minimum": 0}}, ("snapshot", "x", "y"))},
-    {"name": "key", "description": "Send one supported key to the unchanged focused window.",
-     "inputSchema": schema({"snapshot": SID, "key": {"type": "string", "enum": list(KEYS)}},
-                           ("snapshot", "key"))},
-    {"name": "type_text", "description": "Type short non-secret printable ASCII text without using the clipboard. Never use for credentials.",
-     "inputSchema": schema({"snapshot": SID, "text": {"type": "string", "minLength": 1,
-                                                    "maxLength": 512}}, ("snapshot", "text"))},
-]
-
-
-def result(value):
-    return {"content": [{"type": "text", "text": json.dumps(value)}]}
-
-
-def dispatch(desktop, method, params):
-    if method == "initialize":
-        return {"protocolVersion": params.get("protocolVersion", "2025-03-26"),
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "opencode-desktop-mcp", "version": "1.0.0"}}
-    if method == "tools/list":
-        return {"tools": TOOLS}
-    if method == "ping":
-        return {}
-    if method != "tools/call":
-        raise NotImplementedError
-    name = params.get("name")
-    args = params.get("arguments") or {}
-    require(isinstance(args, dict), "Invalid tool arguments")
-    if name == "status":
-        require(not args, "Unexpected arguments")
-        return result(desktop.status())
-    if name == "capture":
-        require(not args, "Unexpected arguments")
-        return desktop.capture()
-    if name in ("click", "key", "type_text"):
-        return result(desktop.action(name, args))
-    raise Refused("Unknown desktop tool")
-
-
-def serve(desktop):
-    # No HTTP listener, shell evaluation, logging of tool arguments, or access to other displays.
-    while line := sys.stdin.buffer.readline(1_000_001):
-        if len(line) > 1_000_000:
-            return
-        try:
-            req = json.loads(line)
-            if not isinstance(req, dict) or "id" not in req:
-                continue
-            rid = req["id"]
-            try:
-                response = {"result": dispatch(desktop, req.get("method"), req.get("params") or {})}
-            except NotImplementedError:
-                response = {"error": {"code": -32601, "message": "Method not found"}}
-            except Refused as exc:
-                response = {"result": {**result({"refused": str(exc)}), "isError": True}}
-            except Exception:
-                response = {"result": {**result({"refused": "Local desktop operation failed; do not retry an uncertain input"}), "isError": True}}
-            print(json.dumps({"jsonrpc": "2.0", "id": rid, **response}), flush=True)
-        except (ValueError, OSError):
-            return
-
-
-def authorize(store, seconds):
+def authorize(store, session, seconds):
     require(sys.stdin.isatty() and sys.stdout.isatty() and
             os.tcgetpgrp(sys.stdin.fileno()) == os.getpgrp(),
             "Authorize only from your own foreground interactive terminal")
+    require(re.fullmatch(SESSION_PATTERN, session), "Invalid execution session identifier")
     require(1 <= seconds <= MAX_LEASE_SECONDS, "Invalid authorization duration")
     display = os.environ.get("DISPLAY", "")
     require(re.fullmatch(r":\d+(?:\.0)?", display), "Run from the intended local X11 session")
     auth = Path(os.environ.get("XAUTHORITY") or Path.home() / ".Xauthority").absolute()
     s = private_path(auth)
     print("Authorize capture of the ENTIRE selected desktop and supervised input for up to",
-          seconds, "seconds? Images may be sent to the individually authorized model.")
+          seconds, "seconds for execution", session + "?")
+    print("Images may be sent to the individually authorized model.")
     require(input("Type AUTHORIZE DESKTOP to continue: ") == "AUTHORIZE DESKTOP",
             "Authorization cancelled")
     with store.locked():
-        old = store.read()
+        old = store.current()
         require(not old or old.get("expires", 0) <= time.monotonic(),
                 "A desktop lease already exists; revoke it before authorizing again")
-        lease = {"id": secrets.token_hex(16), "uid": os.getuid(), "scope": "desktop",
+        lease = {"id": secrets.token_hex(16), "uid": os.getuid(), "scope": "desktop-cli", "session": session,
                  "display": display, "authority": str(auth),
                  "authority_identity": [s.st_dev, s.st_ino],
                  "socket_identity": socket_identity(display),
-                 "expires": time.monotonic() + seconds, "consumer": None}
+                 "expires": time.monotonic() + seconds, "snapshot": None}
         # Confirm Xauthority and a genuine local connection without capturing anything.
         X11(lease).run("xdotool", "getdisplaygeometry")
         store.write(lease)
     print("Desktop lease created. Return to the intended window and stop using input. Revoke when finished.")
 
 
-def main():
+def main(argv=None, *, store=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("serve", "authorize", "status", "revoke"))
-    parser.add_argument("--seconds", type=int, default=300)
-    args = parser.parse_args()
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("authorize", "capture", "discard-image", "click", "key", "type-text"):
+        sub = commands.add_parser(name)
+        sub.add_argument("--session", required=True)
+        if name == "authorize":
+            sub.add_argument("--seconds", type=int, default=300)
+        if name in ("discard-image", "click", "key", "type-text"):
+            sub.add_argument("--snapshot", required=True)
+        if name == "click":
+            sub.add_argument("--x", type=int, required=True)
+            sub.add_argument("--y", type=int, required=True)
+        if name == "key":
+            sub.add_argument("--key", required=True)
+    commands.add_parser("status")
+    commands.add_parser("revoke")
+    args = parser.parse_args(argv)
     try:
-        store = LeaseStore()
-        if args.command == "serve":
-            serve(Desktop(store))
-        elif args.command == "authorize":
-            authorize(store, args.seconds)
-        elif args.command == "status":
-            with store.locked():
-                try:
-                    lease = valid_lease(store.read())
-                    print("Desktop lease active for", max(0, int(lease["expires"]-time.monotonic())), "seconds")
-                except (Refused, OSError, KeyError, ValueError):
-                    print("No active desktop lease")
-        else:
+        store = LeaseStore() if store is None else store
+        session = getattr(args, "session", None)
+        if session is not None:
+            require(re.fullmatch(SESSION_PATTERN, session), "Invalid execution session identifier")
+        desktop = Desktop(store, session)
+        if args.command == "authorize":
+            authorize(store, session, args.seconds)
+            return
+        if args.command == "status":
+            value = desktop.status()
+        elif args.command == "revoke":
             with store.locked():
                 store.revoke()
-            print("Desktop lease revoked")
-    except (Refused, OSError, KeyError, ValueError) as exc:
-        print(str(exc) if isinstance(exc, Refused) else "Desktop runtime unavailable", file=sys.stderr)
+            value = {"revoked": True}
+        elif args.command == "capture":
+            value = desktop.capture()
+        elif args.command == "discard-image":
+            value = desktop.discard_image(args.snapshot)
+        else:
+            payload = {"snapshot": args.snapshot}
+            if args.command == "click":
+                payload.update(x=args.x, y=args.y)
+            elif args.command == "key":
+                payload["key"] = args.key
+            else:
+                # Bounded non-secret input from stdin, not argv.
+                # Invalid text still consumes the previous snapshot.
+                data = sys.stdin.buffer.read(513)
+                payload["text"] = data.decode("ascii", errors="replace")
+            value = desktop.action(args.command.replace("-", "_"), payload)
+        print(json.dumps(value))
+    except (Refused, OSError, KeyError, TypeError, ValueError) as exc:
+        print(str(exc) if isinstance(exc, Refused) else "Desktop runtime unavailable; do not replay uncertain input", file=sys.stderr)
         raise SystemExit(1) from None
 
 

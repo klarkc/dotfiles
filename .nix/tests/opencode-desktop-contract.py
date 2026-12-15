@@ -1,7 +1,8 @@
 """No real X11 display or external service is accessed by these tests."""
-import base64
 import importlib.util
 import json
+import contextlib
+import io
 import os
 from pathlib import Path
 import struct
@@ -14,7 +15,7 @@ import zlib
 
 SOURCE = Path(sys.argv.pop(1))
 CONFIG = Path(sys.argv.pop(1))
-spec = importlib.util.spec_from_file_location("desktop_mcp", SOURCE)
+spec = importlib.util.spec_from_file_location("desktop_cli", SOURCE)
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
 
@@ -22,8 +23,8 @@ spec.loader.exec_module(m)
 class FakeX11:
     def __init__(self):
         self.context = {
-            "window": "123", "desktop": "0", "size": (10, 10),
-            "identity": "test", "pointer": b"x=3 y=4", "last_input_ms": 100,
+            "window": "123", "desktop": "0", "size": [10, 10],
+            "identity": "test", "pointer": "pointer-fingerprint", "last_input_ms": 100,
         }
         self.hash = "pixels"
         self.actions = []
@@ -62,14 +63,18 @@ class Contract(unittest.TestCase):
         self.socket.start()
         self.addCleanup(self.socket.stop)
         self.x = FakeX11()
-        self.desktop = m.Desktop(self.store, backend=lambda lease: self.x)
+        self.session = "synthetic-session"
+        self.desktop = self.new_desktop()
         self.lease = {
-            "uid": os.getuid(), "id": "test", "scope": "desktop",
+            "uid": os.getuid(), "id": "test", "scope": "desktop-cli", "session": self.session,
             "display": ":123", "authority": str(self.auth),
             "authority_identity": [s.st_dev, s.st_ino],
             "socket_identity": [1, 2], "expires": time.monotonic() + 300,
-            "consumer": None,
+            "snapshot": None,
         }
+
+    def new_desktop(self, session=None):
+        return m.Desktop(self.store, session or self.session, backend=lambda lease: self.x)
 
     def grant(self):
         with self.store.locked():
@@ -77,11 +82,12 @@ class Contract(unittest.TestCase):
 
     def capture(self):
         r = self.desktop.capture()
-        self.assertEqual(r["content"][1]["type"], "image")
-        self.assertEqual(r["content"][1]["mimeType"], "image/png")
-        b = base64.b64decode(r["content"][1]["data"], validate=True)
-        self.assertEqual(b[:8], b"\x89PNG\r\n\x1a\n")
-        return json.loads(r["content"][0]["text"])["snapshot"]
+        self.image = Path(r["image"])
+        self.assertEqual(self.image.parent, self.store.root)
+        self.assertEqual(self.image.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.image.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual((r["width"], r["height"]), (10, 10))
+        return r["snapshot"]
 
     def click(self, snapshot, x=5, y=5):
         return self.desktop.action("click", {"snapshot": snapshot, "x": x, "y": y})
@@ -96,24 +102,33 @@ class Contract(unittest.TestCase):
         self.grant()
         sid = self.capture()
         self.assertEqual(self.store.path.stat().st_mode & 0o777, 0o600)
+        self.desktop = self.new_desktop()
         self.assertEqual(self.click(sid), {"performed": True, "recapture_required": True})
+        self.assertFalse(self.image.exists())
         with self.assertRaises(m.Refused):
             self.click(sid)
         self.assertEqual(self.x.actions, [("click", 5, 5)])
 
     def test_other_instance_denied(self):
         self.grant()
-        self.capture()
-        other = m.Desktop(self.store, backend=lambda lease: self.x)
+        sid = self.capture()
+        other = self.new_desktop("other-session")
         with self.assertRaises(m.Refused):
             other.capture()
+        with self.assertRaises(m.Refused):
+            other.action("click", {"snapshot": sid, "x": 5, "y": 5})
+        with self.assertRaises(m.Refused):
+            other.discard_image(sid)
         self.assertEqual(other.status(), {"authorized": False})
+        self.assertTrue(self.image.exists())
+        self.assertTrue(self.click(sid)["performed"])
 
     def test_revoke_denies_snapshot(self):
         self.grant()
         sid = self.capture()
         with self.store.locked():
             self.store.revoke()
+        self.assertFalse(self.image.exists())
         with self.assertRaises(m.Refused):
             self.click(sid)
         self.assertFalse(self.x.actions)
@@ -128,6 +143,8 @@ class Contract(unittest.TestCase):
         self.grant()
         sid = self.capture()
         self.desktop.clock = lambda: time.monotonic() + m.SNAPSHOT_SECONDS + 2
+        self.assertTrue(self.desktop.status()["authorized"])
+        self.assertFalse(self.image.exists())
         with self.assertRaises(m.Refused):
             self.click(sid)
         self.assertFalse(self.x.actions)
@@ -210,15 +227,66 @@ class Contract(unittest.TestCase):
             self.desktop.action("type_text", {"snapshot": sid, "text": "test\n"})
         self.assertEqual(self.x.actions, [("key", "Tab"), ("type", "synthetic")])
 
-    def test_protocol_discovery_without_lease(self):
-        init = m.dispatch(self.desktop, "initialize", {"protocolVersion": "2025-03-26"})
-        self.assertEqual(init["protocolVersion"], "2025-03-26")
-        tools = m.dispatch(self.desktop, "tools/list", {})["tools"]
-        self.assertEqual({t["name"] for t in tools},
-                         {"status", "capture", "click", "key", "type_text"})
+    def test_discard_image_retains_snapshot(self):
+        self.grant()
+        sid = self.capture()
+        self.desktop = self.new_desktop()
+        self.assertEqual(self.desktop.discard_image(sid), {"image_removed": True})
+        self.assertFalse(self.image.exists())
+        self.assertTrue(self.click(sid)["performed"])
+
+    def test_recapture_removes_previous_image(self):
+        self.grant()
+        self.capture()
+        old = self.image
+        self.capture()
+        self.assertFalse(old.exists())
+        self.assertTrue(self.image.exists())
+
+    def test_concurrent_operation_refused(self):
+        self.grant()
+        with self.store.locked():
+            with self.assertRaises(m.Refused):
+                self.desktop.capture()
         self.assertEqual(self.x.calls, 0)
-        with self.assertRaises(NotImplementedError):
-            m.dispatch(self.desktop, "unknown", {})
+
+    def test_lease_bound_before_first_capture(self):
+        self.grant()
+        with self.assertRaises(m.Refused):
+            self.new_desktop("other-session").capture()
+        self.assertEqual(self.x.calls, 0)
+
+    def test_noninteractive_authorize_refused(self):
+        with patch.object(m.sys.stdin, "isatty", return_value=False):
+            with self.assertRaises(m.Refused):
+                m.authorize(self.store, self.session, 300)
+        self.assertIsNone(self.store.read())
+
+    def test_cli_status_and_no_serve(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            m.main(["status"], store=self.store)
+        self.assertEqual(json.loads(output.getvalue()), {"authorized": False})
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as e:
+                m.main(["serve"], store=self.store)
+        self.assertEqual(e.exception.code, 2)
+        self.assertEqual(self.x.calls, 0)
+
+    def test_orphaned_private_image_removed(self):
+        self.grant()
+        orphan = self.store.image_path("a" * 32)
+        orphan.touch(mode=0o600)
+        self.assertTrue(self.desktop.status()["authorized"])
+        self.assertFalse(orphan.exists())
+
+    def test_expiry_removes_private_image_and_lease(self):
+        self.grant()
+        self.capture()
+        self.desktop.clock = lambda: time.monotonic() + 301
+        self.assertEqual(self.desktop.status(), {"authorized": False})
+        self.assertFalse(self.store.path.exists())
+        self.assertFalse(self.image.exists())
 
     def test_png_pixels_preserved(self):
         rgb = bytes(range(12))
@@ -236,14 +304,12 @@ class Contract(unittest.TestCase):
         self.assertEqual([k for k, _ in chunks], [b"IHDR", b"IDAT", b"IEND"])
         self.assertEqual(zlib.decompress(chunks[1][1]), b"\0"+rgb[:6]+b"\0"+rgb[6:])
 
-    def test_default_configuration_disabled_and_asks(self):
+    def test_no_desktop_mcp_registration(self):
         c = json.loads(CONFIG.read_text())
-        s = c["mcp"]["desktop_local"]
-        self.assertEqual(s["command"], ["opencode-desktop-mcp", "serve"])
-        self.assertIs(s["enabled"], False)
-        self.assertIs(s["codemode"], False)
-        for name in ("capture", "click", "key", "type_text"):
-            self.assertEqual(c["permission"]["desktop_local_"+name], "ask")
+        self.assertNotIn("desktop_local", c["mcp"])
+        self.assertFalse(any(k.startswith("desktop_local_") for k in c["permission"]))
+        self.assertFalse(c["mcp"]["playwright"]["enabled"])
+        self.assertEqual(c["update"], "disable")
 
 
 if __name__ == "__main__":

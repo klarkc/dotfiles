@@ -9,7 +9,8 @@ data = json.loads(config.read_text())
 assert "enpass" not in data["mcp"]
 assert not any(key.startswith("enpass_") for key in data["permission"])
 mcp = data["mcp"]["playwright"]
-assert mcp["type"] == "remote" and mcp["enabled"] is True
+assert mcp["type"] == "remote" and mcp["enabled"] is False
+assert data["update"] == "disable"
 assert mcp["url"] == "http://localhost:18927/mcp"
 assert "command" not in mcp
 assert mcp["timeout"] >= 30000

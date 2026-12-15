@@ -1,16 +1,14 @@
 """Real X11 smoke, strictly inside an authenticated disposable Xvfb.
 
-Arguments: server source, pinned Xvfb executable. No model or network call.
+Arguments: CLI source, pinned Xvfb executable. No model or network call.
 The test lease lives under a private temporary root, never the operator's lease.
 """
-import base64
 import ctypes as C
 import importlib.util
 import json
 import os
 from pathlib import Path
 import secrets
-import select
 import struct
 import subprocess
 import sys
@@ -91,59 +89,31 @@ def fixture(root):
         bind("XCloseDisplay", [P])(d)
 
 
-def load_server(source):
-    spec = importlib.util.spec_from_file_location("desktop_mcp", source)
+def load_cli(source):
+    spec = importlib.util.spec_from_file_location("desktop_cli", source)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     return m
 
 
-def serve_fixture(source, root):
-    # Exercise the production stdio handler with a test-only lease store.
-    # Never read or write the operator's actual desktop lease.
+def fixture_cli(source, root, argv):
+    # Use the production CLI with an explicitly test-only runtime directory.
+    # Each invocation is a fresh process. No access to the operator's lease.
     assert root.stat().st_uid == os.getuid() and not root.stat().st_mode & 0o077
-    m = load_server(source)
+    assert 200 <= int(os.environ["DISPLAY"][1:]) < 400
+    assert Path(os.environ["XAUTHORITY"]).parent == root
+    m = load_cli(source)
     store = m.LeaseStore(root)
     with store.locked():
-        lease = m.valid_lease(store.read())
-        assert 200 <= int(lease["display"][1:]) < 400
-        assert Path(lease["authority"]).parent == root
-    m.serve(m.Desktop(store))
-
-
-class Stdio:
-    def __init__(self, process):
-        self.p = process
-        self.i = 0
-        self.pending = bytearray()
-
-    def call(self, method, params=None):
-        self.i += 1
-        req = {"jsonrpc": "2.0", "id": self.i, "method": method,
-               "params": params or {}}
-        self.p.stdin.write((json.dumps(req) + "\n").encode())
-        self.p.stdin.flush()
-        deadline = time.monotonic() + 15
-        while b"\n" not in self.pending:
-            remaining = deadline - time.monotonic()
-            assert remaining > 0 and select.select([self.p.stdout], [], [], remaining)[0], "MCP response timeout"
-            data = os.read(self.p.stdout.fileno(), 65536)
-            assert data, "MCP server closed stdio"
-            self.pending.extend(data)
-            assert len(self.pending) <= 8_000_000, "Oversized fixture response"
-        line, _, rest = self.pending.partition(b"\n")
-        self.pending = bytearray(rest)
-        response = json.loads(line)
-        assert response["id"] == self.i and response["jsonrpc"] == "2.0"
-        assert "result" in response, "Unexpected protocol error"
-        return response["result"]
-
-    def tool(self, name, args=None):
-        return self.call("tools/call", {"name": name, "arguments": args or {}})
+        lease = store.read()
+        if lease is not None:
+            assert lease["display"] == os.environ["DISPLAY"]
+            assert Path(lease["authority"]).parent == root
+    m.main(argv, store=store)
 
 
 def smoke(source, xvfb):
-    m = load_server(source)
+    m = load_cli(source)
     with tempfile.TemporaryDirectory(prefix="desktop-x11-smoke-") as name:
         root = Path(name)
         choices = [n for n in range(200, 400)
@@ -159,7 +129,7 @@ def smoke(source, xvfb):
         env = {k: os.environ[k] for k in ("PATH", "OPENCODE_DESKTOP_X11_LIB")
                if k in os.environ}
         env.update(DISPLAY=display, XAUTHORITY=str(auth), HOME=name, LC_ALL="C")
-        x = ui = server = None
+        x = ui = None
         try:
             x = subprocess.Popen([xvfb, display, "-screen", "0", "800x450x24",
                                   "-nolisten", "tcp", "-auth", str(auth), "-noreset"],
@@ -181,22 +151,28 @@ def smoke(source, xvfb):
             # All state below is created for this test-only display and root.
             store = m.LeaseStore(root)
             authstat = auth.stat()
-            lease = {"id": "synthetic", "uid": os.getuid(), "scope": "desktop",
+            lease = {"id": "synthetic", "uid": os.getuid(), "scope": "desktop-cli", "session": "synthetic-session",
                      "display": display, "authority": str(auth),
                      "authority_identity": [authstat.st_dev, authstat.st_ino],
                      "socket_identity": m.socket_identity(display),
-                     "expires": time.monotonic()+120, "consumer": None}
+                     "expires": time.monotonic()+120, "snapshot": None}
             with store.locked():store.write(lease)
-            server = subprocess.Popen([sys.executable, __file__, "--serve-fixture",
-                                       str(source.resolve()), name], env=env,
-                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL)
-            client = Stdio(server)
-            init = client.call("initialize", {"protocolVersion": "2025-03-26"})
-            assert init["protocolVersion"] == "2025-03-26"
-            assert {t["name"] for t in client.call("tools/list")["tools"]} == {
-                "status", "capture", "click", "key", "type_text"}
-            assert json.loads(client.tool("status")["content"][0]["text"])["authorized"]
+            session = "synthetic-session"
+            def cli(command, *args, data=None, ok=True, owner=session):
+                argv = [sys.executable, __file__, "--fixture-cli",
+                        str(source.resolve()), name, command]
+                if command not in ("status", "revoke"):
+                    argv.extend(["--session", owner])
+                argv.extend(args)
+                r = subprocess.run(argv, input=data or b"", env=env,
+                                   capture_output=True, timeout=25)
+                if not ok:
+                    assert r.returncode != 0 and not r.stdout, "Unsafe operation accepted"
+                    return
+                assert r.returncode == 0, "Synthetic CLI failed: " + r.stderr.decode()
+                return json.loads(r.stdout)
+            assert cli("status")["authorized"]
+            cli("capture", owner="other-session", ok=False)
             # Independent expected pixels for the synthetic X11 fixture.
             rgb = bytearray(b"\xff" * (800 * 450 * 3))
             for y in range(100, 200):
@@ -205,20 +181,25 @@ def smoke(source, xvfb):
 
             def capture():
                 time.sleep((m.QUIET_MS+200)/1000)
-                r = client.tool("capture")
-                assert not r.get("isError"), "Capture was refused"
-                assert [p["type"] for p in r["content"]] == ["text", "image"]
-                assert r["content"][1]["mimeType"] == "image/png"
-                png = base64.b64decode(r["content"][1]["data"], validate=True)
-                assert png == expected_png, "Stdio capture differs from reference PNG"
-                meta = json.loads(r["content"][0]["text"])
+                meta = cli("capture")
+                image = Path(meta["image"])
+                assert image.parent == store.root and not image.stat().st_mode & 0o077
+                assert image.read_bytes() == expected_png, "CLI image differs from reference PNG"
                 assert (meta["width"], meta["height"]) == (800, 450)
+                cli("discard-image", "--snapshot", meta["snapshot"], owner="other-session", ok=False)
+                assert image.exists()
+                assert cli("discard-image", "--snapshot", meta["snapshot"]) == {"image_removed": True}
+                assert not image.exists()
                 return meta["snapshot"]
 
             def action(tool, args):
-                r = client.tool(tool, args)
-                assert not r.get("isError"), "Synthetic action was refused"
-                assert json.loads(r["content"][0]["text"]) == {
+                argv = ["--snapshot", args["snapshot"]]
+                if tool == "click":
+                    argv += ["--x", str(args["x"]), "--y", str(args["y"])]
+                elif tool == "key":
+                    argv += ["--key", args["key"]]
+                assert cli(tool.replace("_", "-"), *argv,
+                           data=args.get("text", "").encode()) == {
                     "performed": True, "recapture_required": True}
             def events():
                 p = root/"events.jsonl"
@@ -250,24 +231,20 @@ def smoke(source, xvfb):
             subprocess.run(["xdotool", "mousemove", "30", "30"], env=env, check=True,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             count = len(events())
-            refused = client.tool("click", {"snapshot": sid, "x": 230, "y": 150})
-            assert refused.get("isError") is True, "Concurrent input was accepted"
-            assert "refused" in json.loads(refused["content"][0]["text"])
+            cli("click", "--snapshot", sid, "--x", "230", "--y", "150", ok=False)
             assert len(events()) == count
-            # The rejected action consumes the snapshot. No replay.
-            replay = client.tool("click", {"snapshot": sid, "x": 230, "y": 150})
-            assert replay.get("isError") is True
+            # The rejected action consumes the persisted snapshot.
+            cli("click", "--snapshot", sid, "--x", "230", "--y", "150", ok=False)
             assert len(events()) == count
-            print("Concurrent input, error response and replay rejection: PASS", flush=True)
-            with store.locked():store.revoke()
-            assert not json.loads(client.tool("status")["content"][0]["text"])["authorized"]
-            revoked = client.tool("capture")
-            assert revoked.get("isError") is True
-            assert all(p["type"] != "image" for p in revoked["content"])
-            print("Stdio MCP handshake, exact PNG bytes, revocation: PASS", flush=True)
+            print("Concurrent input, error exit and cross-process replay rejection: PASS", flush=True)
+            assert cli("revoke") == {"revoked": True}
+            assert not cli("status")["authorized"]
+            cli("capture", ok=False)
+            assert not list(store.root.glob("capture-*.png"))
+            print("Fresh CLI processes, exact PNG bytes, discard, session binding, revocation: PASS", flush=True)
             print("X11_DESKTOP_CONTRACT: PASS", flush=True)
         finally:
-            for p in (server, ui, x):
+            for p in (ui, x):
                 if p and p.poll() is None:
                     p.terminate()
                     try:p.wait(timeout=5)
@@ -278,7 +255,7 @@ if __name__ == "__main__":
     os.umask(0o077)
     if sys.argv[1] == "--fixture":
         fixture(Path(sys.argv[2]))
-    elif sys.argv[1] == "--serve-fixture":
-        serve_fixture(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1] == "--fixture-cli":
+        fixture_cli(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4:])
     else:
         smoke(Path(sys.argv[1]), sys.argv[2])
