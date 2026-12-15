@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +17,47 @@ import git_sync as g
 
 HOST=Path.home()
 TEST_PARENT=HOST/".local/state/optmem-production"
+
+
+class GitSSHConfigurationTests(unittest.TestCase):
+    """Hermetic tests also run on a workstation with no active OptMem."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.home = Path(self.temp.name)
+        self.ssh = self.home / ".ssh"
+        self.ssh.mkdir(mode=0o700)
+        self.config = self.ssh / "config"
+
+    def command(self):
+        env = g.github_environment(self.home, g.REMOTE)
+        return shlex.split(env["GIT_SSH_COMMAND"])
+
+    def test_missing_optional_config_uses_normal_strict_ssh(self):
+        self.assertEqual(self.command(), [
+            "ssh", "-o", "BatchMode=yes", "-o",
+            "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=12",
+        ])
+
+    def test_existing_private_config_remains_explicit(self):
+        self.config.touch(mode=0o600)
+        self.assertEqual(self.command()[1:3], ["-F", str(self.config)])
+        self.assertIn("StrictHostKeyChecking=yes", self.command())
+
+    def test_invalid_config_is_not_silently_ignored(self):
+        self.config.touch(mode=0o644)
+        self.config.chmod(0o644)
+        with self.assertRaises((RuntimeError, ValueError, OSError)):
+            self.command()
+        self.config.unlink()
+        self.config.symlink_to(self.home / "absent")
+        with self.assertRaises((RuntimeError, ValueError, OSError)):
+            self.command()
+
+    def test_insecure_directory_rejected(self):
+        self.ssh.chmod(0o755)
+        with self.assertRaises(RuntimeError):
+            self.command()
 
 
 class GitMemoryTests(unittest.TestCase):

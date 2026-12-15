@@ -30,10 +30,16 @@ No note, nap, forget, config, or import endpoint is exposed. Writer IPC
 remains stage-only and canonical activation, native-memory modifications,
 remote pushes and sync remain prohibited until release gates are satisfied.
 
-The exploratory isolated OpenCode run with an OpenAI-compatible loopback mock
-timed out at 40 seconds. This proves neither failure nor success of OpenCode
-tool invocation; only native OpenCode MCP discovery passed. The mock test is
-retained as an optional diagnostic, never treated as a mandatory acceptance.
+The original exploratory OpenCode 1.x mock run timed out at 40 seconds.
+The older HTTP/CLI tests are retained as historical diagnostics; their
+endpoint and flag contracts do not establish compatibility with OpenCode 2.x.
+The mandatory `test_opencode_v2_e2e.py` uses the installed native OpenCode
+CLI, an isolated home and a deterministic loopback model. Two independent
+sessions perform actual MCP search/store calls against a new synthetic
+OptMem LOG and sidecars. The first returns STORED and the second returns
+ALREADY_PRESENT, with exactly one record and verified tool results.
+This is an offline transport and persistence test, not a live hosted model
+or production cutover acceptance.
 
 Read-side protocol unit tests are hermetic. The real-stage tests and live agent
 tests require preexisting private G4P source files and already installed runtimes;
@@ -323,6 +329,14 @@ manifest and reconstructs the OptMem writer SQLite files independently.
 Older snapshot-format revisions are still accepted; no live writer or
 ZeroClaw SQLite database is overwritten. Activating a restored revision is
 a separate, quiescent, explicitly authorized operation.
+
+A private user SSH configuration is optional. When it exists, its ownership
+and permissions must pass validation and it is used explicitly; an invalid
+or symbolic configuration is not ignored. When absent, recovery uses normal
+SSH configuration with mandatory strict host-key checking, BatchMode and a
+bounded connection timeout. GitHub repository visibility is independently
+verified before fetching. A refused SSH connection is never retried with
+weaker settings.
 
 Repository data remains unencrypted inside the PRIVATE GitHub repository,
 per user decision. SHA-256 is an integrity check, not a signed adversarial

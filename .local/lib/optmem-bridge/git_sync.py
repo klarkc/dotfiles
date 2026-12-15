@@ -160,13 +160,20 @@ def github_environment(home: Path, remote: str) -> dict:
     env["GIT_ASKPASS"] = "/usr/bin/false"
     env["GIT_CONFIG_NOSYSTEM"] = "1"
     if remote == REMOTE:
-        config = private_file(home / ".ssh/config")
-        private_dir(config.parent)
-        # solo098 has an unrelated globally misowned OpenSSH include. Reuse
-        # only the user's private config and keep host-key checks mandatory.
-        env["GIT_SSH_COMMAND"] = (
-            "ssh -F " + str(config) +
-            " -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=12")
+        # A previously configured private SSH file is optional. When present,
+        # validate it before use (including dangling symlinks); otherwise use
+        # the normal system/user SSH configuration. Do not weaken host-key
+        # verification, change identities, or recover from SSH policy errors.
+        directory = home / ".ssh"
+        private_dir(directory)
+        config = directory / "config"
+        command = ["ssh"]
+        if config.exists() or config.is_symlink():
+            private_file(config)
+            command += ["-F", str(config)]
+        command += ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                    "-o", "ConnectTimeout=12"]
+        env["GIT_SSH_COMMAND"] = shlex.join(command)
     return env
 
 
