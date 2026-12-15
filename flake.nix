@@ -213,7 +213,14 @@
                 patches = (old.patches or [ ]) ++ [
                   ./.nix/opencode-explicit-tool-inventory.patch
                   ./.nix/opencode-run-catalog-readiness.patch
+                  ./.nix/opencode-local-provider-policy.patch
                 ];
+                # Bump note: the native discovery regression exercises the
+                # pinned Effect policy/refresh implementation, with loopback
+                # fixtures only, before building the production executable.
+                postConfigure = (old.postConfigure or "") + ''
+                  (cd packages/core; bun test test/plugin/provider-vllm.test.ts --test-name-pattern 'provider.use policy')
+                '';
               });
           opencodePackage = opencodeNative;
           opencodeWithCodexAuth = pkgs.callPackage ./.nix/opencode-with-codex-auth.nix {

@@ -1,0 +1,300 @@
+--- a/packages/core/src/plugin/provider/local.ts
++++ b/packages/core/src/plugin/provider/local.ts
+@@ -4,6 +4,7 @@
+ import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http"
+ import { Config } from "../../config.js"
+ import { Environment } from "../../environment/index.js"
++import { ManagedPolicy } from "../../managed-policy.js"
+ import { Model } from "../../model.js"
+ import type { PluginInternal } from "../internal.js"
+ import { foldSettings } from "./configured.js"
+@@ -50,7 +51,22 @@
+         const environment = yield* Effect.serviceOption(Environment.Service)
+         const remote = Option.isSome(environment) && !environment.value.local
+         const defaultOrigin = origin ?? (remote ? undefined : input.origin)
+-        const source = { current: configured(yield* config.entries(), input.providerID, defaultOrigin, suffix) }
++        // Use the same effective policy as the provider catalog. A denied
++        // local provider must not send discovery traffic merely because its
++        // built-in default endpoint exists.
++        const allowed = (entries: readonly Entry[]) =>
++          ManagedPolicy.decision(ManagedPolicy.statements(entries), "provider.use", input.providerID) !== "deny"
++        const readSource = Effect.gen(function* () {
++          const entries = yield* config.entries()
++          return { ...configured(entries, input.providerID, defaultOrigin, suffix), allowed: allowed(entries) }
++        })
++        const source = { current: yield* readSource }
++        const suppressed = new Error("Local provider discovery suppressed")
++        const permit = (current: typeof source.current) =>
++          Effect.gen(function* () {
++            if (current !== source.current || !current.allowed || !allowed(yield* config.entries()))
++              return yield* Effect.fail(suppressed)
++          })
+         const loaded = { models: [] as readonly Discovered[], connected: false, hash: "[]", failing: false }
+
+         yield* ctx.integration.transform((integrations) => {
+@@ -97,11 +113,13 @@
+
+         const discover = Effect.fn("LocalProviderPlugin.discover")(function* () {
+           const current = source.current
+-          if (!current.endpoint) return undefined
++          if (!current.allowed || !current.endpoint) return undefined
++          yield* permit(current)
+           const lock = discoveryLocks.get(current.root) ?? Semaphore.makeUnsafe(1)
+           discoveryLocks.set(current.root, lock)
+           return yield* lock.withPermit(
+             Effect.gen(function* () {
++              yield* permit(current)
+               // A key saved with /connect or set in the integration's env var wins over config, as it does for requests.
+               const active = yield* activeCredential(ctx, input.providerID)
+               const connected = active.connection !== undefined
+@@ -114,7 +132,12 @@
+                 apiKey,
+                 models: cached && cached.apiKey === apiKey ? cached.models : undefined,
+               })
+-              const models = yield* input.discover(createClient(http, current.root, apiKey, current.endpoint))
++              const models = yield* input.discover(
++                createClient(http, current.root, apiKey, current.endpoint, permit(current)),
++              )
++              // A response that raced a denial or endpoint change must not
++              // repopulate the cache or the catalog.
++              yield* permit(current)
+               discovery.set(current.root, { checked: Date.now(), apiKey, models })
+               return { source: current, connected, models }
+             }),
+@@ -125,6 +148,7 @@
+           const result = yield* discover()
+           loaded.failing = false
+           if (!result?.models || result.source !== source.current) return
++          yield* permit(result.source)
+           const hash = JSON.stringify([result.connected, result.models])
+           if (hash === loaded.hash) return
+           loaded.models = result.models
+@@ -141,7 +165,10 @@
+           const current = source.current
+           return refresh().pipe(
+             Effect.catch((cause) => {
+-              if (current !== source.current || !current.explicit || loaded.failing) return Effect.void
++              if (
++                cause === suppressed || current !== source.current ||
++                !current.allowed || !current.explicit || loaded.failing
++              ) return Effect.void
+               loaded.failing = true
+               return Effect.logWarning(`failed to discover ${input.name} models`, {
+                 baseURL: current.baseURL,
+@@ -151,9 +178,10 @@
+           )
+         })
+         const polling = yield* FiberHandle.make<void, never>()
++        const background = yield* FiberSet.make()
+         const syncPolling = (immediate: boolean) =>
+           Effect.suspend(() =>
+-            source.current.endpoint
++            source.current.allowed && source.current.endpoint
+               ? FiberHandle.run(
+                   polling,
+                   immediate
+@@ -165,24 +193,35 @@
+           )
+         yield* syncPolling(true)
+         // Event handlers start discovery without waiting on it, so a slow endpoint doesn't hold up the next event.
+-        const background = yield* FiberSet.make()
+-        yield* ProviderRefresh.onSwitch(input.providerID, FiberSet.run(background, attempt))
++        yield* ProviderRefresh.onSwitch(
++          input.providerID,
++          Effect.suspend(() => source.current.allowed ? FiberSet.run(background, attempt) : Effect.void),
++        )
+         const reload = Effect.fn("LocalProviderPlugin.reload")(function* () {
+-          const next = configured(yield* config.entries(), input.providerID, defaultOrigin, suffix)
++          const next = yield* readSource
+           if (
+             next.baseURL === source.current.baseURL &&
+             next.apiKey === source.current.apiKey &&
+-            next.root === source.current.root
++            next.root === source.current.root &&
++            next.allowed === source.current.allowed
+           )
+             return
++          const previous = source.current
+           source.current = next
++          if (!next.allowed) {
++            yield* FiberHandle.clear(polling)
++            yield* FiberSet.clear(background)
++          } else if (!previous.allowed && next.root) {
++            // Do not wait for the old polling cache's TTL on re-enable.
++            discovery.delete(next.root)
++          }
+           loaded.models = []
+           loaded.connected = false
+           loaded.hash = "[]"
+           loaded.failing = false
+           yield* ctx.integration.reload()
+           yield* ctx.provider.reload()
+-          if (source.current.endpoint) yield* FiberSet.run(background, attempt)
++          if (source.current.allowed && source.current.endpoint) yield* FiberSet.run(background, attempt)
+           yield* syncPolling(false)
+         })
+         yield* ctx.event
+@@ -198,6 +237,7 @@
+   root: string,
+   apiKey: string | undefined,
+   endpoint: (path: string) => string,
++  permit: Effect.Effect<void, Error>,
+ ) {
+   const auth = (request: HttpClientRequest.HttpClientRequest) =>
+     apiKey
+@@ -207,11 +247,16 @@
+     root,
+     apiKey,
+     get: (path: string) =>
+-      http.execute(auth(HttpClientRequest.get(endpoint(path)))).pipe(Effect.timeout(requestTimeout)),
++      permit.pipe(
++        Effect.andThen(http.execute(auth(HttpClientRequest.get(endpoint(path))))),
++        Effect.timeout(requestTimeout),
++      ),
+     getJson: <A, I>(path: string, schema: Schema.Codec<A, I>) =>
+-      http
+-        .execute(auth(HttpClientRequest.get(endpoint(path))))
+-        .pipe(Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)), Effect.timeout(requestTimeout)),
++      permit.pipe(
++        Effect.andThen(http.execute(auth(HttpClientRequest.get(endpoint(path))))),
++        Effect.flatMap(HttpClientResponse.schemaBodyJson(schema)),
++        Effect.timeout(requestTimeout),
++      ),
+     postJson: <B, BI, A, AI>(
+       path: string,
+       bodySchema: Schema.Codec<B, BI>,
+@@ -220,7 +265,7 @@
+     ) =>
+       auth(HttpClientRequest.post(endpoint(path))).pipe(
+         HttpClientRequest.schemaBodyJson(bodySchema)(body),
+-        Effect.flatMap(http.execute),
++        Effect.flatMap((request) => permit.pipe(Effect.andThen(http.execute(request)))),
+         Effect.flatMap(HttpClientResponse.schemaBodyJson(responseSchema)),
+         Effect.timeout(requestTimeout),
+       ),
+--- a/packages/core/test/plugin/provider-vllm.test.ts
++++ b/packages/core/test/plugin/provider-vllm.test.ts
+@@ -36,6 +36,112 @@
+ })
+
+ describe("VLLMPlugin", () => {
++  it.live("provider.use policy suppresses startup and polling, and re-enables the same endpoint", () =>
++    Effect.acquireUseRelease(
++      Effect.sync(() => {
++        const requests: string[] = []
++        return {
++          requests,
++          server: Bun.serve({
++            hostname: "127.0.0.1",
++            port: 0,
++            fetch: (request) => {
++              const path = new URL(request.url).pathname
++              requests.push(path)
++              if (path === "/health") return new Response()
++              return Response.json({ object: "list", data: [remoteModel("policy-model")] })
++            },
++          }),
++        }
++      }),
++      ({ requests, server }) =>
++        Effect.gen(function* () {
++          const config = yield* Config.Test
++          const bus = yield* Bus.Service
++          const modelState = yield* Model.Service
++          const providerID = Provider.ID.make("vllm")
++          const modelID = Model.ID.make("policy-model")
++          const endpoint = configuration({ baseURL: `${server.url.origin}/v1` })
++          const deny = policy("deny", "vllm")
++          // Earlier-loaded managed policy wins over a later local allow.
++          yield* config.setEntries([deny, policy("allow", "*"), endpoint])
++          yield* addPlugin(server.url.origin, "10 millis")
++          yield* Effect.promise(() => Bun.sleep(100))
++          expect(requests).toEqual([])
++
++          yield* config.setEntries([endpoint])
++          yield* bus.publish(Event.Updated, {})
++          yield* eventually(modelState.get(providerID, modelID), (model) => model !== undefined)
++          expect(requests).toContain("/health")
++          expect(requests).toContain("/v1/models")
++
++          yield* config.setEntries([deny, endpoint])
++          yield* bus.publish(Event.Updated, {})
++          yield* eventually(modelState.get(providerID, modelID), (model) => model === undefined)
++          const count = requests.length
++          yield* Effect.promise(() => Bun.sleep(100))
++          expect(requests).toHaveLength(count)
++
++          yield* config.setEntries([endpoint])
++          yield* bus.publish(Event.Updated, {})
++          yield* eventually(modelState.get(providerID, modelID), (model) => model !== undefined)
++          expect(requests.length).toBeGreaterThan(count)
++        }),
++      ({ server }) => Effect.promise(() => server.stop(true)),
++    ),
++    10_000,
++  )
++
++  it.live("provider.use policy prevents a pending health response from launching another request", () =>
++    Effect.acquireUseRelease(
++      Effect.sync(() => {
++        const arrived = Promise.withResolvers<void>()
++        const release = Promise.withResolvers<void>()
++        const requests: string[] = []
++        return {
++          arrived, release, requests,
++          server: Bun.serve({
++            hostname: "127.0.0.1",
++            port: 0,
++            fetch: async (request) => {
++              const path = new URL(request.url).pathname
++              requests.push(path)
++              if (path === "/health") {
++                arrived.resolve()
++                await release.promise
++                return new Response()
++              }
++              return Response.json({ object: "list", data: [remoteModel("denied-model")] })
++            },
++          }),
++        }
++      }),
++      ({ arrived, release, requests, server }) =>
++        Effect.gen(function* () {
++          const config = yield* Config.Test
++          const bus = yield* Bus.Service
++          const modelState = yield* Model.Service
++          const endpoint = configuration({ baseURL: `${server.url.origin}/v1` })
++          yield* config.setEntries([endpoint])
++          yield* addPlugin(server.url.origin, "10 millis")
++          yield* Effect.promise(() => arrived.promise)
++          // Check the live policy even before config.updated reaches discovery.
++          yield* config.setEntries([policy("deny", "vllm"), endpoint])
++          release.resolve()
++          yield* Effect.promise(() => Bun.sleep(100))
++          yield* bus.publish(Event.Updated, {})
++          yield* Effect.promise(() => Bun.sleep(100))
++          expect(requests).toEqual(["/health"])
++          expect(yield* modelState.get(Provider.ID.make("vllm"), Model.ID.make("denied-model"))).toBeUndefined()
++        }),
++      ({ release, server }) => Effect.promise(() => {
++        release.resolve()
++        return server.stop(true)
++      }),
++    ),
++    10_000,
++  )
++
+   it.live("waits for readiness and discovers official vLLM model metadata", () =>
+     Effect.acquireUseRelease(
+       Effect.sync(() => {
+@@ -380,3 +486,10 @@
+     info: decode({ providers: { vllm: { settings } } }),
+   })
+ }
++
++function policy(effect: "deny" | "allow", resource: string) {
++  return new Document({
++    type: "document",
++    info: decode({ policies: [{ action: "provider.use", resource, effect }] }),
++  })
++}

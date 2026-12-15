@@ -12,6 +12,7 @@ selected mode (including full-gpt). Compaction inherits the TUI's own model.
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ WEB_MODELS = {"instant": INSTANT_MODEL, "extra-high": EXTRA_HIGH_MODEL}
 WEB_MODEL_KEYS = {"instant": INSTANT_MODEL_KEY, "extra-high": EXTRA_HIGH_MODEL_KEY}
 INSTANT_PACKAGE = "@opencode/ai/providers/openai/responses"
 MODES = ("gpt", "full-gpt", "local", *WEB_MODELS)
+WEB_VLLM_DENY = {"action": "provider.use", "resource": "vllm", "effect": "deny"}
 # High-capability primary agents still use normal/medium reasoning in order
 # to preserve users' existing Business quota; small agents use Luna.
 FULL_GPT_VARIANTS = {
@@ -199,6 +201,73 @@ def apply_web_mvp_scope(data, enabled, marker):
     return not enabled and saved is not None
 
 
+def policy_digest(policies):
+    return hashlib.sha256(json.dumps(policies, sort_keys=True,
+                                    separators=(",", ":")).encode()).hexdigest()
+
+
+def apply_web_vllm_scope(data, enabled, marker):
+    """Plan a temporary local policy, never an override of managed policy.
+
+    Own only the exact appended rule. Preserve pre-existing denials and
+    refuse to remove a rule if the operator has edited the policy list.
+    A digest-only rollback record also handles interruption before the
+    config replacement. No endpoint, credentials or policy contents are
+    written into the rollback record.
+    """
+    had = "policies" in data
+    policies = data.get("policies", [])
+    if not isinstance(policies, list) or any(not isinstance(p, dict) for p in policies):
+        raise SystemExit("OpenCode policies must be a list of objects")
+    saved = None
+    if marker.exists():
+        try:
+            saved = json.loads(marker.read_text(encoding="utf-8"))
+            if (
+                not isinstance(saved, dict)
+                or set(saved) != {"had_policies", "before", "after"}
+                or type(saved["had_policies"]) is not bool
+                or any(not isinstance(saved[k], str) or len(saved[k]) != 64
+                       or any(c not in "0123456789abcdef" for c in saved[k])
+                       for k in ("before", "after"))
+            ):
+                raise ValueError("invalid rollback record")
+        except (OSError, ValueError, TypeError, KeyError):
+            raise SystemExit("Web vLLM policy rollback record is invalid")
+        digest = policy_digest(policies)
+        before_matches = digest == saved["before"] and had == saved["had_policies"]
+        after_matches = (
+            had and digest == saved["after"] and bool(policies)
+            and policies[-1] == WEB_VLLM_DENY
+            and policy_digest(policies[:-1]) == saved["before"]
+        )
+        if not before_matches and not after_matches:
+            raise SystemExit("Web vLLM policy changed manually; reconcile before switching")
+        if enabled:
+            if before_matches:
+                next_policies = [*policies, WEB_VLLM_DENY]
+                if policy_digest(next_policies) != saved["after"]:
+                    raise SystemExit("Web vLLM policy rollback record does not match")
+                data["policies"] = next_policies
+            return None, False
+        if after_matches:
+            if saved["had_policies"]:
+                data["policies"] = policies[:-1]
+            else:
+                data.pop("policies")
+        return None, True
+
+    # A pre-existing final exact denial belongs to the operator, not us.
+    # Even with a broader earlier allow, the appended local rule wins only
+    # within this document; earlier-loaded managed policy stays authoritative.
+    if not enabled or (policies and policies[-1] == WEB_VLLM_DENY):
+        return None, False
+    next_policies = [*policies, WEB_VLLM_DENY]
+    data["policies"] = next_policies
+    return {"had_policies": had, "before": policy_digest(policies),
+            "after": policy_digest(next_policies)}, False
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=(*MODES, "keep"), default="keep")
@@ -210,6 +279,7 @@ def main():
     config_path = args.config_path
     mode_path = config_path.parent / ".llm-primary-mode"
     mvp_marker = config_path.parent / ".llm-web-mvp-delegation.json"
+    vllm_marker = config_path.parent / ".llm-web-mvp-provider.json"
     if not config_path.is_file():
         raise SystemExit(f"Missing OpenCode config: {config_path}")
     lock_path = config_path.parent / ".llm-model-policy.lock"
@@ -316,11 +386,17 @@ def main():
             detail.setdefault("limit", {})["context"] = context
             detail["limit"]["output"] = output
             models[local_id] = detail
-        clear_mvp_marker = apply_web_mvp_scope(data, selected_mode in WEB_MODELS, mvp_marker)
+        web_enabled = selected_mode in WEB_MODELS
+        vllm_record, clear_vllm_marker = apply_web_vllm_scope(data, web_enabled, vllm_marker)
+        clear_mvp_marker = apply_web_mvp_scope(data, web_enabled, mvp_marker)
+        if vllm_record is not None:
+            atomic_write(vllm_marker, json.dumps(vllm_record) + "\n", 0o600)
         original_mode = stat.S_IMODE(config_path.stat().st_mode)
         atomic_write(config_path, json.dumps(data, indent="\t", ensure_ascii=False) + "\n", original_mode)
         if clear_mvp_marker:
             mvp_marker.unlink()
+        if clear_vllm_marker:
+            vllm_marker.unlink()
         inherit_marker = config_path.parent / ".compaction-inherits-session-model-since"
         if old_compactor_pinned or not inherit_marker.is_file():
             # Processes already running before this marker may still cache a

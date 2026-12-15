@@ -288,7 +288,14 @@ The initial Web MVP uses a fresh, single primary session, with native
 delegation depth set to zero. Project/managed configuration must not
 override that scope. Finish existing sessions before switching modes.
 Returning to the existing local/GPT policy restores the previous
-delegation setting. No changes are made to tool permissions or MCP grants.
+delegation setting. The Web modes also append a reversible local
+`provider.use` denial for vLLM, unless the operator already supplied
+that final denial. The native local-provider discovery plugin respects
+effective provider policy before and during polling. Re-enabling the
+provider resumes discovery; a replaced or denied request cannot publish
+stale inventory. The selector removes only its own unchanged denial,
+preserving other policies and managed-policy precedence. No changes are
+made to tool permissions or MCP grants.
 Async delegation, parallel sessions, OptMem and compaction/recovery as
 an integrated production workflow remain outside this MVP's acceptance
 scope. Keep the existing broker available.

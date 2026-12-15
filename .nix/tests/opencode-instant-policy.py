@@ -20,6 +20,7 @@ MODEL = f"{PROVIDER}/{MODEL_KEY}"
 PACKAGE = "@opencode/ai/providers/openai/responses"
 EXTRA_KEY = "gpt-6.2-extra-high"
 EXTRA_MODEL = f"{PROVIDER}/{EXTRA_KEY}"
+DENY_VLLM = {"action": "provider.use", "resource": "vllm", "effect": "deny"}
 
 
 class InstantPolicyTest(unittest.TestCase):
@@ -40,6 +41,7 @@ class InstantPolicyTest(unittest.TestCase):
             "models": {MODEL_KEY: {"modelID": MODEL}},
         }
         self.marker = self.path.parent / ".llm-primary-mode"
+        self.vllm_marker = self.path.parent / ".llm-web-mvp-provider.json"
         self.envdir = self.path.parent / "vllm"
         self.envdir.mkdir()
         (self.envdir / "fixture.env").write_text(
@@ -238,6 +240,60 @@ class InstantPolicyTest(unittest.TestCase):
         result = self.run_policy("local", "--local-key", "fixture")
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(before, self.path.read_bytes())
+
+    def test_web_discovery_policy_reversible_across_restarts(self):
+        self.data.pop("policies", None)
+        self.data["providers"][PROVIDER]["models"][EXTRA_KEY] = {"modelID": EXTRA_MODEL}
+        self.save()
+        self.assertEqual(self.run_policy("instant").returncode, 0)
+        self.assertEqual(json.loads(self.path.read_text())["policies"], [DENY_VLLM])
+        self.assertEqual(self.vllm_marker.stat().st_mode & 0o777, 0o600)
+        for mode in ("keep", "extra-high", "keep"):
+            self.assertEqual(self.run_policy(mode).returncode, 0)
+            self.assertEqual(json.loads(self.path.read_text())["policies"], [DENY_VLLM])
+        self.assertEqual(self.run_policy("local", "--local-key", "fixture").returncode, 0)
+        self.assertNotIn("policies", json.loads(self.path.read_text()))
+        self.assertFalse(self.vllm_marker.exists())
+
+    def test_web_discovery_policy_preserves_existing_rules(self):
+        rules = [{"action": "provider.use", "resource": "vllm", "effect": "allow"},
+                 {"action": "provider.use", "resource": "example", "effect": "deny"}]
+        self.data["policies"] = rules
+        self.save()
+        self.assertEqual(self.run_policy("instant").returncode, 0)
+        self.assertEqual(json.loads(self.path.read_text())["policies"], [*rules, DENY_VLLM])
+        self.assertEqual(self.run_policy("gpt", "--local-key", "fixture").returncode, 0)
+        self.assertEqual(json.loads(self.path.read_text())["policies"], rules)
+
+    def test_existing_vllm_denial_is_never_removed(self):
+        self.data["policies"] = [DENY_VLLM]
+        self.save()
+        self.assertEqual(self.run_policy("instant").returncode, 0)
+        self.assertFalse(self.vllm_marker.exists())
+        self.assertEqual(self.run_policy("local", "--local-key", "fixture").returncode, 0)
+        self.assertEqual(json.loads(self.path.read_text())["policies"], [DENY_VLLM])
+
+    def test_web_discovery_policy_conflict_refuses_removal(self):
+        self.save()
+        self.assertEqual(self.run_policy("instant").returncode, 0)
+        self.data = json.loads(self.path.read_text())
+        self.data["policies"].append({"action": "provider.use", "resource": "*", "effect": "deny"})
+        self.save()
+        before = self.path.read_bytes()
+        marker = self.vllm_marker.read_bytes()
+        self.assertNotEqual(self.run_policy("local", "--local-key", "fixture").returncode, 0)
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.vllm_marker.read_bytes(), marker)
+
+    def test_web_discovery_policy_recovers_interrupted_config_replacement(self):
+        self.save()
+        before = self.path.read_bytes()
+        self.assertEqual(self.run_policy("instant").returncode, 0)
+        self.path.write_bytes(before)
+        self.assertEqual(self.run_policy("instant").returncode, 0)
+        self.assertEqual(json.loads(self.path.read_text())["policies"], [DENY_VLLM])
+        self.assertEqual(self.run_policy("local", "--local-key", "fixture").returncode, 0)
+        self.assertNotIn("policies", json.loads(self.path.read_text()))
 
     def test_legacy_modes_still_work(self):
         for mode in ("local", "gpt", "full-gpt"):
