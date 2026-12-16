@@ -84,3 +84,32 @@ arguments, output, or logs. Respect all existing provider/tool access and
 operation-level approvals; this is not an alternative after a denied action.
 Never tunnel or expose the native socket or MCPorter daemon to the network.
 The local OS user and the signed extension remain trusted.
+
+## Missing controls
+
+A control missing from `list_elements` may still be present and actionable.
+In Firefox Bridge 0.3.25, `CANDIDATE_SELECTOR` in `extension/content-script.js`
+omits some ARIA roles, including `[role="option"]`. The `cursor: pointer`
+fallback checks only the first 3,000 div/span/li elements, and enumeration
+returns at most 300 results. A text filter cannot recover skipped candidates.
+
+Before resorting to graphical automation or asking the operator for help:
+
+1. Run `read_page` on the owned tab. Confirm the page, current selection
+   and open state of the intended component. For example, a status picker
+   may show its choices in the page text even when enumeration misses them.
+2. Use `wait_for` with semantic CSS selectors. Identify the active container
+   and its choices, e.g. `[role="listbox"] [role="option"]` or
+   `[role="menu"] [role="menuitem"]`. Also check `[role="combobox"]`,
+   `[role="treeitem"]` or `[role="tab"]` as appropriate. A match alone
+   does not establish that the intended choice is unique or visible.
+3. If needed, inspect the current structure and derive a relative selector
+   from a known element. Verify the parent and sibling relationships, option
+   count, order and text. Use a position such as `:nth-child(3)` only if
+   the current DOM proves that it uniquely selects the intended option.
+   If uncertain, stop. Never test guesses with side-effecting clicks.
+4. Pass the observed `expectedDomEpoch` where supported. After any DOM
+   change, read again and revalidate the target before acting.
+5. Run `read_page` again to confirm the intended result. If persistence
+   matters, reload when safe for pending work and read again. Reconcile
+   any uncertain outcome before considering another action.

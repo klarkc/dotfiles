@@ -30,3 +30,7 @@ keyboard or clipboard. A missing or focused automation window is a temporary
 availability issue, not permission to switch the desktop. Continue independent
 work; record pending work when a safe retry does not fit the run's budget.
 Do not automatically repeat an operation with an unknown outcome.
+
+If `list_elements` misses a control, follow “Missing controls” in the guide
+above before using graphical automation or asking for help. Never try
+side-effecting clicks to discover which control is correct.
