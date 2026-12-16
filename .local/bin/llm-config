@@ -17,7 +17,7 @@ choices=(
 
 usage() {
   cat <<'EOF'
-Usage: llm-config [extra-high|instant|gpt|full-gpt|qwen3.6-35B-a3b|qwen3.6-27B]
+Usage: llm-config [claude|extra-high|instant|gpt|full-gpt|qwen3.6-35B-a3b|qwen3.6-27B]
        llm-config [--status|--sessions|--preflight|--restore-environment]
        llm-config --handoff SESSION_ID
        llm-config --queue
@@ -25,6 +25,7 @@ Usage: llm-config [extra-high|instant|gpt|full-gpt|qwen3.6-35B-a3b|qwen3.6-27B]
        llm-config --queue-cancel SESSION_ID
 
 Primary OpenCode models:
+  claude              Claude Opus 5.5 (medium), all agents
   extra-high          Select GPT-6.2 Extra High Web (MVP, no subagents)
   instant             Select GPT-6.2 Instant Web (MVP, no subagents)
   gpt                 GPT-6.1 Sol for Build, Plan, Design, Learn; vLLM for subagents
@@ -295,6 +296,7 @@ route_primary() {
   finish_transition
 }
 case "$pick" in
+  claude) exec "$policy" --mode claude ;;
   extra-high|instant)
     # No vLLM target, automatic session migration, or service restart.
     exec "$policy" --mode "$1"
@@ -322,6 +324,7 @@ if [ -z "$pick" ]; then
   done
   printf '  3) GPT-6.1 Sol (keep vLLM for subagents)\n'
   printf '  4) Full GPT — Sol primaries / Luna lightweight subagents\n'
+  printf '  5) Claude Opus 5.5 (medium)\n'
   printf 'Choice: '
   read -r answer
   case "$answer" in
@@ -329,11 +332,13 @@ if [ -z "$pick" ]; then
     2) pick="qwen3.6-27B" ;;
     3) pick="gpt" ;;
     4) pick="full-gpt" ;;
+    5) pick="claude" ;;
     *) echo "Invalid choice: $answer" >&2; exit 2 ;;
   esac
 fi
 
 case "$pick" in
+  claude) exec "$policy" --mode claude ;;
   gpt) route_primary gpt; exit 0 ;;
   full-gpt) route_primary full-gpt; exit 0 ;;
   qwen3.6-35B-a3b|qwen3.6-27B) ;;

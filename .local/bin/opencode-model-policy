@@ -30,7 +30,8 @@ EXTRA_HIGH_MODEL = f"{INSTANT_PROVIDER}/{EXTRA_HIGH_MODEL_KEY}"
 WEB_MODELS = {"instant": INSTANT_MODEL, "extra-high": EXTRA_HIGH_MODEL}
 WEB_MODEL_KEYS = {"instant": INSTANT_MODEL_KEY, "extra-high": EXTRA_HIGH_MODEL_KEY}
 INSTANT_PACKAGE = "@opencode/ai/providers/openai/responses"
-MODES = ("gpt", "full-gpt", "local", *WEB_MODELS)
+CLAUDE_MODEL = "anthropic/claude-opus-5-5"
+MODES = ("claude", "gpt", "full-gpt", "local", *WEB_MODELS)
 WEB_VLLM_DENY = {"action": "provider.use", "resource": "vllm", "effect": "deny"}
 # High-capability primary agents still use normal/medium reasoning in order
 # to preserve users' existing Business quota; small agents use Luna.
@@ -315,7 +316,7 @@ def main():
             raw_context = int(model_env.get("MAX_MODEL_LEN", 49152))
             context = max(1024, raw_context - (output * 3 // 2))
             base_url = f"http://localhost:{int(model_env.get('PORT', 8000))}/v1"
-        elif selected_mode not in WEB_MODELS:
+        elif selected_mode not in WEB_MODELS and selected_mode != "claude":
             raise SystemExit("--local-key is required for local and existing GPT policies")
         else:
             local_model = None
@@ -323,6 +324,8 @@ def main():
 
         if selected_mode in WEB_MODELS:
             primary = subagents = WEB_MODELS[selected_mode]
+        elif selected_mode == "claude":
+            primary = subagents = CLAUDE_MODEL
         else:
             primary = GPT_MODEL if selected_mode in ("gpt", "full-gpt") else local_model
             subagents = GPT_ECONOMY_MODEL if selected_mode == "full-gpt" else local_model
@@ -330,6 +333,7 @@ def main():
         if args.status:
             agents = data.get("agent", {})
             backend = {
+                "claude": "Claude Opus 5.5",
                 "instant": "GPT-6.2 Instant Web",
                 "extra-high": "GPT-6.2 Extra High Web",
                 "full-gpt": "Full GPT",
@@ -361,6 +365,8 @@ def main():
             agent["model"] = primary
             if selected_mode == "full-gpt":
                 agent["variant"] = FULL_GPT_VARIANTS[name]
+            elif selected_mode == "claude":
+                agent["variant"] = "medium"
             else:
                 agent.pop("variant", None)
         for name in LOCAL_SUBAGENTS + LOCAL_HELPERS:
@@ -368,6 +374,8 @@ def main():
             agent["model"] = subagents
             if selected_mode == "full-gpt":
                 agent["variant"] = FULL_GPT_VARIANTS[name]
+            elif selected_mode == "claude":
+                agent["variant"] = "medium"
             else:
                 agent.pop("variant", None)
         # Do NOT pin compaction to the globally selected model: this would
