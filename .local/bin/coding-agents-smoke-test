@@ -95,7 +95,7 @@ def token_available() -> bool:
 
 
 WEB_PROVIDER = "opencode-chatgpt-web"
-WEB_MODELS = {f"{WEB_PROVIDER}/{name}" for name in ("gpt-6.2-extra-high", "gpt-6.2-instant")}
+WEB_MODELS = {f"{WEB_PROVIDER}/{name}" for name in ("gpt-6.2-instant",)}
 
 
 def validate_web_smoke_config(config: dict, model: str) -> None:
@@ -454,7 +454,7 @@ def selftest() -> None:
     # Exercise invalid declared configurations without contacting a provider.
     import copy
 
-    web_model = WEB_PROVIDER + "/gpt-6.2-extra-high"
+    web_model = WEB_PROVIDER + "/gpt-6.2-instant"
     for case in ("wrong_endpoint", "missing_key", "body_override", "model_override", "depth", "explicit_only"):
         bad = copy.deepcopy(web_fixture)
         bad["model"] = web_model
@@ -466,7 +466,7 @@ def selftest() -> None:
         elif case == "body_override":
             bad["providers"][WEB_PROVIDER]["body"] = {"tools": []}
         elif case == "model_override":
-            bad["providers"][WEB_PROVIDER]["models"]["gpt-6.2-extra-high"]["settings"] = {"reasoningEffort": "low"}
+            bad["providers"][WEB_PROVIDER]["models"]["gpt-6.2-instant"]["settings"] = {"reasoningEffort": "xhigh"}
         elif case == "depth":
             bad["experimental"]["subagent_depth"] = 1
         elif case == "explicit_only":

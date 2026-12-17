@@ -33,10 +33,9 @@ Primary OpenCode models:
   gpt-6.3-astra       Native GPT-6.3 Astra
                       Native GPT uses vLLM for subagents by default.
                       --full uses GPT-6 Luna for subagents instead.
-  gpt-web-6.2-extra-high  Explicit fixed-effort Web route (compatibility)
                       Native reasoning variants are selected in OpenCode.
-                      Web Instant/Extra High remain separate fixed-effort models.
-                      Legacy aliases: instant, extra-high, gpt, full-gpt.
+                      Web supports only the fixed Instant route.
+                      Legacy aliases: instant, gpt, full-gpt.
   qwen3.6-35B-a3b    Qwen3.6 35B A3B for primary agents and subagents
   qwen3.6-27B        Qwen3.8 27B for primary agents and subagents
 
@@ -316,7 +315,7 @@ case "$pick" in
   gpt-web-6.2-sol|gpt-web-6.2-instant|instant)
     exec "$policy" --mode instant ;;
   gpt-web-6.2-extra-high|extra-high)
-    exec "$policy" --mode extra-high ;;
+    echo "Extra High Web was retired; select Instant or a native GPT model explicitly." >&2; exit 2 ;;
   gpt-6.1-sol|gpt-6.2-sol|gpt-6.3-astra|gpt|openai/gpt-6.1-sol|full-gpt)
     mode=gpt
     case "$pick" in

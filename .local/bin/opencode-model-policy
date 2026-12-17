@@ -6,7 +6,6 @@ Modes:
   gpt:  selected native GPT for primary agents, vLLM for subagents.
   full-gpt: selected native GPT for primary agents, GPT-6 Luna for subagents.
   instant: select GPT-6.2 Instant through the installed native Web provider.
-  extra-high: select GPT-6.2 Extra High through the installed native Web provider.
 The systemd vLLM patcher calls --mode keep on every restart to preserve the
 selected mode (including full-gpt). Compaction inherits the TUI's own model.
 """
@@ -26,10 +25,8 @@ GPT_ECONOMY_MODEL = "openai/gpt-6-luna"
 INSTANT_PROVIDER = "opencode-chatgpt-web"
 INSTANT_MODEL_KEY = "gpt-6.2-instant"
 INSTANT_MODEL = f"{INSTANT_PROVIDER}/{INSTANT_MODEL_KEY}"
-EXTRA_HIGH_MODEL_KEY = "gpt-6.2-extra-high"
-EXTRA_HIGH_MODEL = f"{INSTANT_PROVIDER}/{EXTRA_HIGH_MODEL_KEY}"
-WEB_MODELS = {"instant": INSTANT_MODEL, "extra-high": EXTRA_HIGH_MODEL}
-WEB_MODEL_KEYS = {"instant": INSTANT_MODEL_KEY, "extra-high": EXTRA_HIGH_MODEL_KEY}
+WEB_MODELS = {"instant": INSTANT_MODEL}
+WEB_MODEL_KEYS = {"instant": INSTANT_MODEL_KEY}
 INSTANT_PACKAGE = "@opencode/ai/providers/openai/responses"
 CLAUDE_MODEL = "anthropic/claude-opus-5-5"
 MODES = ("claude", "gpt", "full-gpt", "local", *WEB_MODELS)
@@ -295,6 +292,8 @@ def main():
         configured_web_mode = next(
             (mode for mode, model in WEB_MODELS.items() if data.get("model") == model), None
         )
+        if args.mode == "keep" and str(data.get("model", "")).startswith(INSTANT_PROVIDER + "/") and not configured_web_mode:
+            raise SystemExit("Retired Web route; select Instant or a native model explicitly")
         if configured_web_mode:
             # Preserve the exact selected Web route across vLLM restarts,
             # regardless of stale mode markers; never silently switch effort.
@@ -346,7 +345,6 @@ def main():
             backend = {
                 "claude": "Claude Opus 5.5",
                 "instant": "GPT-6.2 Instant Web",
-                "extra-high": "GPT-6.2 Extra High Web",
                 "full-gpt": "Full GPT",
                 "gpt": "GPT + local subagents",
                 "local": "vLLM",

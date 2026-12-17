@@ -18,7 +18,7 @@
    if (backendModel === CHATGPT_WEB_LUNA_BACKEND_MODEL) return effort === "low" || effort === "medium";
    return backendModel === CHATGPT_WEB_BACKEND_MODEL && (
      modelFamily !== "6" || effort !== "low"
-@@ -537,8 +539,38 @@
+@@ -537,8 +539,23 @@
    },
  ];
 
@@ -36,28 +36,13 @@
 +  requiresPro: false,
 +};
 +
-+// Explicit fixed-effort routes: a requested model cannot fall back to
-+// another model or another reasoning effort. The existing Instant-only
-+// experiment remains preserved in its original source tree.
-+export const GPT62_EXTRA_HIGH_ROUTE: ChatGptWebAutomaticModelRoute = {
-+  ...INSTANT_VALIDATION_ROUTE,
-+  slug: "chatgpt-web/gpt-6.2-extra-high",
-+  displayName: "GPT-6.2 Extra High (Web)",
-+  description: "GPT-6.2 with fixed Extra High effort when available to the account.",
-+  codexEffort: "xhigh",
-+  adapterEffort: "xhigh",
-+  supportedCodexEfforts: ["xhigh"],
-+  requiresExtraHigh: true,
-+};
-+
  const routesBySlug = new Map(
    [
 +    INSTANT_VALIDATION_ROUTE,
-+    GPT62_EXTRA_HIGH_ROUTE,
      CHATGPT_WEB_ZERO_RISK_MODEL_ROUTE,
      CHATGPT_WEB_ZERO_RISK_PRO_MODEL_ROUTE,
      ...CHATGPT_WEB_LUNA_MODEL_ROUTES,
-@@ -558,23 +590,13 @@
+@@ -558,23 +590,11 @@
    capabilities: ChatGptWebAccountCapabilities,
    includeLegacy = false,
  ): readonly ChatGptWebModelRoute[] {
@@ -82,9 +67,7 @@
 +    || capabilities.experimentalBiggerContext) {
 +    return [];
 +  }
-+  return capabilities.extraHighAvailable === true
-+    ? [GPT62_EXTRA_HIGH_ROUTE, INSTANT_VALIDATION_ROUTE]
-+    : [INSTANT_VALIDATION_ROUTE];
++  return [INSTANT_VALIDATION_ROUTE];
  }
 
  /** Live per-model limits the bridge enforces: the measured window plus the
@@ -292,7 +275,7 @@
      } satisfies OpenCodeProviderModel];
    }));
 -  const defaultRoute = routes.find(route => route.slug === "chatgpt-web/gpt-6-sol") ?? routes[0]!;
-+  const defaultRoute = routes.find(route => route.slug === "chatgpt-web/gpt-6.2-extra-high") ?? routes[0]!;
++  const defaultRoute = routes.find(route => route.slug === "chatgpt-web/gpt-6.2-instant") ?? routes[0]!;
    return {
 -    provider: { name: OPENCODE_PROVIDER_NAME, package: OPENCODE_PROVIDER_PACKAGE, settings: { baseURL, apiKey }, models },
 +    provider: { name: OPENCODE_PROVIDER_NAME, package: OPENCODE_PROVIDER_PACKAGE, settings: { baseURL, apiKey, explicitToolInventory: true }, models },
@@ -330,7 +313,7 @@
    capabilities: ChatGptWebCapabilities;
    prepare: () => Promise<CompiledChatGptWebPrompt & { release: () => void }>;
    prepareResume?: () => Promise<CompiledChatGptWebPrompt & { release: () => void }>;
-@@ -2386,8 +2386,13 @@
+@@ -2386,8 +2386,12 @@
      capabilities: ChatGptWebCapabilities,
      captureDiagnostic?: (checkpoint: string) => Promise<void>,
      trackUsage = false,
@@ -338,8 +321,7 @@
 +    modelFamily?: "5.6" | "6" | "6.2",
    ): Promise<SelectedChatGptWebModelMode> {
 +    if (modelFamily !== "6.2" || modelId !== CHATGPT_WEB_MODEL_ID
-+      || (reasoning !== "low" && reasoning !== "xhigh")
-+      || (reasoning === "xhigh" && capabilities.extraHighAvailable !== true)) {
++      || reasoning !== "low") {
 +      throw new Error("GPT-6.2 Web route rejected an unavailable model or mismatched effort before submission");
 +    }
      const mode = resolveChatGptWebModelMode(modelId, reasoning, capabilities);
@@ -359,20 +341,14 @@
      const composer = await this.activeComposer(page);
      const controls = composer.locator("xpath=ancestor::form[1]")
        .locator(CHATGPT_EFFORT_CONTROL_SELECTOR).filter({ visible: true });
-@@ -2562,9 +2572,29 @@
+@@ -2562,9 +2572,23 @@
          "ChatGPT did not retain the selected effort in its ready composer; the message was not submitted",
        );
      }
-+    // Instant retains its exact versioned composer check. The observed
-+    // Extra High rollout has a separate effort-only trigger. That label
-+    // proves effort, not model identity: the checked model row and exact
-+    // menu announcements are mandatory in selectModelAndEffort and again
-+    // in the final onSendActivated check.
++    // Only the positively verified, versioned Instant composer is accepted.
 +    const exact62 = mode.effort === "low"
 +      ? /^\s*(?:GPT[-\s]?)?6\.2\s+Instant\s*$/i
-+      : mode.effort === "xhigh"
-+        ? /^\s*(?:(?:GPT[-\s]?)?6\.2\s+)?Extra High\s*$/i
-+        : undefined;
++      : undefined;
 +    if (mode.modelFamily === "6.2" && (!exact62 || !exact62.test(mode.selection.label))) {
 +      throw new ChatGptWebAdapterError(
 +        "GPT-6.2 requested effort was not positively verified in the ready composer; no message was sent",
@@ -422,13 +398,12 @@
        reasoning,
        capabilities,
        prepare: async () => ({ text: CHATGPT_SMOKE_TEXT, images: [], release: () => {} }),
-@@ -4974,6 +5010,11 @@
+@@ -4974,6 +5010,10 @@
      const browserCapabilities = turn.nativeConnector
        ? { ...turn.capabilities, localToolsEnabled: true }
        : turn.capabilities;
 +    if (turn.modelFamily !== "6.2" || turn.modelId !== CHATGPT_WEB_MODEL_ID
-+      || (turn.reasoning !== "low" && turn.reasoning !== "xhigh")
-+      || (turn.reasoning === "xhigh" && browserCapabilities.extraHighAvailable !== true)) {
++      || turn.reasoning !== "low") {
 +      throw new Error("GPT-6.2 Web route rejected an unavailable model or mismatched effort before submission");
 +    }
      const requestedMode = resolveChatGptWebModelMode(turn.modelId, turn.reasoning, browserCapabilities);
@@ -475,7 +450,7 @@
    effort?: ChatGptWebAdapterEffort,
  ): Promise<EffortMenu> {
    try {
-+    if (family === "6.2" && effort !== "low" && effort !== "xhigh") throw familyError(family);
++    if (family === "6.2" && effort !== "low") throw familyError(family);
      const option = await familyOption(menu, family, effort);
      if (await option.count() > 1) throw familyError(family);
      if (await option.count() === 1 && await option.getAttribute("aria-checked") === "true") return menu;
@@ -483,7 +458,7 @@
  ): boolean {
    // GPT-6 uses Sol below Pro and Astra at Pro. An old Latest picker can still use
    // 5.6 at lower efforts; that is not proof of an explicitly requested GPT-6 turn.
-+  if (family === "6.2" && effort !== "low" && effort !== "xhigh") return false;
++  if (family === "6.2" && effort !== "low") return false;
    const expectedName = family === "6" && effort === "max" ? "astra" : "sol";
    const expectedMode = { low: "instant", medium: "medium", high: "high", xhigh: "extra high", max: "pro" }[effort];
    const states = descriptions.flatMap(text => {

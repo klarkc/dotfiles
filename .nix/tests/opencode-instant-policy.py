@@ -158,62 +158,26 @@ class InstantPolicyTest(unittest.TestCase):
         self.data["agents"] = {"build": {"model": "example/other"}}
         self.assert_rejected()
 
-    def test_explicit_extra_high_selection(self):
+    def test_retired_extra_high_selection_rejected(self):
         self.data["providers"][PROVIDER]["models"][EXTRA_KEY] = {"modelID": EXTRA_MODEL}
-        self.save()
-        result = self.run_policy("extra-high")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        actual = json.loads(self.path.read_text())
-        self.assertEqual(actual["model"], EXTRA_MODEL)
-        self.assertEqual(actual["small_model"], EXTRA_MODEL)
-        self.assertEqual(self.marker.read_text().strip(), "extra-high")
-        for name, agent in actual["agent"].items():
-            if name != "compaction":
-                self.assertEqual(agent["model"], EXTRA_MODEL)
-                self.assertNotIn("variant", agent)
-        for key in ("permission", "mcp", "providers", "provider"):
-            self.assertEqual(actual[key], self.data[key])
-        self.marker.write_text("instant\n")
-        self.assertEqual(self.run_policy("keep", "--local-key", "fixture").returncode, 0)
-        self.assertEqual(json.loads(self.path.read_text())["model"], EXTRA_MODEL)
-        self.assertEqual(self.run_policy("instant").returncode, 0)
-        self.assertEqual(json.loads(self.path.read_text())["model"], MODEL)
-
-    def test_extra_high_absent_rejected_without_instant_fallback(self):
         self.save()
         before = self.path.read_bytes()
         self.assertNotEqual(self.run_policy("extra-high").returncode, 0)
         self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse(self.marker.exists())
+        self.assert_rejected()
 
-    def test_disabled_extra_high_rejected(self):
-        self.data["providers"][PROVIDER]["models"][EXTRA_KEY] = {
-            "modelID": EXTRA_MODEL, "disabled": True
-        }
-        self.save()
-        before = self.path.read_bytes()
-        self.assertNotEqual(self.run_policy("extra-high").returncode, 0)
-        self.assertEqual(self.path.read_bytes(), before)
-
-    def test_effort_override_rejected(self):
-        self.data["providers"][PROVIDER]["models"][EXTRA_KEY] = {
-            "modelID": EXTRA_MODEL, "body": {"reasoning": {"effort": "low"}}
-        }
-        self.save()
-        before = self.path.read_bytes()
-        self.assertNotEqual(self.run_policy("extra-high").returncode, 0)
-        self.assertEqual(self.path.read_bytes(), before)
-
-    def test_extra_high_disconnected_keep_fails_closed(self):
-        self.data["providers"][PROVIDER]["models"][EXTRA_KEY] = {"modelID": EXTRA_MODEL}
-        self.save()
-        self.assertEqual(self.run_policy("extra-high").returncode, 0)
-        self.data = json.loads(self.path.read_text())
-        self.data["providers"][PROVIDER]["models"].pop(EXTRA_KEY)
+    def test_retired_extra_high_keep_fails_closed(self):
+        self.data["model"] = EXTRA_MODEL
+        self.marker.write_text("extra-high\n")
         self.save()
         before = self.path.read_bytes()
         self.assertNotEqual(self.run_policy("keep", "--local-key", "fixture").returncode, 0)
         self.assertEqual(self.path.read_bytes(), before)
+
+    def test_effort_override_rejected(self):
+        self.data["providers"][PROVIDER]["models"][MODEL_KEY]["body"] = {"reasoning": {"effort": "xhigh"}}
+        self.assert_rejected()
 
     def test_web_mvp_disables_delegation_and_restores_missing_key(self):
         self.data.pop("experimental", None)
@@ -255,12 +219,11 @@ class InstantPolicyTest(unittest.TestCase):
 
     def test_web_discovery_policy_reversible_across_restarts(self):
         self.data.pop("policies", None)
-        self.data["providers"][PROVIDER]["models"][EXTRA_KEY] = {"modelID": EXTRA_MODEL}
         self.save()
         self.assertEqual(self.run_policy("instant").returncode, 0)
         self.assertEqual(json.loads(self.path.read_text())["policies"], [DENY_VLLM])
         self.assertEqual(self.vllm_marker.stat().st_mode & 0o777, 0o600)
-        for mode in ("keep", "extra-high", "keep"):
+        for mode in ("keep", "instant", "keep"):
             self.assertEqual(self.run_policy(mode).returncode, 0)
             self.assertEqual(json.loads(self.path.read_text())["policies"], [DENY_VLLM])
         self.assertEqual(self.run_policy("local", "--local-key", "fixture").returncode, 0)

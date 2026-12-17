@@ -27,7 +27,7 @@
  import { getTunnelServiceStatus, installTunnelService, restartTunnelService, stopTunnelService, tunnelServiceDefinitionMatches, uninstallTunnelService } from "./tunnel-service";
  import { VERSION } from "./version";
  import { isOpenCodeWebsiteConnectorName, openCodeWebsiteConnectorName, type WebsiteMcpContract } from "./opencode/website-connector";
-@@ -581,6 +582,75 @@
+@@ -581,6 +582,74 @@
    }
  }
 
@@ -86,11 +86,10 @@
 +    detectCapabilities: true,
 +    expectedProfile: "production",
 +  });
-+  if (capabilities.solAvailable !== true || capabilities.extraHighAvailable !== true) {
-+    throw new Error("The authenticated launcher does not establish GPT-6.2 Extra High availability");
++  if (capabilities.solAvailable !== true) {
++    throw new Error("The authenticated launcher does not establish GPT-6.2 Sol availability");
 +  }
 +  if (config.solAvailable !== capabilities.solAvailable
-+    || config.extraHighAvailable !== capabilities.extraHighAvailable
 +    || config.proAvailable !== capabilities.proAvailable) {
 +    throw new Error("Configured model capabilities differ from authenticated launcher evidence");
 +  }
@@ -192,7 +191,7 @@
 +    url: "https://example.invalid", solAvailable: true, extraHighAvailable: true, proAvailable: false,
 +  });
 +  const install = spyOn(integration, "installOpenCodeIntegration").mockReturnValue({
-+    installed: { models: 2 },
++    installed: { models: 1 },
 +  } as never);
 +  const mocks = [load, status, inspect, install,
 +    spyOn(configModule, "getConfigPath").mockReturnValue(configPath),
@@ -209,14 +208,14 @@
 +    expect(inspect).not.toHaveBeenCalled();
 +    expect(install).not.toHaveBeenCalled();
 +    status.mockReturnValue({ ok: true, ready: true, healthy: true, processRunning: true, detail: "fixture" });
-+    inspect.mockResolvedValue({ url: "https://example.invalid", solAvailable: true, extraHighAvailable: false, proAvailable: false });
-+    await expect(run()).rejects.toThrow("Extra High availability");
++    inspect.mockResolvedValue({ url: "https://example.invalid", solAvailable: false, extraHighAvailable: false, proAvailable: false });
++    await expect(run()).rejects.toThrow("Sol availability");
 +    expect(install).not.toHaveBeenCalled();
 +    inspect.mockResolvedValue({ url: "https://example.invalid", solAvailable: true, extraHighAvailable: true, proAvailable: true });
 +    await expect(run()).rejects.toThrow("capabilities differ");
 +    expect(install).not.toHaveBeenCalled();
-+    inspect.mockResolvedValue({ url: "https://example.invalid", solAvailable: true, extraHighAvailable: true, proAvailable: false });
-+    expect(await run()).toEqual({ models: 2 });
++    inspect.mockResolvedValue({ url: "https://example.invalid", solAvailable: true, extraHighAvailable: false, proAvailable: false });
++    expect(await run()).toEqual({ models: 1 });
 +    expect(install).toHaveBeenCalledTimes(1);
 +    expect(install.mock.calls[0]?.[0]).toEqual(config);
 +    // A readiness loss during capability inspection must not install.

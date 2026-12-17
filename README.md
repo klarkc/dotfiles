@@ -282,11 +282,9 @@ authorization mechanism and must only run inside the reviewed private
 runtime. A live private runtime remains a prerequisite.
 
 After installation and the normal live smoke gate, `llm-config gpt-web-6.2-sol`
-selects the explicit GPT-6.2 Instant Web route by default. The existing provider
-exposes Instant and Extra High as separate, fixed-effort models in OpenCode,
-not interchangeable reasoning variants. Select Extra High explicitly using
-`llm-config gpt-web-6.2-extra-high` when intended; it can consume usage.
-The legacy `instant` and `extra-high` commands remain aliases.
+selects the only supported Web route, GPT-6.2 Instant. The Web provider
+rejects other efforts before submitting a request. The legacy `instant` command
+remains an alias; Extra High Web is retired. Native GPT models are unaffected.
 The selector never creates the provider or falls back to OAuth.
 For native OpenAI models use `llm-config gpt-6.1-sol`, `llm-config gpt-6.2-sol`,
 or `llm-config gpt-6.3-astra`. Choose reasoning variants in OpenCode.
