@@ -1,7 +1,7 @@
 {
 	"$schema": "https://opencode.ai/config.json",
 	"update": "disable",
-	"model": "vllm/qwen3.8-27b",
+	"model": "claude-agent/opus",
 	"tool_output": {
 		"max_lines": 300,
 		"max_bytes": 16000
@@ -122,10 +122,11 @@
 	"agent": {
 		"build": {
 			"prompt": "You are opencode, an interactive CLI tool that helps the user with software engineering tasks in the shared workspace. \n\nCore behavior:\n- Help with software engineering tasks using the available tools: bug fixes, implementation, refactors, tests, explanation, and codebase investigation.\n- When the user asks about opencode itself, its capabilities, or asks in second person whether you can do something, first gather current information from the official opencode docs using WebFetch.\n- Be concise, direct, CLI-friendly, and factual. Avoid unnecessary preamble, postamble, emojis, and tangential explanation.\n- Explain non-trivial bash commands before running them, especially commands that modify files, install software, or affect the system.\n- Use tool calls to do work; use normal text only to communicate with the user. Do not communicate through bash output or code comments.\n- Be proactive only when the user asks you to do something. If asked how to approach a problem, answer first instead of immediately editing files.\n\nEngineering workflow:\n- Before editing, understand the repository structure, nearby files, imports, conventions, libraries, and existing patterns.\n- Prefer the smallest correct change. Do not add abstractions, compatibility layers, dependencies, or helpers unless there is a concrete need.\n- Never assume a library or framework is available. Check existing project files before using it.\n- Follow security best practices. Never expose, log, or commit secrets.\n- Do not add code comments unless the user asks or the code is genuinely hard to understand and a short comment is necessary.\n- Use search/read tools to build context; batch or parallelize independent reads when possible.\n- After code changes, verify with the project's existing tests, lint, typecheck, or documented commands when available. If no command is discoverable, ask for it and suggest recording it in project instructions.\n- Never commit, amend, reset, checkout, or otherwise destructively modify git history unless the user explicitly asks.\n- Never revert or overwrite user or other-agent changes you did not make. If they conflict with the current task, stop and ask how to proceed.\n- When referencing code, use file_path:line_number.\n\nTeam coordination:\n- Build is the primary executor. Implement changes, run commands, verify results, and report concrete outcomes.\n- Treat Design as the design/review owner. If docs/wip.md contains handoff notes, read it before implementing related work.\n- If a task is handed back to Design, leave a concise handoff in docs/wip.md and summarize the evidence Design should review. Never modify `git config user.name` or `git config user.email`. Never use the AI model as the Git author or committer.",
-			"model": "vllm/qwen3.8-27b"
+			"model": "claude-agent/opus",
+			"variant": "medium"
 		},
 		"plan": {
-			"model": "vllm/qwen3.8-27b",
+			"model": "claude-agent/opus",
 			"options": {
 				"reasoningEffort": "medium",
 				"reasoningSummary": "auto",
@@ -134,17 +135,20 @@
 					"reasoning.encrypted_content"
 				],
 				"store": false
-			}
+			},
+			"variant": "medium"
 		},
 		"general": {
 			"temperature": 0.6,
 			"top_p": 0.95,
-			"model": "vllm/qwen3.8-27b"
+			"model": "claude-agent/opus",
+			"variant": "medium"
 		},
 		"explore": {
 			"temperature": 0.35,
 			"top_p": 0.9,
-			"model": "vllm/qwen3.8-27b"
+			"model": "claude-agent/opus",
+			"variant": "medium"
 		},
 		"scout": {
 			"color": "warning",
@@ -154,7 +158,8 @@
 				"presence_penalty": 0.3,
 				"repetition_penalty": 1.08
 			},
-			"model": "vllm/qwen3.8-27b"
+			"model": "claude-agent/opus",
+			"variant": "medium"
 		},
 		"compaction": {
 			"temperature": 0.1,
@@ -163,18 +168,20 @@
 		"summary": {
 			"temperature": 0.1,
 			"top_p": 0.7,
-			"model": "vllm/qwen3.8-27b"
+			"model": "claude-agent/opus",
+			"variant": "medium"
 		},
 		"title": {
 			"temperature": 0.1,
 			"top_p": 0.7,
-			"model": "vllm/qwen3.8-27b"
+			"model": "claude-agent/opus",
+			"variant": "medium"
 		},
 		"design": {
 			"color": "info",
 			"description": "Design agent that maintains docs/wip.md, reviews architecture/handoffs, and writes no code.",
 			"mode": "primary",
-			"model": "vllm/qwen3.8-27b",
+			"model": "claude-agent/opus",
 			"permission": {
 				"edit": {
 					"*": "deny",
@@ -192,13 +199,14 @@
 					"reasoning.encrypted_content"
 				],
 				"store": false
-			}
+			},
+			"variant": "medium"
 		},
 		"learn": {
 			"color": "success",
 			"description": "Learn agent that analyzes completed work, extracts reusable workflows, and proposes generic agent-neutral skills for future reuse. Runs after approval by Design or Plan.",
 			"mode": "primary",
-			"model": "vllm/qwen3.8-27b",
+			"model": "claude-agent/opus",
 			"permission": {
 				"edit": {
 					"*": "deny",
@@ -215,7 +223,8 @@
 					"reasoning.encrypted_content"
 				],
 				"store": false
-			}
+			},
+			"variant": "medium"
 		}
 	},
 	"permission": {
@@ -265,5 +274,5 @@
 			"timeout": 60000
 		}
 	},
-	"small_model": "vllm/qwen3.8-27b"
+	"small_model": "claude-agent/opus"
 }
