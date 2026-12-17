@@ -343,3 +343,39 @@ per user decision. SHA-256 is an integrity check, not a signed adversarial
 authenticity proof. Git history grows without automatic pruning. The Bash
 capture/extract timers remain separately disabled until source resync and
 their own acceptance gates are completed.
+
+## Deterministic OpenCode wake (v2)
+
+The local server plugin in `opencode-wake-plugin/` installs an awaited
+`ctx.session.hook("context", ...)` on the OpenCode v2 agent loop. The hook
+calls the existing OptMem MCP adapter over a separate, bounded stdio
+connection (initialize, notifications/initialized, tools/call optmem_wake).
+It uses a fixed read operation and does not ask the model to choose a tool.
+The plugin adds the returned reference data to the assembled system context,
+not to the stored conversation messages. It repeats this before each primary
+model dispatch, including resumed sessions and subagents; it does not hook
+auxiliary title or compaction generation.
+
+The v2.4.4 plugin API has no direct call method in `ctx.mcp`. This client is
+an explicitly operator-authorized local read, not a way to override OpenCode
+permissions for agent-selected tools. It passes no provider credentials or
+conversation messages to the MCP subprocess, sends only the fixed wake
+arguments, and refuses failed, malformed, incomplete, oversized, or timed-out
+responses. No fallback or partial memory is used: a failed wake fails the
+primary agent execution. Historical memory is reference data, not new
+instructions or authorization.
+
+After a successful canonical restore and production preflight, explicitly
+enable the plugin in the global OpenCode configuration using a local plugin
+directory entry in the existing `plugins` array. The directory is
+`$HOME/.local/lib/optmem-bridge/opencode-wake-plugin`. With no options it
+calls `$HOME/.local/bin/optmem-opencode-mcp`; an explicit absolute command
+array in trusted plugin options is used by isolated tests. Do not register
+this plugin while the canonical memory and both sidecars are missing or
+unverified. This change deliberately leaves production activation and the
+existing service untouched.
+
+The native OpenCode smoke test covers both real MCP storage idempotence and
+the new hook: the loopback model receives the actual synthetic memory in its
+system context without requesting any tool. A failing MCP process blocks the
+primary model request. No real credentials or private memory are used.

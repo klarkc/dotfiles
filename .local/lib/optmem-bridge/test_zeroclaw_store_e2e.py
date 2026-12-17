@@ -47,6 +47,15 @@ class AgentMock(BaseHTTPRequestHandler):
             "expected_bearer_value":header == "Bearer "+AgentMock.expected_key})
         messages=payload.get("messages") or []
         tools=[(x.get("function") or {}).get("name") for x in payload.get("tools",[]) if isinstance(x,dict)]
+        if getattr(AgentMock, "wake_probe", None):
+            probe, marker = AgentMock.wake_probe
+            if any(x.get("role") == "user" and probe in str(x.get("content", "")) for x in messages):
+                AgentMock.events.append({
+                    "phase": "wake_probe",
+                    "system_has_memory": any(x.get("role") == "system" and marker in str(x.get("content", "")) for x in messages),
+                    "history_has_memory": any(x.get("role") != "system" and marker in str(x.get("content", "")) for x in messages),
+                })
+
         # A local model mock must prove the MCP reader is present in the actual
         # agent's model-tool schema, not pretend a tool succeeded.
         AgentMock.events.append({"phase":"provider_request","path":self.path,

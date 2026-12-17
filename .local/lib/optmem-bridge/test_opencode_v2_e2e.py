@@ -175,6 +175,46 @@ def main():
                         # Keep diagnostics structural and never emit tool payloads.
                         print("Fixture diagnostic:", result.stderr[-1200:].replace(str(temp), "[fixture]"))
                         raise RuntimeError("Native OpenCode OptMem round-trip failed")
+
+                # Test the actual v2 plugin hook and the real MCP adapter, without
+                # any model tool choice. The existing fixture contains one fact.
+                config["agents"]["optmem_fixture"]["permissions"] = [
+                    {"action": "*", "resource": "*", "effect": "deny"},
+                ]
+                plugin = Path(__file__).resolve().parent / "opencode-wake-plugin"
+                command = config["mcp"]["servers"]["optmem"]["command"]
+                config["plugins"] = [{"package": str(plugin), "options": {"command": command}}]
+                probe = "Primary wake proof marker: respond without using tools."
+                AgentMock.wake_probe = (probe, AgentMock.memory_text)
+                for fail in (False, True):
+                    if fail:
+                        config["plugins"][0]["options"]["command"] = ["/bin/false"]
+                    cfg.write_text(json.dumps(config) + "\n")
+                    AgentMock.events.clear()
+                    result = subprocess.run(
+                        [str(args.opencode.resolve()), "run", "--standalone",
+                         "--format", "json", "--agent", "optmem_fixture",
+                         "-m", model, "--title", "Synthetic wake hook proof", probe],
+                        cwd=temp / "workspace", env=env, capture_output=True,
+                        text=True, timeout=60,
+                    )
+                    probes = [e for e in AgentMock.events if e["phase"] == "wake_probe"]
+                    seen = {e["phase"] for e in AgentMock.events}
+                    if fail:
+                        correct = result.returncode != 0 and not probes
+                    else:
+                        correct = (result.returncode == 0 and bool(probes)
+                                   and all(e["system_has_memory"] and not e["history_has_memory"] for e in probes)
+                                   and "model_requested_search" not in seen
+                                   and "model_requested_tool" not in seen
+                                   and w.log_count(memory) == 1)
+                    print(json.dumps({"wake_failure_fixture": fail, "exit": result.returncode,
+                                      "primary_requests": len(probes), "probe_results": probes,
+                                      "passed": correct}), flush=True)
+                    if not correct:
+                        print("Fixture diagnostic:", result.stderr[-1500:].replace(str(temp), "[fixture]"))
+                        raise RuntimeError("Native OpenCode mandatory MCP wake failed")
+                AgentMock.wake_probe = None
             finally:
                 server.shutdown()
                 server.server_close()
