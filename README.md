@@ -281,6 +281,12 @@ Enable it explicitly with
 When ChatGPT reports a usage limit for thinking efforts, the 6.2 picker keeps
 only a disabled Instant track; the Web route accepts that state only with
 exact `6.2 Instant, 1 of 1` evidence.
+The provider entry itself (`providers.opencode-chatgpt-web` in
+`.config/opencode/opencode.json`: loopback bridge URL, the fixed
+`local-bridge-signed-turns` placeholder key and the Instant model) is tracked
+so a clean checkout keeps the Instant model selectable. It is not a credential:
+the bridge authenticates signed OpenCode turns, and `llm-config` only verifies
+that entry, never creates it.
 
 The Web route is headless: the launcher refuses to start unless the private
 policy sets `autoApproveToolCalls` to `true`, so the bridge resolves ChatGPT's

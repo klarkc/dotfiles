@@ -274,5 +274,36 @@
 			"timeout": 60000
 		}
 	},
-	"small_model": "claude-agent/opus"
+	"small_model": "claude-agent/opus",
+	"providers": {
+		"opencode-chatgpt-web": {
+			"name": "OpenCode ChatGPT",
+			"package": "@opencode/ai/providers/openai/responses",
+			"settings": {
+				"baseURL": "http://127.0.0.1:17841/v1",
+				"apiKey": "local-bridge-signed-turns",
+				"explicitToolInventory": true
+			},
+			"models": {
+				"gpt-6.2-instant": {
+					"name": "GPT-6.2 Instant (Web)",
+					"modelID": "opencode-chatgpt-web/gpt-6.2-instant",
+					"capabilities": {
+						"tools": true,
+						"input": [
+							"text",
+							"image"
+						],
+						"output": [
+							"text"
+						]
+					},
+					"limit": {
+						"context": 32000,
+						"output": 5125
+					}
+				}
+			}
+		}
+	}
 }

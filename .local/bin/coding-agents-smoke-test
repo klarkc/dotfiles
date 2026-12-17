@@ -409,7 +409,7 @@ def selftest() -> None:
 
     # The configured primary model wins even if legacy OAuth models exist.
     for selected in (
-        "anthropic/claude-opus-5-5",
+        "claude-agent/opus",
         "vllm/qwen3.8-27b",
         "vllm/qwen3.6-35b-a3b",
         "openai/gpt-6.1-sol",

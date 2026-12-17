@@ -67,21 +67,21 @@ class InstantPolicyTest(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         self.assertEqual(self.marker.read_bytes() if self.marker.exists() else None, previous)
 
-    def test_claude_policy_and_keep(self):
+    def test_retired_anthropic_api_route_is_refused(self):
         self.save()
-        for mode in ("instant", "claude", "keep"):
-            proc = self.run_policy(mode)
-            self.assertEqual(proc.returncode, 0, proc.stderr)
-        actual = json.loads(self.path.read_text())
-        self.assertEqual(actual["model"], "anthropic/claude-opus-5-5")
-        self.assertEqual(actual["small_model"], actual["model"])
-        for name in ("build", "plan", "design", "learn", "general", "explore", "scout", "summary", "title"):
-            self.assertEqual(actual["agent"][name]["variant"], "medium")
-        self.assertNotIn(DENY_VLLM, actual.get("policies", []))
+        proc = self.run_policy("claude")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(json.loads(self.path.read_text()), self.data)
+        self.data["model"] = "anthropic/claude-opus-5-5"
+        self.save()
+        proc = self.run_policy("keep")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("claude-max", proc.stderr)
+        self.assertEqual(json.loads(self.path.read_text())["model"], "anthropic/claude-opus-5-5")
 
     def test_claude_max_policy_and_keep(self):
         self.save()
-        for mode in ("claude", "instant", "claude-max", "keep"):
+        for mode in ("instant", "claude-max", "keep"):
             proc = self.run_policy(mode)
             self.assertEqual(proc.returncode, 0, proc.stderr)
         actual = json.loads(self.path.read_text())
@@ -94,8 +94,6 @@ class InstantPolicyTest(unittest.TestCase):
         self.marker.write_text("local\n")
         self.assertEqual(self.run_policy("keep").returncode, 0)
         self.assertEqual(json.loads(self.path.read_text())["model"], "claude-agent/opus")
-        self.assertEqual(self.run_policy("claude").returncode, 0)
-        self.assertEqual(json.loads(self.path.read_text())["model"], "anthropic/claude-opus-5-5")
 
     def test_select_without_vllm(self):
         self.save()

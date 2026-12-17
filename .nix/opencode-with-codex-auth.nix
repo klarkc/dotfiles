@@ -6,21 +6,9 @@
 let
   opencodeCodexAuthImport = pkgs.callPackage ./opencode-codex-auth-tools.nix { };
 
-  loadAnthropicAuth = pkgs.writeText "opencode-load-anthropic-auth.sh" ''
-    if [ -z "''${ANTHROPIC_API_KEY:-}" ] && [ -r "$HOME/.profile_override" ]; then
-      ANTHROPIC_API_KEY="$(
-        set +x
-        . "$HOME/.profile_override" >/dev/null 2>&1 || exit 1
-        printf '%s' "''${ANTHROPIC_API_KEY:-''${SOLO098_CLAUDE_API_KEY:-''${CLAUDE_API_KEY:-}}}"
-      )" || unset ANTHROPIC_API_KEY
-      if [ -n "''${ANTHROPIC_API_KEY:-}" ]; then
-        export ANTHROPIC_API_KEY
-      fi
-    fi
-  '';
-
-  # Claude Agent alone uses Max. Keep direct Anthropic API access intact.
-  # Clear BASH_ENV so the Claude shell wrapper cannot reload API credentials.
+  # Claude runs only through Claude Max (claude-agent); the billed Anthropic
+  # API route is retired. Clear BASH_ENV and every API credential variable so
+  # the Claude shell wrapper can never fall back to API billing.
   claudeMax = pkgs.writeShellScript "opencode-claude-max" ''
     set -euo pipefail
     unset BASH_ENV ENV ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_BASE_URL
@@ -52,7 +40,6 @@ pkgs.symlinkJoin {
 
   postBuild = ''
     wrapProgram $out/bin/opencode \
-      --run '. ${loadAnthropicAuth}' \
       --run '. ${syncCodexAuth}' \
       --set OPENCODE_CLAUDE_PATH ${claudeMax}
   '';

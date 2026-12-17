@@ -17,7 +17,7 @@ choices=(
 
 usage() {
   cat <<'EOF'
-Usage: llm-config [claude|claude-max|gpt-web-6.2-sol|gpt-6.1-sol|gpt-6.2-sol|gpt-6.3-astra|qwen3.6-35B-a3b|qwen3.6-27B]
+Usage: llm-config [claude-max|gpt-web-6.2-sol|gpt-6.1-sol|gpt-6.2-sol|gpt-6.3-astra|qwen3.6-35B-a3b|qwen3.6-27B]
        llm-config gpt-[model] --full
        llm-config [--status|--sessions|--preflight|--restore-environment]
        llm-config --handoff SESSION_ID
@@ -26,7 +26,6 @@ Usage: llm-config [claude|claude-max|gpt-web-6.2-sol|gpt-6.1-sol|gpt-6.2-sol|gpt
        llm-config --queue-cancel SESSION_ID
 
 Primary OpenCode models:
-  claude              Claude Opus 5.5 API (medium), all agents
   claude-max          Claude Opus via Max (medium), all agents
   gpt-web-6.2-sol     GPT-6.2 Sol Web, defaults to Instant (MVP, no subagents)
   gpt-6.1-sol         Native GPT-6.1 Sol
@@ -312,12 +311,12 @@ route_primary() {
   finish_transition
 }
 case "$pick" in
-  claude|claude-max)
-    if [ "$pick" = claude-max ]; then
-      catalog="$(opencode models)" || exit 1
-      grep -Fxq claude-agent/opus <<< "$catalog" || { echo "Claude Max model unavailable; verify Claude Agent login and service." >&2; exit 1; }
-    fi
-    exec "$policy" --mode "$pick" ;;
+  claude-max)
+    catalog="$(opencode models)" || exit 1
+    grep -Fxq claude-agent/opus <<< "$catalog" || { echo "Claude Max model unavailable; verify Claude Agent login and service." >&2; exit 1; }
+    exec "$policy" --mode claude-max ;;
+  claude)
+    echo "The Anthropic API route was retired; use claude-max (Claude Max subscription)." >&2; exit 2 ;;
   gpt-web-6.2-sol|gpt-web-6.2-instant|instant)
     exec "$policy" --mode instant ;;
   gpt-web-6.2-extra-high|extra-high)
@@ -359,9 +358,8 @@ if [ -z "$pick" ]; then
   printf '  4) GPT-6.2 Sol (gpt-6.2-sol)\n'
   printf '  5) GPT-6.3 Astra (gpt-6.3-astra)\n'
   printf '  6) GPT-6.2 Sol Web — Instant (gpt-web-6.2-sol)\n'
-  printf '  7) Claude Opus 5.5 (claude)\n'
+  printf '  7) Claude Opus Max (claude-max)\n'
   printf '  8) GPT-6.1 Sol with GPT subagents (gpt-6.1-sol --full)\n'
-  printf '  9) Claude Opus Max (claude-max)\n'
   printf 'Choice: '
   read -r answer
   case "$answer" in
@@ -371,20 +369,19 @@ if [ -z "$pick" ]; then
     4) exec "$0" gpt-6.2-sol ;;
     5) exec "$0" gpt-6.3-astra ;;
     6) exec "$0" gpt-web-6.2-sol ;;
-    7) exec "$0" claude ;;
+    7) exec "$0" claude-max ;;
     8) exec "$0" gpt-6.1-sol --full ;;
-    9) exec "$0" claude-max ;;
     *) echo "Invalid choice: $answer" >&2; exit 2 ;;
   esac
 fi
 
 case "$pick" in
-  claude|claude-max)
-    if [ "$pick" = claude-max ]; then
-      catalog="$(opencode models)" || exit 1
-      grep -Fxq claude-agent/opus <<< "$catalog" || { echo "Claude Max model unavailable; verify Claude Agent login and service." >&2; exit 1; }
-    fi
-    exec "$policy" --mode "$pick" ;;
+  claude-max)
+    catalog="$(opencode models)" || exit 1
+    grep -Fxq claude-agent/opus <<< "$catalog" || { echo "Claude Max model unavailable; verify Claude Agent login and service." >&2; exit 1; }
+    exec "$policy" --mode claude-max ;;
+  claude)
+    echo "The Anthropic API route was retired; use claude-max (Claude Max subscription)." >&2; exit 2 ;;
   gpt) route_primary gpt; exit 0 ;;
   full-gpt) route_primary full-gpt; exit 0 ;;
   qwen3.6-35B-a3b|qwen3.6-27B) ;;

@@ -28,9 +28,10 @@ INSTANT_MODEL = f"{INSTANT_PROVIDER}/{INSTANT_MODEL_KEY}"
 WEB_MODELS = {"instant": INSTANT_MODEL}
 WEB_MODEL_KEYS = {"instant": INSTANT_MODEL_KEY}
 INSTANT_PACKAGE = "@opencode/ai/providers/openai/responses"
-CLAUDE_MODEL = "anthropic/claude-opus-5-5"
+# Claude runs only through the Claude Max subscription (claude-agent); the
+# billed Anthropic API route was retired and its credentials removed.
 CLAUDE_MAX_MODEL = "claude-agent/opus"
-CLAUDE_MODELS = {"claude": CLAUDE_MODEL, "claude-max": CLAUDE_MAX_MODEL}
+CLAUDE_MODELS = {"claude-max": CLAUDE_MAX_MODEL}
 MODES = (*CLAUDE_MODELS, "gpt", "full-gpt", "local", *WEB_MODELS)
 WEB_VLLM_DENY = {"action": "provider.use", "resource": "vllm", "effect": "deny"}
 # High-capability primary agents still use normal/medium reasoning in order
@@ -296,6 +297,8 @@ def main():
         )
         if args.mode == "keep" and str(data.get("model", "")).startswith(INSTANT_PROVIDER + "/") and not configured_web_mode:
             raise SystemExit("Retired Web route; select Instant or a native model explicitly")
+        if args.mode == "keep" and str(data.get("model", "")).startswith("anthropic/"):
+            raise SystemExit("Retired Anthropic API route; select claude-max explicitly")
         if configured_web_mode:
             # Preserve the exact selected Web route across vLLM restarts,
             # regardless of stale mode markers; never silently switch effort.
@@ -347,7 +350,6 @@ def main():
         if args.status:
             agents = data.get("agent", {})
             backend = {
-                "claude": "Claude Opus 5.5 (API)",
                 "claude-max": "Claude Opus (Max)",
                 "instant": "GPT-6.2 Instant Web",
                 "full-gpt": "Full GPT",
