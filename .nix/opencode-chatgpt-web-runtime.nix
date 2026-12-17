@@ -10,8 +10,9 @@
 # production dependencies in the official standalone runtime. No npm/Bun
 # resolution, setup, authentication, browser launch, or listener at build time.
 # Bump note: update the source tag and matching runtime archive together.
-# Recheck the upstream manifest, Bun ABI, strict model routes, identity plugin,
-# private ingress contract, and isolated tests before updating this package.
+# Recheck the upstream manifest, Bun ABI, strict model routes, locked Instant
+# picker evidence, identity plugin, private ingress contract, and isolated
+# tests before updating this package.
 stdenv.mkDerivation {
   pname = "opencode-chatgpt-web-runtime";
   version = "6.1.18-rc3.oc.2";
@@ -21,6 +22,8 @@ stdenv.mkDerivation {
     ./opencode-chatgpt-web-existing-private-install.patch
     ./opencode-chatgpt-web-image-catalog.patch
     ./opencode-chatgpt-web-manual-approval.patch
+    # ChatGPT usage-limit picker: disabled one-position 6.2 Instant track.
+    ./opencode-chatgpt-web-locked-instant.patch
   ];
   nativeBuildInputs = [
     patchelf
@@ -47,7 +50,7 @@ stdenv.mkDerivation {
     ln -s "$bundle/app/node_modules" node_modules
     # Exercise the patched production implementation against synthetic approval
     # cards before bundling; no browser, credentials or external network.
-    "$bundle/runtime/bun" test tests/manual-approval-budget.test.ts
+    "$bundle/runtime/bun" test tests/manual-approval-budget.test.ts tests/chatgpt-locked-instant.test.ts
     "$bundle/runtime/bun" build src/cli.ts \
       --target=bun --minify --packages=external --external=playwright-core \
       --outfile="$bundle/app/cli.js"

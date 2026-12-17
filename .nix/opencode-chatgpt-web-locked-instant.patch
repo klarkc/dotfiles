@@ -1,0 +1,172 @@
+--- a/src/chatgpt-ui/model-picker.ts
++++ b/src/chatgpt-ui/model-picker.ts
+@@ -298,3 +298,63 @@
+   } while (true);
+   throw new Error("ChatGPT effort availability could not be verified from its slider ticks");
+ }
++
++export interface ChatGptLockedInstantEvidence {
++  checkedRows: string[];
++  header: string[];
++  announcements: string[];
++  powerContainers: number;
++  disabledTracks: number;
++  sliders: number;
++}
++
++/**
++ * 2026-12-17: once ChatGPT locks every thinking effort, the 6.2 picker keeps a
++ * disabled one-position power track without an ARIA slider. Accept only the
++ * fully identified English "6.2 Instant, 1 of 1" state; anything else fails.
++ */
++export function isChatGptLockedInstantEvidence(evidence: ChatGptLockedInstantEvidence): boolean {
++  const clean = (text: string) => text.normalize("NFKC").replace(/\p{Cf}/gu, "").replace(/\s+/g, " ").trim();
++  const rows = evidence.checkedRows.map(clean);
++  return evidence.powerContainers === 1 && evidence.disabledTracks === 1 && evidence.sliders === 0
++    && rows.length === 1 && /^(?:Latest|(?:GPT[-\s]?)?6\.2)$/i.test(rows[0]!)
++    && evidence.header.length === 1 && /^(?:GPT[-\s]?)?6\.2 Instant$/i.test(clean(evidence.header[0]!))
++    && evidence.announcements.map(clean).filter(Boolean).length > 0
++    && evidence.announcements.map(clean).filter(Boolean)
++      .every(text => /^(?:GPT[-\s]?)?6\.2 Instant, 1 of 1\.?$/i.test(text)
++        || /^Use Left and Right arrow keys to adjust power\.?$/i.test(text))
++    && evidence.announcements.map(clean).some(text => /^(?:GPT[-\s]?)?6\.2 Instant, 1 of 1\.?$/i.test(text));
++}
++
++/**
++ * Read the locked Instant evidence only from this menu. The limit state opens the
++ * model list and leaves the effort header and disabled track attached but inert.
++ */
++export async function readChatGptLockedInstantEvidence(menu: Locator): Promise<ChatGptLockedInstantEvidence> {
++  return menu.evaluate(element => {
++    const doc = element.ownerDocument;
++    const owned = (selector: string) => [...element.querySelectorAll(selector)]
++      .filter(node => node.closest('[role="menu"]') === element);
++    const containers = owned("[data-model-picker-power-slider]");
++    const container = containers.length === 1 ? containers[0]! : undefined;
++    const reasoning = owned('[role="menuitem"][data-reasoning-slider="true"]');
++    return {
++      checkedRows: owned('[role="menuitemradio"][aria-checked="true"]').map(row => row.textContent ?? ""),
++      header: owned('[data-model-picker-view-toggle="true"]').map(row => row.textContent ?? ""),
++      announcements: reasoning.length === 1
++        ? (reasoning[0]!.getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean)
++          .map(id => doc.getElementById(id)?.textContent ?? "")
++        : [],
++      powerContainers: containers.length,
++      disabledTracks: container
++        ? container.querySelectorAll('[data-orientation="horizontal"][aria-disabled="true"]').length : 0,
++      sliders: container ? container.querySelectorAll('[role="slider"]').length : 0,
++    };
++  });
++}
++
++export async function isChatGptLockedInstantMenu(menu: Locator): Promise<boolean> {
++  return isChatGptLockedInstantEvidence(await readChatGptLockedInstantEvidence(menu).catch(() => ({
++    checkedRows: [], header: [], announcements: [], powerContainers: 0, disabledTracks: 0, sliders: 0,
++  })));
++}
+--- a/src/adapters/chatgpt-web/browser-worker.ts
++++ b/src/adapters/chatgpt-web/browser-worker.ts
+@@ -87,6 +87,7 @@
+   CHATGPT_EFFORT_ITEM_SELECTOR,
+   CHATGPT_EFFORT_SLIDER_CONTAINER_SELECTOR,
+   activateChatGptEffortMenu,
++  isChatGptLockedInstantMenu,
+   readChatGptEffortSnapshot,
+ } from "../../chatgpt-ui/model-picker";
+ import { loginVerificationMarkerPath } from "../../browser-login";
+@@ -2446,6 +2447,32 @@
+       await captureDiagnostic?.("effort-menu-pointerdown-fallback");
+     }
+     await captureDiagnostic?.("effort-menu-open-requested");
++    if (modelFamily === "6.2" && uiEffortIndex === 0 && await isChatGptLockedInstantMenu(activation.menu)) {
++      // Thinking usage limit: ChatGPT leaves only a disabled one-position Instant track.
++      await captureDiagnostic?.("effort-locked-instant");
++      const selectionUrl = page.url();
++      await page.keyboard.press("Escape");
++      await settleChatGptUi();
++      const lockedMode: SelectedChatGptWebModelMode = {
++        ...mode,
++        modelFamily,
++        selection: { url: selectionUrl, label: (await currentEffort.innerText()).trim() },
++        ...(trackUsage ? { usageModel: "other" as const } : {}),
++      };
++      await this.assertSelectedEffort(page, lockedMode, false);
++      const confirmation = await activateChatGptEffortMenu(page, currentEffort);
++      try {
++        if (!await isChatGptLockedInstantMenu(confirmation.menu)) {
++          throw chatGptModelControlUnavailableAdapterError("ChatGPT changed its locked Instant picker before submission");
++        }
++      } finally {
++        await page.keyboard.press("Escape");
++      }
++      await settleChatGptUi();
++      await this.assertSelectedEffort(page, lockedMode, false);
++      await captureDiagnostic?.("effort-selection-confirmed");
++      return lockedMode;
++    }
+     const effortSlider = activation.slider;
+     const sliderContainer = activation.sliderContainer;
+     const waitAbort = new AbortController();
+@@ -2587,11 +2614,15 @@
+     if (verifyFamily && mode.modelFamily && mode.uiEffortIndex !== null) {
+       const menu = await activateChatGptEffortMenu(page, control);
+       try {
+-        const available = await readChatGptEffortSnapshot(menu.sliderContainer);
+-        if (!available.available[mode.uiEffortIndex]) {
+-          throw chatGptModelControlUnavailableAdapterError("Requested effort is no longer available; no message was sent");
++        const lockedInstant = mode.modelFamily === "6.2" && mode.uiEffortIndex === 0
++          && await isChatGptLockedInstantMenu(menu.menu);
++        if (!lockedInstant) {
++          const available = await readChatGptEffortSnapshot(menu.sliderContainer);
++          if (!available.available[mode.uiEffortIndex]) {
++            throw chatGptModelControlUnavailableAdapterError("Requested effort is no longer available; no message was sent");
++          }
++          await assertChatGptModelFamily(menu, mode.modelFamily, mode.effort, mode.uiEffortIndex);
+         }
+-        await assertChatGptModelFamily(menu, mode.modelFamily, mode.effort, mode.uiEffortIndex);
+       } finally {
+         await page.keyboard.press("Escape");
+       }
+--- /dev/null
++++ b/tests/chatgpt-locked-instant.test.ts
+@@ -0,0 +1,40 @@
++import { expect, test } from "bun:test";
++import { isChatGptLockedInstantEvidence, type ChatGptLockedInstantEvidence } from "../src/chatgpt-ui/model-picker";
++
++const locked: ChatGptLockedInstantEvidence = {
++  checkedRows: ["Latest"],
++  header: ["6.2 Instant"],
++  announcements: ["6.2 Instant, 1 of 1.", "Use Left and Right arrow keys to adjust power"],
++  powerContainers: 1,
++  disabledTracks: 1,
++  sliders: 0,
++};
++
++test("usage-limited 6.2 picker accepts only its disabled one-position Instant track", () => {
++  expect(isChatGptLockedInstantEvidence(locked)).toBeTrue();
++  expect(isChatGptLockedInstantEvidence({ ...locked, checkedRows: ["GPT-6.2"] })).toBeTrue();
++  expect(isChatGptLockedInstantEvidence({ ...locked, header: ["GPT-6.2 Instant"] })).toBeTrue();
++});
++
++test("locked Instant evidence rejects every other model, effort or picker shape", () => {
++  for (const change of [
++    { checkedRows: ["6"] },
++    { checkedRows: ["GPT-5.6"] },
++    { checkedRows: ["Latest", "6"] },
++    { checkedRows: [] },
++    { header: ["6.2 Medium"] },
++    { header: ["6 Instant"] },
++    { header: ["6.2 Instant", "6.2 Instant"] },
++    { announcements: ["6.2 Instant, 1 of 5."] },
++    { announcements: ["6.2 Medium, 1 of 1."] },
++    { announcements: ["6.2 Instant, 1 of 1.", "6.2 High, 3 of 5."] },
++    { announcements: ["Use Left and Right arrow keys to adjust power"] },
++    { announcements: [] },
++    { powerContainers: 0 },
++    { powerContainers: 2 },
++    { disabledTracks: 0 },
++    { sliders: 1 },
++  ] satisfies Partial<ChatGptLockedInstantEvidence>[]) {
++    expect(isChatGptLockedInstantEvidence({ ...locked, ...change })).toBeFalse();
++  }
++});
