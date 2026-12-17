@@ -179,11 +179,19 @@ transport, cloud service, snapshot timer or native memory migration is enabled.
 
 This intentionally returns exit status **2 / BLOCKED** until all production
 cutover gates are verified. It does not install an MCP, change configuration,
-write memory, stop agents or trigger a remote backup. It tests provenance of
-the approved historical stage, checks the actual canonical LOG state and
-release receipt, validates the two production MCP bindings and the
-ZeroClaw native writer exclusivity setting, and accounts for every native
-SQLite memory with a source-content digest and verified canonical index.
+write memory, stop agents or trigger a remote backup. OpenCode is the only
+production harness. The six checks test provenance of the approved historical
+baseline (the October staging tree, or on a restored host the activation
+marker bound to the same approved 26-record digest), the actual canonical LOG
+state and release receipt (`OptMem-production-acceptance/v1` from the original
+dual-harness release, or `v2` from an OpenCode-only release), the OpenCode
+MCP binding (v1 `mcp.optmem` or OpenCode 2.x `mcp.servers.optmem`), writer
+exclusivity (ZeroClaw is retired: an absent config, runtime config or live
+store is exclusive; a present one must keep native memory off), and account
+for every native SQLite memory with a source-content digest and verified
+canonical index. Without a live ZeroClaw store, the sealed
+`legacy-retained/brain.sqlite3` archive is the accounted source, still
+verified against its manifest, receipts and the canonical LOG.
 
 Local synthetic regressions cover failing closed on omitted native rows,
 concurrent growth, tampered records, stale historical evidence, missing MCP
@@ -238,10 +246,12 @@ Production commands are private operator operations, not agent tools:
   local deterministic mock provider: both reuse one legitimate integration
   fact, and the second harness produces no duplicate memory. No browser,
   Enpass or external model API is needed by these acceptance tests.
-- production_release.py verifies real proof files, shared durable receipts,
-  native reconciliation, live service and the restorable snapshot before
-  writing canonical-acceptance.json. production_preflight.py must report
-  seven READY checks, not merely accept a manually written boolean receipt.
+- production_release.py verifies the real OpenCode proof file, its durable
+  receipt, native reconciliation and the restorable snapshot before writing a
+  `v2` canonical-acceptance.json; it refuses a running ZeroClaw daemon.
+  production_preflight.py must report six READY checks, not merely accept a
+  manually written boolean receipt. The 1.x `test_opencode_api_e2e.py` runner
+  predates OpenCode 2.x; `test_opencode_v2_e2e.py` is the isolated 2.x proof.
 
 The OpenCode MCP config lives in a narrow opencode.jsonc overlay, because the
 main opencode.json is independently managed and can be concurrently edited.

@@ -116,7 +116,7 @@ mcp_bundles = ["optmem"]
               'canonical_record_count':26,
               'canonical_log_sha256':hashlib.sha256(self.canonical.read_bytes()).hexdigest(),
               'canonical_backed_up_and_restored':True,'durable_writer_test':True,
-              'opencode_live_mcp_test':True,'zeroclaw_live_mcp_test':True,
+              'opencode_live_mcp_test':True,
               'native_writer_exclusivity_test':True}
         if self.proof.exists():self.proof.unlink()
         private_write(self.proof,json.dumps(data).encode())
@@ -190,6 +190,64 @@ mcp_bundles = ["optmem"]
     def test_missing_opencode_mcp_fails_even_with_accepted_proof(self):
         (self.home/'.config/opencode/opencode.json').write_text('{"mcp":{}}')
         self.assertFalse(p.gather(self.home)[0].opencode_mcp_bound_and_tested)
+
+    def test_restored_host_without_staging_uses_activation_baseline(self):
+        import shutil
+        shutil.rmtree(self.stage)
+        self.assertFalse(p.gather(self.home)[0].historical_baseline_verified)
+        marker=self.home/'.local/state/optmem-production/ACTIVE.json'
+        baseline=hashlib.sha256(self.canonical.read_bytes()[:26*320]).hexdigest()
+        private_write(marker,json.dumps({'schema':'OptMem-production-activation/v1','enabled':True,
+                                         'canonical_baseline_sha256':baseline}).encode())
+        self.assertTrue(p.gather(self.home)[0].historical_baseline_verified)
+        marker.write_text(json.dumps({'schema':'OptMem-production-activation/v1','enabled':True,
+                                      'canonical_baseline_sha256':'0'*64}))
+        self.assertFalse(p.gather(self.home)[0].historical_baseline_verified)
+
+    def test_sealed_archive_accounts_rows_after_native_store_is_gone(self):
+        self.native.unlink()
+        self.assertEqual(p._native_counts(self.home),(2,2))
+        self.assertTrue(p.gather(self.home)[0].legacy_memory_reconciled)
+        (self.archive/'brain.sqlite3').write_bytes(b'corrupt')
+        self.assertEqual(p._native_counts(self.home)[1],0)
+
+    def test_retired_zeroclaw_is_exclusive_but_an_unmanaged_native_writer_is_not(self):
+        import shutil
+        # Live native store with read-only native memory settings: exclusive.
+        self.assertTrue(p.gather(self.home)[0].exclusive_writer_authority)
+        # Retired ZeroClaw: no live store, then no configuration at all.
+        self.native.unlink()
+        self.assertTrue(p.gather(self.home)[0].exclusive_writer_authority)
+        shutil.rmtree(self.home/'.zeroclaw')
+        self.assertTrue(p.gather(self.home)[0].exclusive_writer_authority)
+        self.assertEqual(p.decide(p.gather(self.home)[0])['status'],'READY')
+        # A live native store without any governing configuration is unknown.
+        self.native.parent.mkdir(mode=0o700,parents=True)
+        with closing(sqlite3.connect(self.native)) as conn:
+            with conn:
+                conn.execute('CREATE TABLE memories (id TEXT PRIMARY KEY, content TEXT)')
+                conn.executemany('INSERT INTO memories VALUES (?,?)',[(f'id-{i}',t) for i,t in enumerate(self.notes)])
+        self.native.chmod(0o600)
+        self.assertFalse(p.gather(self.home)[0].exclusive_writer_authority)
+
+    def test_opencode_v2_server_map_binds_optmem(self):
+        overlay=self.home/'.config/opencode/opencode.jsonc'
+        (self.home/'.config/opencode/opencode.json').write_text('{"mcp":{}}')
+        self.assertFalse(p.gather(self.home)[0].opencode_mcp_bound_and_tested)
+        private_write(overlay,json.dumps({'mcp':{'servers':{'optmem':{'type':'local','command':['x']}}}}).encode())
+        self.assertTrue(p.gather(self.home)[0].opencode_mcp_bound_and_tested)
+        overlay.write_text(json.dumps({'mcp':{'servers':{'optmem':{'type':'local','disabled':True}}}}))
+        self.assertFalse(p.gather(self.home)[0].opencode_mcp_bound_and_tested)
+        overlay.write_text(json.dumps({'mcp':{'servers':{'optmem':{'type':'remote','url':'http://127.0.0.1:1'}}}}))
+        self.assertFalse(p.gather(self.home)[0].opencode_mcp_bound_and_tested)
+
+    def test_legacy_v1_receipt_and_v2_receipt_both_certify(self):
+        data=json.loads(self.proof.read_text())
+        for schema,extra in (('OptMem-production-acceptance/v1',{'zeroclaw_live_mcp_test':True}),
+                             ('OptMem-production-acceptance/v2',{}),
+                             ('OptMem-production-acceptance/v3',{})):
+            self.proof.write_text(json.dumps({**data,**extra,'schema':schema}))
+            self.assertEqual(p.gather(self.home)[0].canonical_writer_verified,schema in p.ACCEPTANCE_SCHEMAS)
 
     def test_empty_canonical_cannot_be_certified(self):
         self.canonical.write_bytes(b'')

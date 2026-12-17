@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Fail-closed, read-only production cutover gate for the shared OptMem writer.
 
-No password/cookie access, no network operations, no memory mutations, no
-service start/stop, no implicit consent or automatic activation.
+OpenCode is the only production harness. ZeroClaw is retained solely as a
+sealed legacy archive; the gate never requires its daemon, runtime config or
+live SQLite store. No password/cookie access, no network operations, no memory
+mutations, no service start/stop, no implicit consent or automatic activation.
 """
 from __future__ import annotations
 import argparse
@@ -25,7 +27,6 @@ class Evidence:
     canonical_writer_verified: bool
     canonical_local_recovery_verified: bool
     opencode_mcp_bound_and_tested: bool
-    zeroclaw_mcp_bound_and_tested: bool
     legacy_memory_reconciled: bool
     exclusive_writer_authority: bool
 
@@ -35,10 +36,12 @@ CHECKS = {
     'canonical_writer_verified': 'Real canonical writer has passed a durable append/restart test',
     'canonical_local_recovery_verified': 'Canonical LOG and both sidecars have a tested local restore',
     'opencode_mcp_bound_and_tested': 'OpenCode has a working production OptMem MCP',
-    'zeroclaw_mcp_bound_and_tested': 'ZeroClaw has a working production OptMem MCP bundle',
     'legacy_memory_reconciled': 'All native ZeroClaw facts are migrated or explicitly retained',
     'exclusive_writer_authority': 'No other native/foreign memory writer remains active',
 }
+# SHA-256 of the approved 26-record historical prefix (production_operator.APPROVED_SHA).
+APPROVED_BASELINE_SHA256 = '78eafd77c8c0c4eb67fcd1468bd758500c090b0d979cc0b4eccd2f6e34a2f565'
+ACCEPTANCE_SCHEMAS = ('OptMem-production-acceptance/v1', 'OptMem-production-acceptance/v2')
 
 
 def decide(evidence: Evidence) -> dict:
@@ -84,6 +87,32 @@ def _source_confirmed(home: Path) -> bool:
         return False
 
 
+def _activation_baseline_confirmed(home: Path) -> bool:
+    """A restored host carries no October staging tree; its activation marker
+    binds the canonical LOG prefix to the same approved historical digest."""
+    marker = home/'.local/state/optmem-production/ACTIVE.json'
+    log = home/'.optmem/memory/LOG.txt'
+    if not (_secure_file(marker) and _secure_file(log)):
+        return False
+    try:
+        info = json.loads(marker.read_text())
+        prefix = log.read_bytes()[:26*320]
+        if len(prefix) != 26*320:
+            return False
+        records = [prefix[i*320:(i+1)*320] for i in range(26)]
+        if any(re.fullmatch(rb'#'+str(i).encode()+rb' 20[0-9]{2}-[0-9]{2}-[0-9]{2} .+', r.rstrip()) is None
+               for i, r in enumerate(records)):
+            return False
+        digest = hashlib.sha256(prefix).hexdigest()
+        if home.resolve() == Path.home().resolve() and digest != APPROVED_BASELINE_SHA256:
+            return False
+        return (info.get('schema') == 'OptMem-production-activation/v1'
+                and info.get('enabled') is True
+                and info.get('canonical_baseline_sha256') == digest)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _normalized(text: str) -> str:
     return ' '.join(unicodedata.normalize('NFKC',text).casefold().split()).strip(' .,!?:;')
 
@@ -94,6 +123,8 @@ def _native_counts(home: Path) -> tuple[int,int]:
     Nonsemantic conversation/oversize/sensitive legacy content is retained
     losslessly and recoverably; it is not misrepresented as an OptMem fact.
     Both the private archived SQLite snapshot and each row must be revalidated.
+    Without a live ZeroClaw store (ZeroClaw retired, or a restored host) the
+    sealed archive is the only source and must still verify against its manifest.
     """
     source=home/'.zeroclaw/data/memory/brain.db'
     state=home/'.local/state/optmem-production'
@@ -102,14 +133,22 @@ def _native_counts(home: Path) -> tuple[int,int]:
     manifest=retained/'manifest.json'
     receipts=state/'migration-receipts.jsonl'
     log=home/'.optmem/memory/LOG.txt'
-    if not source.is_file() or source.is_symlink():
+    if source.is_symlink():
         return -1,0
-    with closing(sqlite3.connect(source.as_uri()+'?mode=ro',uri=True,timeout=8)) as con:
-        con.execute('PRAGMA query_only=ON')
-        if con.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+    if not source.is_file():
+        if not _secure_file(archive):
             return -1,0
-        native=con.execute('SELECT * FROM memories ORDER BY id').fetchall()
-        cols=tuple(x[1] for x in con.execute('PRAGMA table_info(memories)'))
+        source=archive
+    try:
+        with closing(sqlite3.connect(source.as_uri()+'?mode=ro'+('&immutable=1' if source==archive else ''),
+                                     uri=True,timeout=8)) as con:
+            con.execute('PRAGMA query_only=ON')
+            if con.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+                return -1,0
+            native=con.execute('SELECT * FROM memories ORDER BY id').fetchall()
+            cols=tuple(x[1] for x in con.execute('PRAGMA table_info(memories)'))
+    except sqlite3.DatabaseError:
+        return -1,0
     count=len(native)
     if not all(_secure_file(p) for p in (receipts,log,archive,manifest)):
         return count,0
@@ -216,6 +255,32 @@ def _canonical_attestation(home: Path) -> bool:
     except (sqlite3.DatabaseError,UnicodeDecodeError,TypeError,ValueError,OSError,KeyError):
         return False
 
+def _opencode_optmem_bound(config: dict) -> bool:
+    """Accept the v1 `mcp.optmem` map or the OpenCode 2.x `mcp.servers.optmem` map."""
+    mcp=config.get('mcp',{}) if isinstance(config,dict) else {}
+    if not isinstance(mcp,dict):
+        return False
+    servers=mcp.get('servers')
+    if isinstance(servers,dict) and isinstance(servers.get('optmem'),dict):
+        entry=servers['optmem']
+        return entry.get('type')=='local' and entry.get('disabled') is not True and entry.get('enabled') is not False
+    entry=mcp.get('optmem')
+    return isinstance(entry,dict) and entry.get('type')=='local' and entry.get('enabled') is True
+
+
+def _zeroclaw_memory_off(config: Path) -> bool:
+    if config.is_symlink():
+        return False
+    if not config.is_file():
+        return True
+    try:
+        memory=tomllib.loads(config.read_text()).get('memory',{})
+    except (OSError,ValueError):
+        return False
+    return (memory.get('backend')=='none' and memory.get('auto_save') is False
+            and memory.get('hygiene_enabled') is False)
+
+
 def gather(home: Path) -> tuple[Evidence,dict]:
     canonical=home/'.optmem/memory/LOG.txt'
     meta={'canonical_record_count':0,'legacy_source_count':0,'legacy_accounted_count':0}
@@ -224,48 +289,32 @@ def gather(home: Path) -> tuple[Evidence,dict]:
             meta['canonical_record_count']=canonical.stat().st_size//320
     except OSError:
         pass
-    historical=_source_confirmed(home)
+    historical=_source_confirmed(home) or _activation_baseline_confirmed(home)
     try:
         op=json.loads((home/'.config/opencode/opencode.json').read_text())
-        zc=tomllib.loads((home/'.zeroclaw/config.toml').read_text())
     except (OSError,ValueError):
-        op,zc={},{}
+        op={}
     optmem_overlay=home/'.config/opencode/opencode.jsonc'
     try:
         overlay=json.loads(optmem_overlay.read_text()) if optmem_overlay.is_file() and not optmem_overlay.is_symlink() else {}
     except (OSError,ValueError):
         overlay={}
-    op_mem=overlay.get('mcp',{}).get('optmem',op.get('mcp',{}).get('optmem',{}))
-    zc_mcp=zc.get('mcp',{})
-    zc_bundles=zc.get('mcp_bundles',{})
-    names=zc.get('agents',{}).get('default',{}).get('mcp_bundles',[])
-    op_bound=bool(op_mem.get('enabled') is True and op_mem.get('type')=='local')
-    zc_bound=bool(zc_mcp.get('enabled') is True and 'optmem' in zc_bundles and 'optmem' in names)
+    op_bound=_opencode_optmem_bound(overlay) or _opencode_optmem_bound(op)
+    # ZeroClaw is retired: an absent config, runtime config or live store is
+    # exclusive by construction; a present one must leave native memory off.
+    zc_config=home/'.zeroclaw/config.toml'
     runtime=(Path('/run/user')/str(__import__('os').getuid())/'zeroclaw-config/config.toml'
              if home.resolve()==Path.home().resolve() else home/'.zeroclaw/config.toml')
-    if runtime.is_file():
-        try:
-            active=tomllib.loads(runtime.read_text())
-            zc_bound=zc_bound and bool(active.get('mcp',{}).get('enabled') and
-                         'optmem' in active.get('mcp_bundles',{}))
-            native_runtime=active.get('memory',{})
-            zc_runtime_readonly=(native_runtime.get('backend')=='none' and
-                                native_runtime.get('auto_save') is False and
-                                native_runtime.get('hygiene_enabled') is False)
-        except (OSError,ValueError):
-            zc_bound=False
-            zc_runtime_readonly=False
-    else:
-        zc_runtime_readonly=False
+    native_readonly=_zeroclaw_memory_off(zc_config)
+    zc_runtime_readonly=_zeroclaw_memory_off(runtime)
+    live_native=home/'.zeroclaw/data/memory/brain.db'
+    no_live_native_writer=not live_native.exists() or (zc_config.is_file() and native_readonly)
     try:
         n,migrated=_native_counts(home)
     except (sqlite3.DatabaseError,OSError):
         n,migrated=-1,0
     meta['legacy_source_count']=n
     meta['legacy_accounted_count']=migrated
-    native_readonly=(zc.get('memory',{}).get('auto_save') is False
-                     and zc.get('memory',{}).get('backend')=='none'
-                     and zc.get('memory',{}).get('hygiene_enabled') is False)
     # Nonempty production evidence must come from independent real MCP calls.
     # No staging/synthetic release receipts are accepted for the actual canonical.
     release=home/'.local/state/optmem-production/canonical-acceptance.json'
@@ -273,7 +322,7 @@ def gather(home: Path) -> tuple[Evidence,dict]:
         proof=json.loads(release.read_text()) if _secure_file(release) else {}
     except (OSError,ValueError):
         proof={}
-    ready=bool(proof.get('schema')=='OptMem-production-acceptance/v1'
+    ready=bool(proof.get('schema') in ACCEPTANCE_SCHEMAS
                and type(proof.get('canonical_record_count',meta['canonical_record_count'])) is int
                and 26<=proof.get('canonical_record_count',meta['canonical_record_count'])<=meta['canonical_record_count']
                and proof.get('canonical_log_sha256')==hashlib.sha256(
@@ -282,16 +331,15 @@ def gather(home: Path) -> tuple[Evidence,dict]:
                and proof.get('canonical_backed_up_and_restored') is True
                and proof.get('durable_writer_test') is True
                and proof.get('opencode_live_mcp_test') is True
-               and proof.get('zeroclaw_live_mcp_test') is True
                and proof.get('native_writer_exclusivity_test') is True)
     evidence=Evidence(
         historical_baseline_verified=historical,
         canonical_writer_verified=ready and meta['canonical_record_count']>=26,
         canonical_local_recovery_verified=ready and meta['canonical_record_count']>=26,
         opencode_mcp_bound_and_tested=op_bound and ready,
-        zeroclaw_mcp_bound_and_tested=zc_bound and ready,
         legacy_memory_reconciled=n>=0 and migrated==n,
-        exclusive_writer_authority=native_readonly and zc_runtime_readonly and ready,
+        exclusive_writer_authority=native_readonly and zc_runtime_readonly
+                                   and no_live_native_writer and ready,
     )
     return evidence,meta
 
