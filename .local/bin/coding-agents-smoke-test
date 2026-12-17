@@ -177,9 +177,6 @@ def choose_model(config: dict) -> str:
         fail("select the installed Web MVP model before requesting its live smoke")
     if explicit:
         return explicit
-    openai_models = list(config.get("provider", {}).get("openai", {}).get("models", {}))
-    if token_available() and openai_models:
-        return "openai/" + openai_models[0]
     return selected
 
 
@@ -408,8 +405,23 @@ def selftest() -> None:
         fail("selftest: accepted non-OpenAI or non-OAuth credentials")
     if registered_openai_oauth({"openai": True}) or registered_openai_oauth(None):
         fail("selftest: accepted malformed credential registry")
-    # Web mode must never trigger the conventional OAuth model selection.
     from unittest.mock import patch
+
+    # The configured primary model wins even if legacy OAuth models exist.
+    for selected in (
+        "anthropic/claude-opus-5-5",
+        "vllm/qwen3.8-27b",
+        "vllm/qwen3.6-35b-a3b",
+        "openai/gpt-6.1-sol",
+    ):
+        with patch.dict(os.environ, {"CODING_AGENTS_MODEL": ""}), patch(
+            __name__ + ".token_available", side_effect=AssertionError("unexpected OAuth lookup")
+        ):
+            config = {"model": selected, "provider": {"openai": {"models": {"legacy": {}}}}}
+            assert choose_model(config) == selected
+        with patch.dict(os.environ, {"CODING_AGENTS_MODEL": "openai/explicit"}):
+            assert choose_model(config) == "openai/explicit"
+    # Web mode must never trigger the conventional OAuth model selection.
     web_fixture = {
         "experimental": {"subagent_depth": 0},
         "provider": {"openai": {"models": {"gpt-5.6-sol": {}}}},
@@ -577,7 +589,7 @@ def main() -> None:
     cfg = Path(
         os.environ.get("CODING_AGENTS_OPENCODE_CONFIG")
         or os.environ.get("OPENCODE_CONFIG")
-        or ROOT / ".config/opencode/opencode.json"
+        or Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "opencode/opencode.json"
     ).expanduser()
     try:
         config = json.loads(cfg.read_text(encoding="utf-8"))
