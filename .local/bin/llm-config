@@ -17,7 +17,8 @@ choices=(
 
 usage() {
   cat <<'EOF'
-Usage: llm-config [claude|extra-high|instant|gpt|full-gpt|qwen3.6-35B-a3b|qwen3.6-27B]
+Usage: llm-config [claude|gpt-web-6.2-sol|gpt-6.1-sol|gpt-6.2-sol|gpt-6.3-astra|qwen3.6-35B-a3b|qwen3.6-27B]
+       llm-config gpt-[model] --full
        llm-config [--status|--sessions|--preflight|--restore-environment]
        llm-config --handoff SESSION_ID
        llm-config --queue
@@ -26,11 +27,16 @@ Usage: llm-config [claude|extra-high|instant|gpt|full-gpt|qwen3.6-35B-a3b|qwen3.
 
 Primary OpenCode models:
   claude              Claude Opus 5.5 (medium), all agents
-  extra-high          Select GPT-6.2 Extra High Web (MVP, no subagents)
-  instant             Select GPT-6.2 Instant Web (MVP, no subagents)
-  gpt                 GPT-6.1 Sol for Build, Plan, Design, Learn; vLLM for subagents
-  full-gpt            GPT-6.1 Sol (medium) for Build, Plan, Design, Learn;
-                      GPT-6 Luna (low/none) for General, Explore, Scout and helpers
+  gpt-web-6.2-sol     GPT-6.2 Sol Web, defaults to Instant (MVP, no subagents)
+  gpt-6.1-sol         Native GPT-6.1 Sol
+  gpt-6.2-sol         Native GPT-6.2 Sol
+  gpt-6.3-astra       Native GPT-6.3 Astra
+                      Native GPT uses vLLM for subagents by default.
+                      --full uses GPT-6 Luna for subagents instead.
+  gpt-web-6.2-extra-high  Explicit fixed-effort Web route (compatibility)
+                      Native reasoning variants are selected in OpenCode.
+                      Web Instant/Extra High remain separate fixed-effort models.
+                      Legacy aliases: instant, extra-high, gpt, full-gpt.
   qwen3.6-35B-a3b    Qwen3.6 35B A3B for primary agents and subagents
   qwen3.6-27B        Qwen3.8 27B for primary agents and subagents
 
@@ -52,7 +58,7 @@ Selecting GPT never compacts.
 Set
 LLM_CONFIG_CONFIRM_TIMEOUT to change the timeout PER AGENT TYPE.
 --sessions lists OpenCode processes without making changes.
-In full-gpt, the default and small models are GPT; vLLM is not needed.
+With --full, the default and small models are GPT; vLLM is not needed.
 Web modes require a verified native bridge installation and do not run
 the legacy TUI transition queue. Finish existing sessions before switching.
 Luna is lighter than Sol, but that does not guarantee a longer ChatGPT
@@ -171,6 +177,8 @@ import_systemd_environment() {
 }
 
 pick="${1:-}"
+native_model="openai/gpt-6.1-sol"
+native_display="GPT-6.1 Sol OpenAI"
 if [ "${pick:-}" = "-h" ] || [ "${pick:-}" = "--help" ]; then
   usage
   exit 0
@@ -247,8 +255,8 @@ prepare_transition() {
   local envfile="$HOME/.config/vllm/$key.env" local_id local_name
   local opts=()
   if [ "$mode" = gpt ] || [ "$mode" = full-gpt ]; then
-    transition_target="openai/gpt-6.1-sol"
-    transition_display="GPT-6.1 Sol OpenAI"
+    transition_target="$native_model"
+    transition_display="$native_display"
   else
     [ -r "$envfile" ] || { echo "Missing $envfile" >&2; return 1; }
     local_id="$(sed -n 's/^SERVED_MODEL_NAME=//p' "$envfile" | head -1)"
@@ -287,9 +295,17 @@ finish_transition() {
 }
 route_primary() {
   local mode="$1" key
+  # Catalog membership proves the installed runtime advertises this model.
+  # Do not switch sessions or modify configuration if it is unavailable.
+  local catalog
+  catalog="$(opencode models)" || { echo "Could not query OpenCode model catalog" >&2; return 1; }
+  if ! grep -Fxq -- "$native_model" <<< "$catalog"; then
+    printf 'Native model unavailable: %s\n' "$native_model" >&2
+    return 1
+  fi
   key="$(active_local_model)"
   prepare_transition "$mode" "$key"
-  "$policy" --mode "$mode" --local-key "$key"
+  "$policy" --mode "$mode" --local-key "$key" --gpt-model "$native_model"
   if [ "$mode" != full-gpt ] && ! systemctl --user is-active --quiet "vllm@$key.service"; then
     printf 'WARNING: vLLM service is not active; local agents may fail.\n' >&2
   fi
@@ -297,12 +313,24 @@ route_primary() {
 }
 case "$pick" in
   claude) exec "$policy" --mode claude ;;
-  extra-high|instant)
-    # No vLLM target, automatic session migration, or service restart.
-    exec "$policy" --mode "$1"
-    ;;
-  gpt|openai/gpt-6.1-sol) route_primary gpt; exit 0 ;;
-  full-gpt) route_primary full-gpt; exit 0 ;;
+  gpt-web-6.2-sol|gpt-web-6.2-instant|instant)
+    exec "$policy" --mode instant ;;
+  gpt-web-6.2-extra-high|extra-high)
+    exec "$policy" --mode extra-high ;;
+  gpt-6.1-sol|gpt-6.2-sol|gpt-6.3-astra|gpt|openai/gpt-6.1-sol|full-gpt)
+    mode=gpt
+    case "$pick" in
+      gpt-6.2-sol) native_model=openai/gpt-6.2-sol; native_display="GPT-6.2 Sol OpenAI" ;;
+      gpt-6.3-astra) native_model=openai/gpt-6.3-astra; native_display="GPT-6.3 Astra OpenAI" ;;
+      full-gpt) mode=full-gpt ;;
+    esac
+    case "${2:-}" in
+      "") ;;
+      --full) mode=full-gpt ;;
+      *) echo "Unknown GPT policy option: $2" >&2; exit 2 ;;
+    esac
+    [ "$#" -le 2 ] || { usage >&2; exit 2; }
+    route_primary "$mode"; exit 0 ;;
   --status|status)
     if key="$(active_local_model 2>/dev/null)"; then
       exec "$policy" --status --local-key "$key"
@@ -322,17 +350,23 @@ if [ -z "$pick" ]; then
     printf '  %s) %s (%s)\n' "$i" "$label" "$key"
     i=$((i + 1))
   done
-  printf '  3) GPT-6.1 Sol (keep vLLM for subagents)\n'
-  printf '  4) Full GPT — Sol primaries / Luna lightweight subagents\n'
-  printf '  5) Claude Opus 5.5 (medium)\n'
+  printf '  3) GPT-6.1 Sol (gpt-6.1-sol)\n'
+  printf '  4) GPT-6.2 Sol (gpt-6.2-sol)\n'
+  printf '  5) GPT-6.3 Astra (gpt-6.3-astra)\n'
+  printf '  6) GPT-6.2 Sol Web — Instant (gpt-web-6.2-sol)\n'
+  printf '  7) Claude Opus 5.5 (claude)\n'
+  printf '  8) GPT-6.1 Sol with GPT subagents (gpt-6.1-sol --full)\n'
   printf 'Choice: '
   read -r answer
   case "$answer" in
     1) pick="qwen3.6-35B-a3b" ;;
     2) pick="qwen3.6-27B" ;;
-    3) pick="gpt" ;;
-    4) pick="full-gpt" ;;
-    5) pick="claude" ;;
+    3) exec "$0" gpt-6.1-sol ;;
+    4) exec "$0" gpt-6.2-sol ;;
+    5) exec "$0" gpt-6.3-astra ;;
+    6) exec "$0" gpt-web-6.2-sol ;;
+    7) exec "$0" claude ;;
+    8) exec "$0" gpt-6.1-sol --full ;;
     *) echo "Invalid choice: $answer" >&2; exit 2 ;;
   esac
 fi

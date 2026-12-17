@@ -3,8 +3,8 @@
 
 Modes:
   local: primary agents and subagents use the currently served vLLM model.
-  gpt:  GPT-6.1 Sol for primary agents, vLLM for subagents.
-  full-gpt: GPT-6.1 Sol for primary agents, GPT-6 Luna for subagents.
+  gpt:  selected native GPT for primary agents, vLLM for subagents.
+  full-gpt: selected native GPT for primary agents, GPT-6 Luna for subagents.
   instant: select GPT-6.2 Instant through the installed native Web provider.
   extra-high: select GPT-6.2 Extra High through the installed native Web provider.
 The systemd vLLM patcher calls --mode keep on every restart to preserve the
@@ -21,6 +21,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 GPT_MODEL = "openai/gpt-6.1-sol"
+GPT_MODELS = (GPT_MODEL, "openai/gpt-6.2-sol", "openai/gpt-6.3-astra")
 GPT_ECONOMY_MODEL = "openai/gpt-6-luna"
 INSTANT_PROVIDER = "opencode-chatgpt-web"
 INSTANT_MODEL_KEY = "gpt-6.2-instant"
@@ -273,6 +274,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=(*MODES, "keep"), default="keep")
     parser.add_argument("--local-key")
+    parser.add_argument("--gpt-model", choices=GPT_MODELS)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--config-path", type=Path, default=Path.home() / ".config/opencode/opencode.json")
     parser.add_argument("--env-directory", type=Path, default=Path.home() / ".config/vllm")
@@ -304,6 +306,15 @@ def main():
             else:
                 saved_mode = "local"
         selected_mode = saved_mode if args.mode == "keep" else args.mode
+        if args.gpt_model and selected_mode not in ("gpt", "full-gpt"):
+            parser.error("--gpt-model requires a native GPT policy")
+        gpt_model = args.gpt_model or GPT_MODEL
+        if args.mode == "keep" and selected_mode in ("gpt", "full-gpt"):
+            # Retain the selected model across vLLM service restarts.
+            configured_model = data.get("model")
+            if configured_model not in GPT_MODELS:
+                raise SystemExit("Configured native GPT model is unsupported; select it explicitly again")
+            gpt_model = configured_model
         if selected_mode in WEB_MODELS and not args.status:
             require_web_provider(data, selected_mode)
         if args.local_key:
@@ -327,7 +338,7 @@ def main():
         elif selected_mode == "claude":
             primary = subagents = CLAUDE_MODEL
         else:
-            primary = GPT_MODEL if selected_mode in ("gpt", "full-gpt") else local_model
+            primary = gpt_model if selected_mode in ("gpt", "full-gpt") else local_model
             subagents = GPT_ECONOMY_MODEL if selected_mode == "full-gpt" else local_model
 
         if args.status:

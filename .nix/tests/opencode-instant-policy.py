@@ -307,6 +307,28 @@ class InstantPolicyTest(unittest.TestCase):
         self.assertEqual(self.run_policy("local", "--local-key", "fixture").returncode, 0)
         self.assertNotIn("policies", json.loads(self.path.read_text()))
 
+    def test_explicit_native_gpt_and_keep(self):
+        for model in ("openai/gpt-6.1-sol", "openai/gpt-6.2-sol", "openai/gpt-6.3-astra"):
+            for mode in ("gpt", "full-gpt"):
+                with self.subTest(model=model, mode=mode):
+                    self.save()
+                    result = self.run_policy(mode, "--local-key", "fixture", "--gpt-model", model)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    result = self.run_policy("keep", "--local-key", "fixture")
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    actual = json.loads(self.path.read_text())
+                    self.assertEqual(actual["model"], model)
+                    self.assertEqual(actual["agent"]["build"]["model"], model)
+                    self.assertEqual(actual["small_model"], "openai/gpt-6-luna" if mode == "full-gpt" else "vllm/fixture")
+                    self.assertEqual(actual["providers"], self.data["providers"])
+
+    def test_native_model_not_applied_to_web_policy(self):
+        self.save()
+        before = self.path.read_bytes()
+        result = self.run_policy("instant", "--gpt-model", "openai/gpt-6.2-sol")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_legacy_modes_still_work(self):
         for mode in ("local", "gpt", "full-gpt"):
             with self.subTest(mode=mode):

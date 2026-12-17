@@ -281,9 +281,19 @@ Cloudflare configuration. The command is not an isolation or
 authorization mechanism and must only run inside the reviewed private
 runtime. A live private runtime remains a prerequisite.
 
-After installation and the normal live smoke gate, `llm-config extra-high`
-selects GPT-6.2 Extra High; `llm-config instant` selects GPT-6.2 Instant
-explicitly. The selector never creates the provider or falls back to OAuth.
+After installation and the normal live smoke gate, `llm-config gpt-web-6.2-sol`
+selects the explicit GPT-6.2 Instant Web route by default. The existing provider
+exposes Instant and Extra High as separate, fixed-effort models in OpenCode,
+not interchangeable reasoning variants. Select Extra High explicitly using
+`llm-config gpt-web-6.2-extra-high` when intended; it can consume usage.
+The legacy `instant` and `extra-high` commands remain aliases.
+The selector never creates the provider or falls back to OAuth.
+For native OpenAI models use `llm-config gpt-6.1-sol`, `llm-config gpt-6.2-sol`,
+or `llm-config gpt-6.3-astra`. Choose reasoning variants in OpenCode.
+The default native policy retains vLLM for subagents; append `--full` to use
+GPT-6 Luna for subagents and helpers instead. The legacy `gpt` and `full-gpt`
+commands retain their GPT-6.1 Sol policies. The native selector checks the
+installed catalog before applying a model change.
 The initial Web MVP uses a fresh, single primary session, with native
 delegation depth set to zero. Project/managed configuration must not
 override that scope. Finish existing sessions before switching modes.
