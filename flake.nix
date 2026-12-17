@@ -503,6 +503,26 @@
                   python3 -B ${./.nix/tests/opencode-desktop-contract.py} ${./.nix/opencode-desktop.py} ${./.config/opencode/opencode.json}
                   touch "$out"
                 '';
+            # Offline contract for the private GPT Web Instant launcher service.
+            opencode-chatgpt-web-launcher-contract =
+              pkgs.runCommand "opencode-chatgpt-web-launcher-contract"
+                {
+                  nativeBuildInputs = [ pkgs.python3 ];
+                  script = ./.local/bin/opencode-chatgpt-web-private-launcher;
+                  unit = ./.config/systemd/user/opencode-chatgpt-web-launcher.service;
+                }
+                ''
+                  python3 -B -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$script"
+                  grep -Fqx 'ExecStart=%h/.local/bin/opencode-chatgpt-web-private-launcher' "$unit"
+                  grep -Fqx 'KillMode=mixed' "$unit"
+                  grep -Fq 'LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8"' "$script"
+                  for tool in x0vncserver vncpasswd vncviewer xprop Xvfb; do
+                    test -x ${opencodeChatgptWebIsolation}/libexec/opencode-chatgpt-web-isolation/bin/$tool
+                  done
+                  test -f ${opencodeChatgptWebIsolation}/share/opencode-chatgpt-web-isolation/fonts.conf
+                  ! grep -Eq 'nix (build|develop)|nix-build' "$script"
+                  touch "$out"
+                '';
             # Offline contract for isolated browser settings and MCP safety.
             opencode-browser-contract =
               pkgs.runCommand "opencode-browser-contract" { nativeBuildInputs = [ pkgs.python3 ]; }

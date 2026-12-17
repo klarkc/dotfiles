@@ -269,6 +269,19 @@ authorization. Never expose the loopback origin to an untrusted network or
 host user, reuse retired experiment state, or treat a packaged dependency
 as authorization to open a listener.
 
+Once that private runtime is configured and authorized, the opt-in user
+service `opencode-chatgpt-web-launcher.service` runs
+`.local/bin/opencode-chatgpt-web-private-launcher`. It starts the launcher on
+a private Xvfb with an owner-only, Unix-socket VNC (TigerVNC, xprop and DejaVu
+fontconfig come from the isolation runtime) and forces an English UI, which the
+Web adapter requires. It refuses to start beside an existing bridge or
+launcher, never changes the access policy, and cleans only its own display.
+Enable it explicitly with
+`systemctl --user enable --now opencode-chatgpt-web-launcher.service`.
+When ChatGPT reports a usage limit for thinking efforts, the 6.2 picker keeps
+only a disabled Instant track; the Web route accepts that state only with
+exact `6.2 Instant, 1 of 1` evidence.
+
 For an already configured, running and independently verified private
 Full Harness, the interactive `codex-chatgpt-web setup-existing-private`
 command attaches the native OpenCode provider using the original

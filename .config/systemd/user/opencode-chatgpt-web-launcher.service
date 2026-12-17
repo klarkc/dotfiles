@@ -1,0 +1,20 @@
+[Unit]
+Description=Private ChatGPT Web launcher for the OpenCode GPT Web Instant route
+Documentation=file://%h/.nix/opencode-chatgpt-web-runtime.nix
+After=basic.target network-online.target
+StartLimitIntervalSec=900
+StartLimitBurst=4
+
+[Service]
+Type=simple
+Environment=HOME=%h
+Environment=LANG=en_US.UTF-8
+ExecStart=%h/.local/bin/opencode-chatgpt-web-private-launcher
+Restart=on-failure
+RestartSec=30
+KillMode=mixed
+TimeoutStopSec=60
+UMask=0077
+
+[Install]
+WantedBy=default.target

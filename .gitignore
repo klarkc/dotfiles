@@ -73,6 +73,7 @@
 !/.local/bin/pacman-pacreport
 !/.local/bin/pacman-paccache
 !/.local/bin/cleanup
+!/.local/bin/opencode-chatgpt-web-private-launcher
 
 # git
 !/.config/git

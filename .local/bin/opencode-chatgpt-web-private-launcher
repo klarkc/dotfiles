@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""Run the already authorized private ChatGPT Web launcher on a private Xvfb.
+
+Started by opencode-chatgpt-web-launcher.service. It never changes the access
+policy in ~/.codex-chatgpt-web/config.json; it refuses to start beside an
+existing bridge or launcher and cleans only the display it created.
+"""
+import hashlib, json, os, secrets, signal, socket, stat, struct, subprocess, sys, tempfile, time, urllib.request, shutil
+from pathlib import Path
+
+os.umask(0o077)
+uid = os.getuid()
+h = Path.home()
+core = h / ".codex-chatgpt-web"
+# Kept for compatibility with the private viewer helper that reads viewer.json.
+base = h / ".local/state/opencode-harness-validation"
+profile = h / ".nix-profile"
+iso = profile / "libexec/opencode-chatgpt-web-isolation/bin"
+fonts = profile / "share/opencode-chatgpt-web-isolation/fonts.conf"
+
+
+def private(p, kind=stat.S_ISREG):
+    s = p.lstat()
+    if not (s.st_uid == uid and not s.st_mode & 0o077 and kind(s.st_mode)):
+        raise RuntimeError("Private ownership or mode invalid")
+    return s
+
+
+def config():
+    p = core / "config.json"
+    private(p)
+    c = json.loads(p.read_text())
+    assert c["host"] == "127.0.0.1" and c["mode"] == "full" and c["browserHost"] == "launcher" and c["autoApproveToolCalls"] is False
+    assert c["websiteMcpContract"] == "opencode" and c["browserInteractionMode"] == "automatic"
+    assert set(c["cloudflareMcp"]) == {"configPath", "controllerPath"}
+    assert not any(c.get(k) for k in ("tunnel", "automaticTunnel", "manualTunnel"))
+    return c
+
+
+def ctrl(c, action):
+    p = Path(c["cloudflareMcp"]["controllerPath"])
+    q = Path(c["cloudflareMcp"]["configPath"])
+    private(p)
+    private(q)
+    assert p.parent == q.parent == core / "cloudflare-mcp"
+    return subprocess.run([sys.executable, str(p), action, str(q)], stdin=subprocess.DEVNULL,
+                          capture_output=True, text=True, timeout=10, check=True).stdout
+
+
+def health(c):
+    with urllib.request.urlopen(f"http://127.0.0.1:{c['port']}/healthz", timeout=3) as r:
+        return json.load(r)
+
+
+def owned_launcher(pid):
+    p = Path("/proc") / str(pid)
+    try:
+        return p.stat().st_uid == uid and Path(os.readlink(p / "exe")).name == "codex-web-gpt-launcher"
+    except OSError:
+        return False
+
+
+base.mkdir(mode=0o700, parents=True, exist_ok=True)
+private(base, stat.S_ISDIR)
+private(core, stat.S_ISDIR)
+c = config()
+assert ctrl(c, "check").startswith("PASS:")
+status = json.loads(ctrl(c, "status"))
+assert status["state"] == "stopped" and status["absent"] is True and status["statusKnown"] is True
+try:
+    health(c)
+except OSError:
+    pass
+else:
+    raise RuntimeError("An existing bridge responds; refusing duplicate")
+assert not any(owned_launcher(int(p.name)) for p in Path("/proc").iterdir() if p.name.isdigit())
+assert not (Path("/run/user") / str(uid) / "opencode-desktop-mcp/lease.json").exists()
+
+server, encoder, viewer, xprop, xvfb = (iso / n for n in ("x0vncserver", "vncpasswd", "vncviewer", "xprop", "Xvfb"))
+launcher = profile / "bin/opencode-chatgpt-web-launcher"
+cli = (profile / "bin/codex-chatgpt-web").resolve()
+ref = cli.parent.parent / "app/browser-helper.cjs"
+assert ref.is_file() and all(os.access(p, os.X_OK) for p in (server, encoder, viewer, xprop, xvfb, launcher, cli))
+version = subprocess.run([str(cli), "--version"], stdin=subprocess.DEVNULL, capture_output=True,
+                         text=True, timeout=30, check=True).stdout.strip()
+assert version and "/" not in version
+installed = core / f"versions/{version}-linux-x64/app/browser-helper.cjs"
+
+root = Path(tempfile.mkdtemp(prefix="launcher-virtual-display.", dir=base))
+private(root, stat.S_ISDIR)
+auth = root / "Xauthority"
+password = root / "vnc-auth"
+sock = root / "vnc.sock"
+app = x = v = None
+stopping = False
+
+
+def on_stop(signum, frame):
+    global stopping
+    stopping = True
+
+
+signal.signal(signal.SIGTERM, on_stop)
+signal.signal(signal.SIGINT, on_stop)
+
+
+def fld(b):
+    return struct.pack(">H", len(b)) + b
+
+
+def stop(child):
+    if child and child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            return False
+    return True
+
+
+def quit_launcher():
+    p = core / "runtime/launcher-supervisor.json"
+    try:
+        private(p)
+        pid = json.loads(p.read_text()).get("ownerPid")
+        # Only signal the launcher started within this service cgroup.
+        assert isinstance(pid, int) and owned_launcher(pid)
+        assert Path(f"/proc/{pid}/cgroup").read_text() == Path("/proc/self/cgroup").read_text()
+        fd = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        finally:
+            os.close(fd)
+        app.wait(timeout=25)
+        return True
+    except (OSError, ValueError, AssertionError, KeyError, subprocess.TimeoutExpired):
+        return stop(app)
+
+
+try:
+    display = None
+    for n in range(81, 110):
+        if n == 92 or Path(f"/tmp/.X{n}-lock").exists() or Path(f"/tmp/.X11-unix/X{n}").exists():
+            continue
+        with socket.socket(socket.AF_UNIX) as q:
+            try:
+                q.connect("\0/tmp/.X11-unix/X" + str(n))
+            except OSError:
+                display = f":{n}"
+                break
+    assert display is not None
+    auth.write_bytes(struct.pack(">H", 65535) + fld(b"") + fld(display[1:].encode()) + fld(b"MIT-MAGIC-COOKIE-1") + fld(secrets.token_bytes(16)))
+    auth.chmod(0o600)
+    with password.open("xb") as f:
+        subprocess.run([str(encoder), "-f"], input=(secrets.token_hex(4) + "\n").encode(), stdout=f,
+                       stderr=subprocess.DEVNULL, timeout=8, check=True)
+    private(password)
+    assert password.stat().st_size == 8
+    keep = ("HOME", "USER", "LOGNAME", "SHELL", "SSL_CERT_FILE", "SSL_CERT_DIR", "NIX_SSL_CERT_FILE",
+            "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+    env = {k: v for k, v in os.environ.items() if k in keep}
+    # The Web adapter verifies English ChatGPT labels; never inherit a localized UI.
+    env.update(HOME=str(h), PATH=str(profile / "bin") + ":/usr/bin:/bin", DISPLAY=display, XAUTHORITY=str(auth),
+               LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8")
+    if fonts.is_file():
+        env["FONTCONFIG_FILE"] = str(fonts)
+    with (root / "xvfb.log").open("wb") as xl, (root / "vnc.log").open("wb") as vl, (root / "launcher.log").open("wb") as al:
+        x = subprocess.Popen([str(xvfb), display, "-screen", "0", "1600x1000x24", "-nolisten", "tcp", "-auth", str(auth), "-noreset"],
+                             env=env, stdin=subprocess.DEVNULL, stdout=xl, stderr=xl)
+        for _ in range(50):
+            assert x.poll() is None and not stopping
+            if subprocess.run([str(xprop), "-root"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=3).returncode == 0:
+                break
+            time.sleep(.15)
+        else:
+            raise RuntimeError("Private Xvfb unavailable")
+        v = subprocess.Popen([str(server), "-rfbport=-1", "-rfbunixpath=" + str(sock), "-rfbunixmode=0600", "-SecurityTypes=VncAuth",
+                              "-PasswordFile=" + str(password), "-AcceptCutText=0", "-SendCutText=0", "-SendPrimary=0", "-SetPrimary=0",
+                              "-AcceptSetDesktopSize=0", "-UseIPv4=0", "-UseIPv6=0", "-DisconnectClients=0"],
+                             env=env, stdin=subprocess.DEVNULL, stdout=vl, stderr=vl)
+        for _ in range(50):
+            assert v.poll() is None and not stopping
+            if sock.exists():
+                private(sock, stat.S_ISSOCK)
+                break
+            time.sleep(.15)
+        else:
+            raise RuntimeError("Private authenticated VNC unavailable")
+        assert json.loads(ctrl(config(), "status"))["absent"] is True
+        app = subprocess.Popen([str(launcher), "--disable-gpu"], env=env, stdin=subprocess.DEVNULL, stdout=al, stderr=al)
+        print("Private launcher started; normal ingress verification pending.", flush=True)
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline and not stopping:
+            if app.poll() is not None:
+                raise RuntimeError("Launcher exited during startup")
+            try:
+                cc = config()
+                d = health(cc)
+                sp = core / "runtime/launcher-supervisor.json"
+                private(sp)
+                owner = json.loads(sp.read_text())["ownerPid"]
+                if (d.get("status") == "ok" and d.get("accepting_turns") is True and owned_launcher(owner)
+                        and hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(ref.read_bytes()).digest()):
+                    dp = Path(cc["browserHostDescriptorPath"])
+                    private(dp)
+                    assert json.loads(dp.read_text())["pid"] == owner
+                    assert json.loads(ctrl(cc, "status"))["ready"] is True
+                    m = root / "viewer.json"
+                    m.write_text(json.dumps({"viewer": str(viewer), "socket": str(sock), "password_file": str(password),
+                                             "launcher_pid": owner, "runner_pid": os.getpid(), "display": display}))
+                    m.chmod(0o600)
+                    print("PRIVATE_LAUNCHER_READY: authenticated ingress, updated runtime and Unix VNC verified.", flush=True)
+                    break
+            except (OSError, KeyError, ValueError, AssertionError, subprocess.SubprocessError):
+                pass
+            time.sleep(.75)
+        else:
+            if not stopping:
+                raise RuntimeError("Normal launcher readiness not established")
+        while app.poll() is None and not stopping:
+            time.sleep(.5)
+        if not stopping:
+            raise RuntimeError("Launcher exited")
+finally:
+    okay = True
+    if app and app.poll() is None:
+        okay = quit_launcher()
+    if okay:
+        a = stop(v)
+        b = stop(x)
+        if a and b:
+            shutil.rmtree(root)
+    print("Launcher supervisor stopped; own resources cleaned:", okay, flush=True)
