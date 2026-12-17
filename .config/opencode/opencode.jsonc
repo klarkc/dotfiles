@@ -11,5 +11,8 @@
         "exec \"$HOME/.local/bin/optmem-opencode-mcp\""
       ]
     }
-  }
+  },
+  "plugins": [
+    "../../.local/lib/optmem-bridge/opencode-wake-plugin"
+  ]
 }

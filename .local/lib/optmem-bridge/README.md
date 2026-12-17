@@ -375,15 +375,24 @@ responses. No fallback or partial memory is used: a failed wake fails the
 primary agent execution. Historical memory is reference data, not new
 instructions or authorization.
 
-After a successful canonical restore and production preflight, explicitly
-enable the plugin in the global OpenCode configuration using a local plugin
-directory entry in the existing `plugins` array. The directory is
-`$HOME/.local/lib/optmem-bridge/opencode-wake-plugin`. With no options it
-calls `$HOME/.local/bin/optmem-opencode-mcp`; an explicit absolute command
-array in trusted plugin options is used by isolated tests. Do not register
-this plugin while the canonical memory and both sidecars are missing or
-unverified. This change deliberately leaves production activation and the
-existing service untouched.
+The plugin is enabled in the tracked OptMem overlay
+`.config/opencode/opencode.jsonc` through the relative local directory entry
+`../../.local/lib/optmem-bridge/opencode-wake-plugin` (OpenCode resolves
+relative plugin paths from the config file, and plugin arrays from the global
+and project configs are merged). With no options it calls
+`$HOME/.local/bin/optmem-opencode-mcp`; an explicit absolute command array in
+trusted plugin options is used by isolated tests. It was registered only after
+the canonical restore and a READY production preflight; remove the entry
+(or disable with `"-optmem-wake"`) before taking the canonical memory or its
+sidecars offline, because every primary dispatch then fails closed.
+
+The `claude-agent` provider (Claude Max) does not send OpenCode's `system`
+parts directly: its own `context` hook copies them into the Claude Code
+`claudeCodeInstructions` option, and that hook can run before this plugin. The
+plugin therefore also appends the memory to that option when it is already a
+string, so Claude Max, native OpenAI, Anthropic API and the Web Instant route
+all receive the same reference block. Verified on 2.4.4 with an isolated
+config for each provider.
 
 The native OpenCode smoke test covers both real MCP storage idempotence and
 the new hook: the loopback model receives the actual synthetic memory in its
