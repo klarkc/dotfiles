@@ -314,6 +314,7 @@
               # Authentication helper only: Codex CLI refreshes ChatGPT OAuth,
               # which opencode-with-codex-auth imports when newer. Not a coding agent.
               codex
+              claude-code
               opencodeWithCodexAuth
               opencodeCodexAuthTools
               opencodeChatgptWebRuntime
