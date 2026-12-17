@@ -4,6 +4,10 @@
 Started by opencode-chatgpt-web-launcher.service. It never changes the access
 policy in ~/.codex-chatgpt-web/config.json; it refuses to start beside an
 existing bridge or launcher and cleans only the display it created.
+
+The route is headless: the policy must set autoApproveToolCalls to true, so
+ChatGPT tool-confirmation cards are resolved by the bridge instead of a human.
+OpenCode permissions remain the authorization layer for tool calls.
 """
 import hashlib, json, os, secrets, signal, socket, stat, struct, subprocess, sys, tempfile, time, urllib.request, shutil
 from pathlib import Path
@@ -30,7 +34,7 @@ def config():
     p = core / "config.json"
     private(p)
     c = json.loads(p.read_text())
-    assert c["host"] == "127.0.0.1" and c["mode"] == "full" and c["browserHost"] == "launcher" and c["autoApproveToolCalls"] is False
+    assert c["host"] == "127.0.0.1" and c["mode"] == "full" and c["browserHost"] == "launcher" and c["autoApproveToolCalls"] is True
     assert c["websiteMcpContract"] == "opencode" and c["browserInteractionMode"] == "automatic"
     assert set(c["cloudflareMcp"]) == {"configPath", "controllerPath"}
     assert not any(c.get(k) for k in ("tunnel", "automaticTunnel", "manualTunnel"))

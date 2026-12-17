@@ -282,6 +282,12 @@ When ChatGPT reports a usage limit for thinking efforts, the 6.2 picker keeps
 only a disabled Instant track; the Web route accepts that state only with
 exact `6.2 Instant, 1 of 1` evidence.
 
+The Web route is headless: the launcher refuses to start unless the private
+policy sets `autoApproveToolCalls` to `true`, so the bridge resolves ChatGPT's
+tool-confirmation cards without a human click. ChatGPT is therefore no longer a
+second human approval boundary; OpenCode permissions remain the authorization
+layer for every tool call.
+
 For an already configured, running and independently verified private
 Full Harness, the interactive `codex-chatgpt-web setup-existing-private`
 command attaches the native OpenCode provider using the original

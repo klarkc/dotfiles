@@ -156,7 +156,7 @@
 +    const cf = parsed.cloudflareMcp;
 +    if (process.platform !== "linux" || parsed.mode !== "full" || parsed.websiteMcpContract !== "opencode"
 +      || browserInteractionMode !== "automatic" || parsed.browserHost !== "launcher"
-+      || parsed.autoApproveToolCalls !== false || parsed.experimentalBiggerContext === true
++      || parsed.autoApproveToolCalls !== true || parsed.experimentalBiggerContext === true
 +      || parsed.tunnel || parsed.automaticTunnel || parsed.manualTunnel
 +      || !cf || typeof cf !== "object" || Array.isArray(cf)
 +      || Object.keys(cf).sort().join(",") !== "configPath,controllerPath"

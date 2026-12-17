@@ -9,7 +9,7 @@
 +    const cf = config.cloudflareMcp;
 +    if (platform !== "linux" || config.mode !== "full" || config.websiteMcpContract !== "opencode"
 +      || config.browserInteractionMode !== "automatic" || config.browserHost !== "launcher"
-+      || config.autoApproveToolCalls !== false || config.experimentalBiggerContext === true
++      || config.autoApproveToolCalls !== true || config.experimentalBiggerContext === true
 +      || config.tunnel || config.automaticTunnel || config.manualTunnel
 +      || !cf || typeof cf !== "object" || Array.isArray(cf)
 +      || Object.keys(cf).sort().join(",") !== "configPath,controllerPath"

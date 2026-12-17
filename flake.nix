@@ -519,6 +519,9 @@
                   grep -Fqx 'ExecStart=%h/.local/bin/opencode-chatgpt-web-private-launcher' "$unit"
                   grep -Fqx 'KillMode=mixed' "$unit"
                   grep -Fq 'LANG="en_US.UTF-8", LC_ALL="en_US.UTF-8"' "$script"
+                  # Headless route: the policy gate must require bridge auto-approval.
+                  grep -Fq 'c["autoApproveToolCalls"] is True' "$script"
+                  ! grep -Fq 'c["autoApproveToolCalls"] is False' "$script"
                   for tool in x0vncserver vncpasswd vncviewer xprop Xvfb; do
                     test -x ${opencodeChatgptWebIsolation}/libexec/opencode-chatgpt-web-isolation/bin/$tool
                   done

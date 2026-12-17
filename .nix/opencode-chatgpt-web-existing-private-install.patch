@@ -50,7 +50,7 @@
 +    || config.purpose !== undefined || config.browserHost !== "launcher"
 +    || config.browserInteractionMode !== "automatic"
 +    || config.websiteMcpContract !== "opencode" || !config.browserHostDescriptorPath
-+    || config.autoApproveToolCalls !== false || config.experimentalBiggerContext !== false
++    || config.autoApproveToolCalls !== true || config.experimentalBiggerContext !== false
 +    || !config.cloudflareMcp || config.tunnel || config.automaticTunnel || config.manualTunnel) {
 +    throw new Error("An existing, dedicated private Full Harness configuration is required");
 +  }
@@ -150,7 +150,7 @@
    else if (command === "route") await routeCommand(args);
 --- /dev/null
 +++ b/tests/setup-existing-private.test.ts
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,78 @@
 +import { expect, spyOn, test } from "bun:test";
 +import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 +import { tmpdir } from "node:os";
@@ -181,6 +181,7 @@
 +    browserHostDescriptorPath: descriptor,
 +    websiteMcpContract: "opencode" as const,
 +    extraHighAvailable: true,
++    autoApproveToolCalls: true,
 +    cloudflareMcp: { controllerPath: controller, configPath: controllerConfig },
 +  };
 +  const load = spyOn(configModule, "loadConfig").mockReturnValue(config);
