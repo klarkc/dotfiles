@@ -29,7 +29,9 @@ WEB_MODELS = {"instant": INSTANT_MODEL}
 WEB_MODEL_KEYS = {"instant": INSTANT_MODEL_KEY}
 INSTANT_PACKAGE = "@opencode/ai/providers/openai/responses"
 CLAUDE_MODEL = "anthropic/claude-opus-5-5"
-MODES = ("claude", "gpt", "full-gpt", "local", *WEB_MODELS)
+CLAUDE_MAX_MODEL = "claude-agent/opus"
+CLAUDE_MODELS = {"claude": CLAUDE_MODEL, "claude-max": CLAUDE_MAX_MODEL}
+MODES = (*CLAUDE_MODELS, "gpt", "full-gpt", "local", *WEB_MODELS)
 WEB_VLLM_DENY = {"action": "provider.use", "resource": "vllm", "effect": "deny"}
 # High-capability primary agents still use normal/medium reasoning in order
 # to preserve users' existing Business quota; small agents use Luna.
@@ -298,6 +300,8 @@ def main():
             # Preserve the exact selected Web route across vLLM restarts,
             # regardless of stale mode markers; never silently switch effort.
             saved_mode = configured_web_mode
+        elif data.get("model") == CLAUDE_MAX_MODEL:
+            saved_mode = "claude-max"
         elif saved_mode not in MODES:
             if str(data.get("model", "")).startswith("openai/"):
                 saved_mode = ("full-gpt" if data.get("small_model") == GPT_ECONOMY_MODEL
@@ -326,7 +330,7 @@ def main():
             raw_context = int(model_env.get("MAX_MODEL_LEN", 49152))
             context = max(1024, raw_context - (output * 3 // 2))
             base_url = f"http://localhost:{int(model_env.get('PORT', 8000))}/v1"
-        elif selected_mode not in WEB_MODELS and selected_mode != "claude":
+        elif selected_mode not in WEB_MODELS and selected_mode not in CLAUDE_MODELS:
             raise SystemExit("--local-key is required for local and existing GPT policies")
         else:
             local_model = None
@@ -334,8 +338,8 @@ def main():
 
         if selected_mode in WEB_MODELS:
             primary = subagents = WEB_MODELS[selected_mode]
-        elif selected_mode == "claude":
-            primary = subagents = CLAUDE_MODEL
+        elif selected_mode in CLAUDE_MODELS:
+            primary = subagents = CLAUDE_MODELS[selected_mode]
         else:
             primary = gpt_model if selected_mode in ("gpt", "full-gpt") else local_model
             subagents = GPT_ECONOMY_MODEL if selected_mode == "full-gpt" else local_model
@@ -343,7 +347,8 @@ def main():
         if args.status:
             agents = data.get("agent", {})
             backend = {
-                "claude": "Claude Opus 5.5",
+                "claude": "Claude Opus 5.5 (API)",
+                "claude-max": "Claude Opus (Max)",
                 "instant": "GPT-6.2 Instant Web",
                 "full-gpt": "Full GPT",
                 "gpt": "GPT + local subagents",
@@ -374,7 +379,7 @@ def main():
             agent["model"] = primary
             if selected_mode == "full-gpt":
                 agent["variant"] = FULL_GPT_VARIANTS[name]
-            elif selected_mode == "claude":
+            elif selected_mode in CLAUDE_MODELS:
                 agent["variant"] = "medium"
             else:
                 agent.pop("variant", None)
@@ -383,7 +388,7 @@ def main():
             agent["model"] = subagents
             if selected_mode == "full-gpt":
                 agent["variant"] = FULL_GPT_VARIANTS[name]
-            elif selected_mode == "claude":
+            elif selected_mode in CLAUDE_MODELS:
                 agent["variant"] = "medium"
             else:
                 agent.pop("variant", None)

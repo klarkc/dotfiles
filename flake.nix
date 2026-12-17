@@ -103,6 +103,8 @@
           system:
           import inputs.nixpkgs {
             inherit system;
+            # Claude Code is a proprietary runtime selected explicitly for subscription authentication.
+            config.allowUnfreePredicate = pkg: (pkg.pname or "") == "claude-code";
             #config.contentAddressedByDefault = true;
           };
       }
