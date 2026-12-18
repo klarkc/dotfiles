@@ -85,6 +85,19 @@ operation-level approvals; this is not an alternative after a denied action.
 Never tunnel or expose the native socket or MCPorter daemon to the network.
 The local OS user and the signed extension remain trusted.
 
+## Recovery after a crash or reboot
+
+`browser-session` never stops or restarts the shared MCPorter daemon. After a
+reboot or an unclean exit, calls fail with "Previous daemon exited
+unexpectedly; verify retirement of its transports before deliberate recovery",
+because MCPorter keeps the dead daemon's metadata until an operator retires
+it. Run `browser-session-recover --check` to inspect, then
+`browser-session-recover` to recover. It refuses while a daemon or any
+`firefox-bridge-session` transport is alive, retires the stale metadata into
+`~/.mcporter/daemon/retired-generation-*`, starts the daemon, and ends with
+the read-only readiness check (an empty managed tab list). Firefox and the
+native host do not need to be restarted.
+
 ## Missing controls
 
 A control missing from `list_elements` may still be present and actionable.

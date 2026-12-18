@@ -34,3 +34,13 @@ Do not automatically repeat an operation with an unknown outcome.
 If `list_elements` misses a control, follow “Missing controls” in the guide
 above before using graphical automation or asking for help. Never try
 side-effecting clicks to discover which control is correct.
+
+## Persistent working files: never rely on /tmp
+
+`/tmp` does not survive a reboot. Do not keep anything there that a later
+turn, session, agent or the user may need: logs, reports, proposals, extracted
+data, build evidence, handoffs, scratch scripts or Git worktrees. Store private
+working artifacts under `~/.local/state/<topic>/` (directory mode `0700`,
+files `0600`), worktrees under `~/Sources/.worktrees/`, and runtime-only
+secrets under `$XDG_RUNTIME_DIR`. Use `/tmp` only for throwaway intermediates
+consumed within the same command, and say where durable outputs were written.
