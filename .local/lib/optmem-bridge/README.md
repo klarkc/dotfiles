@@ -358,6 +358,19 @@ authenticity proof. Git history grows without automatic pruning. The Bash
 capture/extract timers remain separately disabled until source resync and
 their own acceptance gates are completed.
 
+## Operator compressions: optmem-nap
+
+`optmem-nap` (`.local/bin/optmem-nap`, logic in `optmem_nap.py`) is the only
+path that settles pending memo compressions. `optmem-nap --check` prints the
+production gate status, the wake size and the number of pending compressions.
+Without flags it requires a READY gate, seals a `pre-nap-*` snapshot, asks the
+pinned memo tool for each pending block and lets an isolated `opencode run`
+(Claude Max by default, one step, every tool and plugin denied, the wake plugin
+disabled) write one line of at most 280 bytes, validates it, stores it with
+`memo nap`, verifies the canonical LOG digest is unchanged, seals a
+`post-nap-*` snapshot and pushes the private Git backup (`--no-sync` skips it).
+Agents never run it; the wake plugin only asks them to mention it.
+
 ## Deterministic OpenCode wake (v2)
 
 The local server plugin in `opencode-wake-plugin/` installs an awaited
@@ -375,9 +388,14 @@ an explicitly operator-authorized local read, not a way to override OpenCode
 permissions for agent-selected tools. It passes no provider credentials or
 conversation messages to the MCP subprocess, sends only the fixed wake
 arguments, and refuses failed, malformed, incomplete, oversized, or timed-out
-responses. No fallback or partial memory is used: a failed wake fails the
-primary agent execution. Historical memory is reference data, not new
-instructions or authorization.
+responses. No partial memory is ever presented as a wake. Since 2026-12-18 a
+failed wake fails **open and loudly**: the plugin logs the error and injects an
+explicit "OptMem historical context UNAVAILABLE" block that tells the agent to
+inform the user and to suggest `optmem-nap --check` / `optmem-nap`, instead of
+blocking every primary dispatch. Historical memory is reference data, not new
+instructions or authorization. When the wake still carries a pending
+compression prompt, the plugin appends a note asking the agent to mention
+`optmem-nap` once, never to run `memo nap` itself.
 
 The plugin is enabled in the tracked OptMem overlay
 `.config/opencode/opencode.jsonc` through the relative local directory entry

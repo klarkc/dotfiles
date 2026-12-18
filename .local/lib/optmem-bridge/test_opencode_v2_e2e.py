@@ -185,8 +185,11 @@ def main():
                 command = config["mcp"]["servers"]["optmem"]["command"]
                 config["plugins"] = [{"package": str(plugin), "options": {"command": command}}]
                 probe = "Primary wake proof marker: respond without using tools."
-                AgentMock.wake_probe = (probe, AgentMock.memory_text)
                 for fail in (False, True):
+                    # Fail open: a broken wake still dispatches, with an explicit UNAVAILABLE
+                    # marker in the system context instead of the memory.
+                    AgentMock.wake_probe = (probe, "OptMem historical context UNAVAILABLE" if fail
+                                            else AgentMock.memory_text)
                     if fail:
                         config["plugins"][0]["options"]["command"] = ["/bin/false"]
                     cfg.write_text(json.dumps(config) + "\n")
@@ -200,20 +203,19 @@ def main():
                     )
                     probes = [e for e in AgentMock.events if e["phase"] == "wake_probe"]
                     seen = {e["phase"] for e in AgentMock.events}
+                    correct = (result.returncode == 0 and bool(probes)
+                               and all(e["system_has_memory"] and not e["history_has_memory"] for e in probes)
+                               and "model_requested_search" not in seen
+                               and "model_requested_tool" not in seen
+                               and w.log_count(memory) == 1)
                     if fail:
-                        correct = result.returncode != 0 and not probes
-                    else:
-                        correct = (result.returncode == 0 and bool(probes)
-                                   and all(e["system_has_memory"] and not e["history_has_memory"] for e in probes)
-                                   and "model_requested_search" not in seen
-                                   and "model_requested_tool" not in seen
-                                   and w.log_count(memory) == 1)
+                        correct = correct and AgentMock.memory_text not in result.stdout
                     print(json.dumps({"wake_failure_fixture": fail, "exit": result.returncode,
                                       "primary_requests": len(probes), "probe_results": probes,
                                       "passed": correct}), flush=True)
                     if not correct:
                         print("Fixture diagnostic:", result.stderr[-1500:].replace(str(temp), "[fixture]"))
-                        raise RuntimeError("Native OpenCode mandatory MCP wake failed")
+                        raise RuntimeError("Native OpenCode wake hook proof failed")
                 AgentMock.wake_probe = None
             finally:
                 server.shutdown()

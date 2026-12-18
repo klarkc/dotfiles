@@ -10,7 +10,7 @@ The maintained local model and OpenCode configuration are managed by the reposit
 
 - The self-hosted Desktop Commander MCP uses a local loopback backend and a Cloudflare tunnel protected by Access/OAuth. Its operational and security notes are in [`.nix/desktop-commander-mcp.md`](../.nix/desktop-commander-mcp.md).
 - The controller's planned `check`, `probe`, and `tunnel` operations read configuration from the exact private environment file `$HOME/.profile_override`. Bootstrap-only API credentials must not enter the runtime. Required generated credential JSON belongs only in `$XDG_RUNTIME_DIR` with directory mode `0700` and file mode `0600`; do not use CLI arguments or persistent sidecar configuration for private values.
-- Existing browser automation uses a dedicated Brave profile and Playwright MCP over stdio, isolated from the user's primary browser. See [`.nix/README-opencode-browser.md`](../.nix/README-opencode-browser.md). Enpass pairing is human-supervised; extension loading alone does not prove pairing. Do not read or expose the password manager's vault or master password.
+- Browser automation uses the managed Firefox `browser-session` workflow on the user's existing session, with leased tabs per execution. See [`.nix/README-firefox-bridge.md`](../.nix/README-firefox-bridge.md). The former Brave/Playwright integration was removed. Do not read or expose the password manager's vault or master password.
 - `.nix/README-enpass-mcp.md` and `.nix/opencode-virtual-browser.md` are not present in this baseline; use the existing browser guide unless those documents are added in a later, separately scoped change.
 
 ## Configuration and privacy

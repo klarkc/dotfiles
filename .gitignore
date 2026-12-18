@@ -57,6 +57,7 @@
 !/.local/bin/bitbucket-read-mcp
 !/.local/bin/bitbucket-read-mcp-smoke-test
 !/.local/bin/optmem-bash-smoke-test
+!/.local/bin/optmem-nap
 !/.local/bin/coding-agents-smoke-test
 !/.local/bin/desktop-commander-mcp-smoke-test
 !/.local/bin/git-privacy-audit-skill-smoke-test
