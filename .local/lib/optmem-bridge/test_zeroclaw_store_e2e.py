@@ -63,7 +63,28 @@ class AgentMock(BaseHTTPRequestHandler):
         target=next((t for t in tools if t and "optmem" in t and "store" in t),None)
         search=next((t for t in tools if t and "optmem" in t and "search" in t),None)
         tool_messages=[x for x in messages if x.get("role")=="tool"]
-        if AgentMock.search_first and not tool_messages and search:
+        nap=next((t for t in tools if t and "optmem" in t and t.endswith("nap")),None)
+        last=str(tool_messages[-1].get("content","")) if tool_messages else ""
+        nap_flow=getattr(AgentMock,"nap_flow",None)
+        if nap_flow and not tool_messages and target:
+            # Upstream contract: store, receive the compression, settle it at once.
+            message={"role":"assistant","content":None,"tool_calls":[
+                {"id":"call_optmem_nap_store","type":"function",
+                 "function":{"name":target,"arguments":json.dumps(nap_flow["store"])}}]}
+            reason="tool_calls"
+            AgentMock.events.append({"phase":"model_requested_tool","name":target})
+        elif nap_flow and nap and 'Call optmem_nap with block "%s"'%nap_flow["block"] in last:
+            message={"role":"assistant","content":None,"tool_calls":[
+                {"id":"call_optmem_nap","type":"function",
+                 "function":{"name":nap,"arguments":json.dumps({"block":nap_flow["block"],"line":nap_flow["line"]})}}]}
+            reason="tool_calls"
+            AgentMock.events.append({"phase":"model_requested_nap","name":nap})
+        elif nap_flow:
+            settled=("%s saved."%nap_flow["block"]) in last
+            AgentMock.events.append({"phase":"nap_result_seen_by_model","settled":settled})
+            message={"role":"assistant","content":"NAP_VERIFIED" if settled else "NAP_MISSING"}
+            reason="stop"
+        elif AgentMock.search_first and not tool_messages and search:
             message={"role":"assistant","content":None,"tool_calls":[
                 {"id":"call_optmem_stage_search","type":"function",
                  "function":{"name":search,"arguments":json.dumps({"query":AgentMock.search_term})}}]}

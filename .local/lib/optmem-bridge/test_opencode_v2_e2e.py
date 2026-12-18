@@ -176,8 +176,46 @@ def main():
                         print("Fixture diagnostic:", result.stderr[-1200:].replace(str(temp), "[fixture]"))
                         raise RuntimeError("Native OpenCode OptMem round-trip failed")
 
+                # Upstream nap contract: a second fact makes block 0-1 due; the
+                # store result hands the compression to the same session, which
+                # settles it through optmem_nap before answering.
+                log_before = (memory / "LOG.txt").read_bytes()
+                AgentMock.nap_flow = {
+                    "store": {"memory_key": "fixture.optmem.nap",
+                              "text": "Synthetic sessions settle their own compressions"},
+                    "block": "0-1",
+                    "line": "Synthetic OptMem fixture: one shared ledger; sessions settle compressions",
+                }
+                config["agents"]["optmem_fixture"]["permissions"].append(
+                    {"action": "optmem_optmem_nap", "resource": "*", "effect": "allow"})
+                cfg.write_text(json.dumps(config) + "\n")
+                AgentMock.events.clear()
+                result = subprocess.run(
+                    [str(args.opencode.resolve()), "run", "--standalone",
+                     "--format", "json", "--agent", "optmem_fixture",
+                     "-m", model, "--title", "Synthetic OptMem nap proof",
+                     "Store the synthetic fact and settle any compression it asks for."],
+                    cwd=temp / "workspace", env=env, capture_output=True, text=True, timeout=90,
+                )
+                AgentMock.nap_flow = None
+                seen = {e["phase"] for e in AgentMock.events}
+                pending = subprocess.run(
+                    [sys.executable, "-B", str(memo), "nap"], env={**env, "MEMORY_DIR": str(memory)},
+                    capture_output=True, text=True, timeout=15).stdout.strip()
+                correct = (result.returncode == 0 and "NAP_VERIFIED" in result.stdout
+                           and {"model_requested_tool", "model_requested_nap"} <= seen
+                           and w.log_count(memory) == 2
+                           and (memory / "LOG.txt").read_bytes().startswith(log_before)
+                           and pending == "Nothing left to compress.")
+                print(json.dumps({"nap_flow": True, "exit": result.returncode, "model_phases": sorted(seen),
+                                  "records": w.log_count(memory), "pending": pending == "Nothing left to compress.",
+                                  "passed": correct}), flush=True)
+                if not correct:
+                    print("Fixture diagnostic:", result.stderr[-1200:].replace(str(temp), "[fixture]"))
+                    raise RuntimeError("Native OpenCode OptMem nap round-trip failed")
+
                 # Test the actual v2 plugin hook and the real MCP adapter, without
-                # any model tool choice. The existing fixture contains one fact.
+                # any model tool choice. The existing fixture contains two facts.
                 config["agents"]["optmem_fixture"]["permissions"] = [
                     {"action": "*", "resource": "*", "effect": "deny"},
                 ]
@@ -207,7 +245,7 @@ def main():
                                and all(e["system_has_memory"] and not e["history_has_memory"] for e in probes)
                                and "model_requested_search" not in seen
                                and "model_requested_tool" not in seen
-                               and w.log_count(memory) == 1)
+                               and w.log_count(memory) == 2)
                     if fail:
                         correct = correct and AgentMock.memory_text not in result.stdout
                     print(json.dumps({"wake_failure_fixture": fail, "exit": result.returncode,

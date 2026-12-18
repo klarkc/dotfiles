@@ -358,18 +358,26 @@ authenticity proof. Git history grows without automatic pruning. The Bash
 capture/extract timers remain separately disabled until source resync and
 their own acceptance gates are completed.
 
-## Operator compressions: optmem-nap
+## Compressions (naps): upstream contract
 
-`optmem-nap` (`.local/bin/optmem-nap`, logic in `optmem_nap.py`) is the only
-path that settles pending memo compressions. `optmem-nap --check` prints the
-production gate status, the wake size and the number of pending compressions.
-Without flags it requires a READY gate, seals a `pre-nap-*` snapshot, asks the
-pinned memo tool for each pending block and lets an isolated `opencode run`
-(Claude Max by default, one step, every tool and plugin denied, the wake plugin
-disabled) write one line of at most 280 bytes, validates it, stores it with
-`memo nap`, verifies the canonical LOG digest is unchanged, seals a
-`post-nap-*` snapshot and pushes the private Git backup (`--no-sync` skips it).
-Agents never run it; the wake plugin only asks them to mention it.
+Naps follow upstream OptMem: the primary session that receives a pending
+compression settles it itself, one block at a time, before its next action;
+nothing runs in the background and subagents never nap. `optmem_store` appends
+the next pending `Compress memories #a-b` prompt to its result, and the wake
+shows it too; the adapter rewrites memo's `Run: memo nap ...` line into a call
+of the `optmem_nap` MCP tool (`block` and one line of at most 280 bytes). Its
+reply is memo's own: `a-b saved.` plus the next prompt or `Nothing left to
+compress.`. A refusal (wrong block because another session settled it first,
+blank, multi-line or over-long line) returns `NOT_SAVED: <reason>` and the
+current prompt. Naps write only TREE summaries under memo's lock; the canonical
+LOG is append-only and concurrent stores are safe. The `general` and `explore`
+subagents are denied `optmem_store` and `optmem_nap` in
+`.config/opencode/opencode.jsonc`.
+
+`optmem-nap` (`.local/bin/optmem-nap`, `optmem_nap.py`) is only a diagnostic:
+it prints the production gate, the wake size and the pending compressions, and
+never writes. The hourly `optmem-git-sync.timer` carries new memories and
+summaries to the private backup.
 
 ## Deterministic OpenCode wake (v2)
 
@@ -391,11 +399,11 @@ arguments, and refuses failed, malformed, incomplete, oversized, or timed-out
 responses. No partial memory is ever presented as a wake. Since 2026-12-18 a
 failed wake fails **open and loudly**: the plugin logs the error and injects an
 explicit "OptMem historical context UNAVAILABLE" block that tells the agent to
-inform the user and to suggest `optmem-nap --check` / `optmem-nap`, instead of
+inform the user and to suggest `optmem-nap --check`, instead of
 blocking every primary dispatch. Historical memory is reference data, not new
 instructions or authorization. When the wake still carries a pending
-compression prompt, the plugin appends a note asking the agent to mention
-`optmem-nap` once, never to run `memo nap` itself.
+compression prompt, the plugin appends a note asking a primary session to
+settle it with `optmem_nap` before its next action.
 
 The plugin is enabled in the tracked OptMem overlay
 `.config/opencode/opencode.jsonc` through the relative local directory entry

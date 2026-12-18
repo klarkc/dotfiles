@@ -46,7 +46,7 @@ class AgentMCPTests(unittest.TestCase):
         a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
         b=m.StageAgentMCP(self.memory,self.sidecar,"zeroclaw")
         self.assertEqual(len(a.dispatch({"jsonrpc":"2.0","id":1,
-                       "method":"tools/list"})["result"]["tools"]),6)
+                       "method":"tools/list"})["result"]["tools"]),7)
         one=self.store(a)
         self.assertFalse(one["result"]["isError"])
         self.assertIn("STORED #0",one["result"]["content"][0]["text"])
@@ -206,6 +206,53 @@ class AgentMCPTests(unittest.TestCase):
             self.assertEqual(w.log_count(self.memory),1)
         finally:
             shutil.rmtree(restored)
+
+    def text(self,response):
+        self.assertFalse(response["result"]["isError"],response)
+        return response["result"]["content"][0]["text"]
+
+    def test_store_hands_over_pending_compression_and_nap_settles_it(self):
+        a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
+        first=self.text(self.store(a,"synthetic.alpha","Synthetic fact alpha for nap tests"))
+        self.assertNotIn("Compress memories",first)
+        second=self.text(self.store(a,"synthetic.beta","Synthetic fact beta for nap tests"))
+        self.assertIn("Compress memories #0-1",second)
+        self.assertIn('Call optmem_nap with block "0-1"',second)
+        self.assertNotIn("Run:",second)
+        wake=self.text(a.dispatch(rpc("optmem_wake",{"part":1})))
+        self.assertIn('Call optmem_nap with block "0-1"',wake)
+        self.assertIn("Compress memories #0-1",self.text(a.dispatch(rpc("optmem_nap",{}))))
+        log=(self.memory/"LOG.txt").read_bytes()
+        too_long=self.text(a.dispatch(rpc("optmem_nap",{"block":"0-1","line":"x"*300})))
+        self.assertTrue(too_long.startswith("NOT_SAVED:"),too_long)
+        self.assertIn("Compress memories #0-1",too_long)
+        wrong=self.text(a.dispatch(rpc("optmem_nap",{"block":"2-3","line":"Synthetic summary"})))
+        self.assertTrue(wrong.startswith("NOT_SAVED: Wrong block"),wrong)
+        saved=self.text(a.dispatch(rpc("optmem_nap",{"block":"0-1","line":"Synthetic alpha and beta facts"})))
+        self.assertIn("0-1 saved.",saved)
+        self.assertIn("Nothing left to compress.",saved)
+        self.assertEqual((self.memory/"LOG.txt").read_bytes(),log)
+        self.assertEqual(self.text(a.dispatch(rpc("optmem_nap",{}))),"Nothing left to compress.")
+        self.assertNotIn("Compress memories",self.text(a.dispatch(rpc("optmem_wake",{"part":1}))))
+
+    def test_concurrent_sessions_settle_one_block_once(self):
+        a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
+        b=m.StageAgentMCP(self.memory,self.sidecar,"zeroclaw")
+        self.store(a,"synthetic.alpha","Synthetic fact alpha for nap tests")
+        self.store(b,"synthetic.beta","Synthetic fact beta for nap tests")
+        def nap(api):
+            return self.text(api.dispatch(rpc("optmem_nap",{"block":"0-1","line":"Synthetic pair summary"})))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results=list(pool.map(nap,(a,b)))
+        self.assertEqual(sum("0-1 saved." in x for x in results),1,results)
+        self.assertEqual(self.text(a.dispatch(rpc("optmem_nap",{}))),"Nothing left to compress.")
+
+    def test_nap_argument_contract(self):
+        a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
+        for data in [{"block":"0-1"},{"line":"x"},{"block":"0-1","line":"x","path":"/etc/passwd"},
+                     {"block":"../x","line":"x"},{"block":"0-1","line":7}]:
+            with self.subTest(data=data):
+                self.assertTrue(a.dispatch(rpc("optmem_nap",data))["result"]["isError"])
 
     def test_only_staging_paths(self):
         with self.assertRaises(ValueError):

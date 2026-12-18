@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -67,6 +68,35 @@ SEARCH_SCHEMA={
     },
 }
 
+NAP_SCHEMA={
+    "name":"optmem_nap",
+    "description":(
+        "Settle the pending OptMem compression that optmem_store or the wake asked "
+        "for, before your next action: pass its block id and ONE line of at most 280 "
+        "bytes that keeps what has lasting effect and invents nothing. The reply holds "
+        "the next pending compression, if any; repeat until it says nothing is left. "
+        "Without arguments it shows the next one. Subagents never call this."
+    ),
+    "inputSchema":{
+        "type":"object",
+        "properties":{
+            "block":{"type":"string","pattern":"^[0-9]{1,7}-[0-9]{1,7}$",
+                     "description":"Block id exactly as the compression prompt prints it, e.g. 16-31"},
+            "line":{"type":"string","minLength":1,"maxLength":280,
+                    "description":"The compressed memory: one line, at most 280 bytes"},
+        },
+        "additionalProperties":False,
+    },
+}
+
+# Upstream memo tells a shell agent to run itself; OpenCode agents reach memo
+# only through this MCP, so its compression prompts name the MCP tool instead.
+RUN_NAP=re.compile(r'Run: \S+ nap ([0-9]+-[0-9]+) "<your line>"')
+NOTHING_LEFT="Nothing left to compress."
+
+def for_agents(text:str) -> str:
+    return RUN_NAP.sub(r'Call optmem_nap with block "\1" and your line.',text)
+
 class StageReader:
     read=readonly_mcp.MCPReader.read
 
@@ -75,17 +105,42 @@ class StageReader:
         self.sidecar=sidecar
         w.verify(memory,sidecar)
 
-    def upstream(self,operation:str,*args:str) -> str:
+    def run_memo(self,operation:str,*args:str) -> subprocess.CompletedProcess:
         w.verify(self.memory,self.sidecar)
         env=os.environ.copy()
         env["MEMORY_DIR"]=str(self.memory)
         env["PYTHONDONTWRITEBYTECODE"]="1"
         proc=subprocess.run([sys.executable,"-B",str(w.MEMO),operation,*args],
-                            env=env,text=True,capture_output=True,timeout=18)
-        if proc.returncode!=0 or len(proc.stdout.encode())>readonly_mcp.MAX_OUTPUT:
-            raise RuntimeError("Stage memory read incomplete or exceeds transport budget")
+                            env=env,text=True,capture_output=True,timeout=18,umask=0o077)
+        if len(proc.stdout.encode())>readonly_mcp.MAX_OUTPUT:
+            raise RuntimeError("Stage memory read exceeds transport budget")
         w.verify(self.memory,self.sidecar)
-        return proc.stdout
+        return proc
+
+    def upstream(self,operation:str,*args:str) -> str:
+        proc=self.run_memo(operation,*args)
+        if proc.returncode!=0:
+            raise RuntimeError("Stage memory read incomplete or exceeds transport budget")
+        return for_agents(proc.stdout)
+
+    def pending(self) -> str:
+        """The next compression prompt, or "" when nothing is pending."""
+        out=self.upstream("nap").strip()
+        return "" if out==NOTHING_LEFT else out
+
+    def nap(self,block:str,line:str) -> str:
+        proc=self.run_memo("nap",block,line)
+        if proc.returncode==0:
+            return for_agents(proc.stdout).strip()
+        # memo refuses with one plain line (wrong block, empty, too long, several
+        # lines); anything else, such as a traceback, is a real failure.
+        refusal=proc.stderr.strip()
+        if proc.returncode!=1 or not refusal or "\n" in refusal or refusal.startswith("Traceback"):
+            raise RuntimeError("OptMem nap failed")
+        refusal=for_agents(refusal)[:300]
+        # Wrong block means another session settled it first: hand over the next one.
+        prompt=self.pending()
+        return "NOT_SAVED: "+refusal+("\n\n"+prompt if prompt else "\n\n"+NOTHING_LEFT)
 
 
 class StageAgentMCP:
@@ -152,7 +207,7 @@ class StageAgentMCP:
             return {"jsonrpc":"2.0","id":ident,"result":{}}
         if method=="tools/list":
             return {"jsonrpc":"2.0","id":ident,
-                    "result":{"tools":[*readonly_mcp.SCHEMAS,SEARCH_SCHEMA,LOOKUP_SCHEMA,STORE_SCHEMA]}}
+                    "result":{"tools":[*readonly_mcp.SCHEMAS,SEARCH_SCHEMA,LOOKUP_SCHEMA,STORE_SCHEMA,NAP_SCHEMA]}}
         if method=="tools/call":
             params=request.get("params")
             try:
@@ -186,6 +241,21 @@ class StageAgentMCP:
                     outcome=agent_store.request_store(
                         self.memory,self.sidecar,self.harness,key,text,rid)
                     content=outcome["status"]+" #"+str(outcome["index"])
+                    prompt=self.reader.pending()
+                    if prompt:
+                        content+="\n\n"+prompt
+                elif name=="optmem_nap":
+                    if set(args)==set():
+                        content=self.reader.pending() or NOTHING_LEFT
+                    elif (set(args)=={"block","line"} and isinstance(args["block"],str)
+                          and isinstance(args["line"],str)
+                          and re.fullmatch(r"[0-9]{1,7}-[0-9]{1,7}",args["block"])
+                          and len(args["line"])<=4096):
+                        # memo itself refuses blank, multi-line or over-280-byte
+                        # lines with a reason the agent can act on.
+                        content=self.reader.nap(args["block"],args["line"])
+                    else:
+                        raise ValueError("optmem_nap takes no arguments, or block and one line")
                 else:
                     content=self.reader.read(name,args)
             except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired,TypeError):

@@ -12,6 +12,16 @@
       ]
     }
   },
+  // Upstream OptMem: "A subagent is not [you]: it must never run memo". Only
+  // primary sessions record memories or settle compressions.
+  "agent": {
+    "general": {
+      "permission": { "optmem_optmem_store": "deny", "optmem_optmem_nap": "deny" }
+    },
+    "explore": {
+      "permission": { "optmem_optmem_store": "deny", "optmem_optmem_nap": "deny" }
+    }
+  },
   "plugins": [
     "../../.local/lib/optmem-bridge/opencode-wake-plugin"
   ]
