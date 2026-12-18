@@ -1,0 +1,3 @@
+interface:
+  display_name: "Work Activity Report"
+  short_description: "Rolling 30-day work activity report as an evidence-linked PDF"

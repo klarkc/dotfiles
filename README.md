@@ -47,6 +47,7 @@ Machine-specific configurations and enabled features are maintained in host bran
 - AI models with [ollama](https://ollama.com/)
 - AI coding with OpenCode (and optional Lumen); Codex is not an active coding agent
 - Reusable OpenCode skill for verified-public Git privacy audits: [git-privacy-audit](.agents/skills/git-privacy-audit/SKILL.md). Refuses private/unverified repositories and checks `AGENTS.md` privacy guidance.
+- Rolling 30-day work activity report as an evidence-linked PDF: [work-activity-report](.agents/skills/work-activity-report/SKILL.md). Read-only on Jira/Confluence/Bitbucket (MCP), the local Git clone, OpenCode sessions and ChatGPT exports; repository and author come from `WORK_REPORT_*` values in `.profile_override`; output stays under `~/.local/state/work-activity-report/`.
 - Self-hosted Desktop Commander MCP for ChatGPT (setup, OAuth and operational limits: [`.nix/desktop-commander-mcp.md`](.nix/desktop-commander-mcp.md))
 - [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw) with Landlock-confined tools and a hardened user service
 
