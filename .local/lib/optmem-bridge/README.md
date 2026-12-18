@@ -346,9 +346,10 @@ a separate, quiescent, explicitly authorized operation.
 
 A private user SSH configuration is optional. When it exists, its ownership
 and permissions must pass validation and it is used explicitly; an invalid
-or symbolic configuration is not ignored. When absent, recovery uses normal
-SSH configuration with mandatory strict host-key checking, BatchMode and a
-bounded connection timeout. GitHub repository visibility is independently
+or symbolic configuration is not ignored. When absent, ssh reads no
+configuration file (`-F /dev/null`; inside the user service sandbox the
+root-owned /etc/ssh snippets show a foreign owner and ssh refuses them), with
+mandatory strict host-key checking, BatchMode and a bounded connection timeout. GitHub repository visibility is independently
 verified before fetching. A refused SSH connection is never retried with
 weaker settings.
 

@@ -35,7 +35,7 @@ class GitSSHConfigurationTests(unittest.TestCase):
 
     def test_missing_optional_config_uses_normal_strict_ssh(self):
         self.assertEqual(self.command(), [
-            "ssh", "-o", "BatchMode=yes", "-o",
+            "ssh", "-F", "/dev/null", "-o", "BatchMode=yes", "-o",
             "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=12",
         ])
 

@@ -181,10 +181,13 @@ def github_environment(home: Path, remote: str) -> dict:
         directory = home / ".ssh"
         private_dir(directory)
         config = directory / "config"
-        command = ["ssh"]
+        # Without one, read no configuration file at all: inside the user
+        # service sandbox root-owned /etc/ssh snippets show a foreign owner and
+        # ssh refuses to start.
+        command = ["ssh", "-F", "/dev/null"]
         if config.exists() or config.is_symlink():
             private_file(config)
-            command += ["-F", str(config)]
+            command[2] = str(config)
         command += ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                     "-o", "ConnectTimeout=12"]
         env["GIT_SSH_COMMAND"] = shlex.join(command)
