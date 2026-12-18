@@ -61,7 +61,7 @@ export function wake(command) {
             if (result?.isError !== false || result.content?.length !== 1) return finish()
             const part = result.content[0]
             if (part.type !== "text" || typeof part.text !== "string" ||
-                Buffer.byteLength(part.text) > 16_000 || !part.text.includes("You are awake.")) return finish()
+                Buffer.byteLength(part.text) > 20_000 || !part.text.includes("You are awake.")) return finish()
             finish(part.text)
           }
         } catch {

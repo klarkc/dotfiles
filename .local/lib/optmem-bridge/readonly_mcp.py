@@ -16,7 +16,10 @@ import sys
 
 UPSTREAM_MEMO_SHA256 = "3dc120d01be3115ef6267eab4103e7909fc830d6227b549f20991ba999ee9ffb"
 MAX_INBOUND = 12288
-MAX_OUTPUT = 16000
+# Must match the memo tool's PART_CHARS (20000): memo already pages wake output
+# into parts of at most that size, so a smaller cap here only refuses complete
+# wakes whose pending compression prompt lists a full 16-memory block.
+MAX_OUTPUT = 20000
 MEMO_RECORD_SIZE = 320
 VALID_TOOL_ARGS = {
     "optmem_wake": {"part"},

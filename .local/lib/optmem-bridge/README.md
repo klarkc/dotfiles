@@ -390,6 +390,12 @@ the canonical restore and a READY production preflight; remove the entry
 (or disable with `"-optmem-wake"`) before taking the canonical memory or its
 sidecars offline, because every primary dispatch then fails closed.
 
+The wake transport budget is 20000 bytes in both the read-only MCP server and
+the plugin, equal to the memo tool's `PART_CHARS`, which already pages wake
+output into parts of that size. Wake output grows while compressions (`memo
+nap`) are pending, because the prompt lists the block's source memories; keep
+the nap backlog at zero so the wake stays near its 96-line budget.
+
 The `claude-agent` provider (Claude Max) does not send OpenCode's `system`
 parts directly: its own `context` hook copies them into the Claude Code
 `claudeCodeInstructions` option, and that hook can run before this plugin. The
