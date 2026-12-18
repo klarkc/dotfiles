@@ -22,6 +22,10 @@ HERE=Path(__file__).resolve().parent
 MEMO=Path.home()/".local/state/optmem-prototype-2026-10-08/memo"
 MEMO_SHA256="3dc120d01be3115ef6267eab4103e7909fc830d6227b549f20991ba999ee9ffb"
 LOG_REC=320
+# SHA-256 of the approved 26-record historical prefix; must equal
+# production_operator.APPROVED_SHA. A plain constant, not a configuration
+# switch: only the disposable-HOME cutover rehearsal child rebinds it.
+APPROVED_BASELINE_SHA256="78eafd77c8c0c4eb67fcd1468bd758500c090b0d979cc0b4eccd2f6e34a2f565"
 MAX_ENTRY_BYTES=280
 RISK=re.compile(r"(?i)(password|private.key|access.token|bearer|authorization|secret|api.key|sk-[A-Za-z0-9]{10,})")
 AGENT_RISK=re.compile(r"(?i)\b(?:token|password|secret|bearer|authorization|private.key|api.key)\b")
@@ -75,7 +79,7 @@ def private_dir(path: Path) -> Path:
             raise ValueError("Unreadable production activation checkpoint") from exc
         if (activation.get("schema")!="OptMem-production-activation/v1"
             or activation.get("enabled") is not True
-            or activation.get("canonical_baseline_sha256")!="78eafd77c8c0c4eb67fcd1468bd758500c090b0d979cc0b4eccd2f6e34a2f565"):
+            or activation.get("canonical_baseline_sha256")!=APPROVED_BASELINE_SHA256):
             raise ValueError("Invalid production activation checkpoint")
         for directory in (prod_root,canonical,sidecar):
             if (not directory.is_dir() or directory.is_symlink()

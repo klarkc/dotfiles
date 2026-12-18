@@ -221,7 +221,11 @@ Production commands are private operator operations, not agent tools:
   rehearses 26+88 records, mixed-size core/daily/conversation categories,
   exact SQLite archive, shared-writer import, sealed snapshot, independent
   restored proof, and rollback under a disposable HOME. It never stops a real
-  service or touches the real canonical LOG.
+  service or touches the real canonical LOG. Without the approved October
+  stage or a live ZeroClaw store (a restored host), it generates a synthetic
+  26-record stage with its consent/QA/provenance evidence and a synthetic
+  88-row native store, and rebinds the approved digest constants only inside
+  its disposable-HOME child process.
 - production_operator.py prepare-stage prepares only the original approved
   26 records in a new paired private stage. No synthetic smoke record is
   admitted. Production activation requires an additional quiescent archive.
