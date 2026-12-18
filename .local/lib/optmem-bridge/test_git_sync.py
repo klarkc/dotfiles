@@ -60,6 +60,33 @@ class GitSSHConfigurationTests(unittest.TestCase):
             self.command()
 
 
+class ScopedTokenTests(unittest.TestCase):
+    """The systemd service has no GH_TOKEN; it reads the values-only override."""
+    def token(self, text):
+        with tempfile.TemporaryDirectory() as name:
+            home = Path(name)
+            home.chmod(0o700)
+            override = home / ".profile_override"
+            override.write_text(text)
+            override.chmod(0o600)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("GH_TOKEN", None)
+                return g.scoped_github_token(home)
+
+    def test_direct_quoted_and_aliased_values(self):
+        self.assertEqual(self.token("export GH_TOKEN=synthetic-a\n"), "synthetic-a")
+        self.assertEqual(self.token("export GH_TOKEN='synthetic-b'\n"), "synthetic-b")
+        self.assertEqual(self.token('SOURCE_TOKEN="synthetic-c"\nexport GH_TOKEN=$SOURCE_TOKEN\n'), "synthetic-c")
+        self.assertEqual(self.token("A=synthetic-d\nB=${A}\nexport GH_TOKEN=\"$B\"\n"), "synthetic-d")
+        self.assertEqual(self.token("GH_TOKEN=old\nGH_TOKEN=synthetic-e\n"), "synthetic-e")
+
+    def test_unresolvable_aliases_are_refused(self):
+        for text in ("export GH_TOKEN=$MISSING\n", "A=$B\nB=$A\nGH_TOKEN=$A\n",
+                     "GH_TOKEN=prefix$OTHER\n", "# GH_TOKEN=commented\n"):
+            with self.subTest(text=text), self.assertRaises(RuntimeError):
+                self.token(text)
+
+
 class GitMemoryTests(unittest.TestCase):
     def setUp(self):
         if not (TEST_PARENT/"ACTIVE.json").is_file():

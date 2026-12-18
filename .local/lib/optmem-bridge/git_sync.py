@@ -134,19 +134,33 @@ def scoped_github_token(home: Path) -> str:
     if os.environ.get("GH_TOKEN"):
         return os.environ["GH_TOKEN"]
     f = private_file(home / ".profile_override")
+    values = {}
     for line in f.read_text().splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:
-            terms = shlex.split(line, comments=True)
+            terms = shlex.split(line, comments=True, posix=False)
         except ValueError:
             continue
         if terms and terms[0] == "export":
             terms = terms[1:]
-        if len(terms) == 1 and terms[0].startswith("GH_TOKEN="):
-            token = terms[0].partition("=")[2]
-            if token and len(token) <= 1024:
-                return token
+        if len(terms) == 1 and "=" in terms[0]:
+            name, _, value = terms[0].partition("=")
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                values[name] = value
+    # The override holds values only, but a value may alias another variable
+    # ("GH_TOKEN=$OTHER"). Resolve such aliases within the file; never execute.
+    token, seen = values.get("GH_TOKEN", ""), {"GH_TOKEN"}
+    while (alias := re.fullmatch(r'"?\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"?', token)):
+        name = alias.group(1)
+        if name in seen:
+            raise RuntimeError("Circular GitHub token alias in private configuration")
+        seen.add(name)
+        token = values.get(name, "")
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in "'\"":
+        token = token[1:-1]
+    if token and len(token) <= 1024 and "$" not in token:
+        return token
     raise RuntimeError("No GitHub token available to verify private repository")
 
 
