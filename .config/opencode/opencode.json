@@ -237,11 +237,6 @@
 			"/nix/var/**": "allow",
 			"/nix/store/**": "allow"
 		},
-		"playwright_browser_evaluate": "deny",
-		"playwright_browser_run_code": "deny",
-		"playwright_browser_file_upload": "ask",
-		"playwright_browser_take_screenshot": "ask",
-		"playwright_browser_snapshot": "ask",
 		"atlassian_createConfluenceContent": "deny",
 		"atlassian_updateConfluenceContent": "deny",
 		"atlassian_executeWrite": "deny",
@@ -266,12 +261,6 @@
 			],
 			"enabled": true,
 			"timeout": 30000
-		},
-		"playwright": {
-			"type": "remote",
-			"url": "http://localhost:18927/mcp",
-			"enabled": false,
-			"timeout": 60000
 		}
 	},
 	"small_model": "claude-agent/opus",

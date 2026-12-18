@@ -308,7 +308,7 @@ class Contract(unittest.TestCase):
         c = json.loads(CONFIG.read_text())
         self.assertNotIn("desktop_local", c["mcp"])
         self.assertFalse(any(k.startswith("desktop_local_") for k in c["permission"]))
-        self.assertFalse(c["mcp"]["playwright"]["enabled"])
+        self.assertNotIn("playwright", c["mcp"])
         self.assertEqual(c["update"], "disable")
 
 

@@ -3,9 +3,8 @@
 This optional runtime uses [Firefox Bridge](https://github.com/raychao-oao/firefox-bridge)
 and [MCPorter](https://github.com/openclaw/mcporter). ChatGPT via an authorized
 remote shell and OpenCode via the local shell use exactly the same commands.
-Use this interface as the default browser workflow. The legacy Playwright
-integration is disabled by default; its opt-in service and permission rules
-are retained.
+Use this interface as the only browser workflow. The legacy Playwright MCP
+and isolated Brave integration has been removed.
 
 ## One-time operator activation
 

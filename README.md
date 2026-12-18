@@ -226,8 +226,8 @@ Use `BITBUCKET_READ_BACKEND=rovo` or `rest` to force a backend for diagnosis (de
 
 See [the shared Firefox execution protocol](.nix/README-firefox-bridge.md)
 for independent remote-shell and OpenCode sessions using the same existing
-Firefox profile. Operator activation is required. The legacy Brave/Playwright
-MCP is disabled by default; use independently scoped session handles.
+Firefox profile. Operator activation is required. This is the only browser
+integration; use independently scoped session handles.
 
 #### Supervised local desktop CLI (opt-in)
 

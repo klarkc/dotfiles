@@ -384,14 +384,14 @@ def selftest() -> None:
         fail("selftest accepted errored MCP tool evidence")
     fixture = {
         "mcp": {
-            "playwright": {"type": "remote", "enabled": True},
+            "unrelated_remote": {"type": "remote", "enabled": True},
             "atlassian": {"type": "remote", "enabled": True},
             "bitbucket_read": {"type": "local", "enabled": True},
         }
     }
     for mode in ("api-token", "full"):
         filtered = smoke_mcp_config(fixture, mode)
-        assert filtered["playwright"]["enabled"] is False
+        assert filtered["unrelated_remote"]["enabled"] is False
         assert filtered["bitbucket_read"]["enabled"] is True
         assert filtered["atlassian"]["enabled"] is (mode == "full")
     test_config = smoke_tool_output_config({"tool_output": {"max_lines": 300, "max_bytes": 16000}})
@@ -609,7 +609,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="bitbucket-agent-e2e-") as tmp:
         test_config = smoke_tool_output_config(config)
         # Rovo and Atlassian have separate checks; no unrelated MCP (such
-        # as Playwright) may influence this isolated Bitbucket proof.
+        # as a browser MCP) may influence this isolated Bitbucket proof.
         mcp = smoke_mcp_config(config, mode)
         mcp["bitbucket_read"] = {
             "type": "local",
