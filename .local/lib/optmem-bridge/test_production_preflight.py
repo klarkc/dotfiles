@@ -241,6 +241,12 @@ mcp_bundles = ["optmem"]
         overlay.write_text(json.dumps({'mcp':{'servers':{'optmem':{'type':'remote','url':'http://127.0.0.1:1'}}}}))
         self.assertFalse(p.gather(self.home)[0].opencode_mcp_bound_and_tested)
 
+    def test_tracked_overlay_is_strict_json_and_binds_optmem(self):
+        # The gate parses the overlay with json.loads: a JSONC comment there
+        # silently unbinds the OptMem MCP and blocks production.
+        tracked=Path(__file__).resolve().parents[3]/'.config/opencode/opencode.jsonc'
+        self.assertTrue(p._opencode_optmem_bound(json.loads(tracked.read_text())))
+
     def test_legacy_v1_receipt_and_v2_receipt_both_certify(self):
         data=json.loads(self.proof.read_text())
         for schema,extra in (('OptMem-production-acceptance/v1',{'zeroclaw_live_mcp_test':True}),
