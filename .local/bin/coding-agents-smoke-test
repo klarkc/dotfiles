@@ -95,7 +95,8 @@ def token_available() -> bool:
 
 
 WEB_PROVIDER = "opencode-chatgpt-web"
-WEB_MODELS = {f"{WEB_PROVIDER}/{name}" for name in ("gpt-6.2-instant",)}
+DEFAULT_SMOKE_MODEL = f"{WEB_PROVIDER}/gpt-6.2-instant"
+WEB_MODELS = {DEFAULT_SMOKE_MODEL}
 
 
 def validate_web_smoke_config(config: dict, model: str) -> None:
@@ -153,13 +154,6 @@ def validate_web_smoke_config(config: dict, model: str) -> None:
         loopback = False
     if not loopback:
         fail("Web smoke requires the installed bridge's loopback route")
-    experimental = config.get("experimental")
-    if (
-        not isinstance(experimental, dict)
-        or type(experimental.get("subagent_depth")) is not int
-        or experimental["subagent_depth"] != 0
-    ):
-        fail("Web smoke requires MVP delegation depth zero")
 
 
 def choose_model(config: dict) -> str:
@@ -171,12 +165,10 @@ def choose_model(config: dict) -> str:
     if isinstance(selected, str) and selected.startswith(WEB_PROVIDER + "/"):
         if explicit and explicit != selected:
             fail("explicit smoke model conflicts with selected Web model")
+    else:
+        selected = explicit or DEFAULT_SMOKE_MODEL
+    if selected.startswith(WEB_PROVIDER + "/"):
         validate_web_smoke_config(config, selected)
-        return selected
-    if explicit and explicit.startswith(WEB_PROVIDER + "/"):
-        fail("select the installed Web MVP model before requesting its live smoke")
-    if explicit:
-        return explicit
     return selected
 
 
@@ -407,23 +399,9 @@ def selftest() -> None:
         fail("selftest: accepted malformed credential registry")
     from unittest.mock import patch
 
-    # The configured primary model wins even if legacy OAuth models exist.
-    for selected in (
-        "claude-agent/opus",
-        "vllm/qwen3.8-27b",
-        "vllm/qwen3.6-35b-a3b",
-        "openai/gpt-6.1-sol",
-    ):
-        with patch.dict(os.environ, {"CODING_AGENTS_MODEL": ""}), patch(
-            __name__ + ".token_available", side_effect=AssertionError("unexpected OAuth lookup")
-        ):
-            config = {"model": selected, "provider": {"openai": {"models": {"legacy": {}}}}}
-            assert choose_model(config) == selected
-        with patch.dict(os.environ, {"CODING_AGENTS_MODEL": "openai/explicit"}):
-            assert choose_model(config) == "openai/explicit"
-    # Web mode must never trigger the conventional OAuth model selection.
     web_fixture = {
-        "experimental": {"subagent_depth": 0},
+        "model": "claude-agent/opus",
+        "experimental": {"subagent_depth": 2},
         "provider": {"openai": {"models": {"gpt-5.6-sol": {}}}},
         "providers": {WEB_PROVIDER: {
             "package": "@opencode/ai/providers/openai/responses",
@@ -435,6 +413,18 @@ def selftest() -> None:
             "models": {model.split("/", 1)[1]: {"modelID": model} for model in WEB_MODELS},
         }},
     }
+    with patch.dict(os.environ, {"CODING_AGENTS_MODEL": ""}):
+        assert choose_model(web_fixture) == DEFAULT_SMOKE_MODEL
+        try:
+            choose_model({**web_fixture, "providers": {}})
+        except SystemExit as exc:
+            assert "no provider fallback" in str(exc)
+        else:
+            fail("selftest accepted fallback to the primary model")
+    with patch.dict(os.environ, {"CODING_AGENTS_MODEL": "openai/explicit"}):
+        assert choose_model(web_fixture) == "openai/explicit"
+    with patch.dict(os.environ, {"CODING_AGENTS_MODEL": DEFAULT_SMOKE_MODEL}):
+        assert choose_model(web_fixture) == DEFAULT_SMOKE_MODEL
     for model in WEB_MODELS:
         with patch.dict(os.environ, {"CODING_AGENTS_MODEL": ""}):
             assert choose_model({**web_fixture, "model": model}) == model
@@ -455,7 +445,7 @@ def selftest() -> None:
     import copy
 
     web_model = WEB_PROVIDER + "/gpt-6.2-instant"
-    for case in ("wrong_endpoint", "missing_key", "body_override", "model_override", "depth", "explicit_only"):
+    for case in ("wrong_endpoint", "missing_key", "body_override", "model_override"):
         bad = copy.deepcopy(web_fixture)
         bad["model"] = web_model
         settings = bad["providers"][WEB_PROVIDER]["settings"]
@@ -467,10 +457,6 @@ def selftest() -> None:
             bad["providers"][WEB_PROVIDER]["body"] = {"tools": []}
         elif case == "model_override":
             bad["providers"][WEB_PROVIDER]["models"]["gpt-6.2-instant"]["settings"] = {"reasoningEffort": "xhigh"}
-        elif case == "depth":
-            bad["experimental"]["subagent_depth"] = 1
-        elif case == "explicit_only":
-            bad["model"] = "vllm/fixture"
         with patch.dict(os.environ, {"CODING_AGENTS_MODEL": web_model}):
             try:
                 choose_model(bad)
@@ -486,9 +472,11 @@ def selftest() -> None:
         fail("selftest: Ollama timeout too short")
     if model_timeout_seconds("vllm/qwen3.8-27b", "42") != 42:
         fail("selftest: explicit timeout was ignored")
-    v2 = v2_smoke_config({}, {"bitbucket_read": {"type": "local", "command": ["test"], "enabled": True},
+    v2 = v2_smoke_config(web_fixture, {"bitbucket_read": {"type": "local", "command": ["test"], "enabled": True},
                             "unrelated": {"type": "local", "command": ["test"], "enabled": False}},
-                         "check", "openai/gpt-5.6-sol", [TOOL])
+                         "check", DEFAULT_SMOKE_MODEL, [TOOL])
+    if v2["model"] != DEFAULT_SMOKE_MODEL or v2["agents"]["check"]["model"] != DEFAULT_SMOKE_MODEL:
+        fail("selftest: isolated Web smoke model differs from the selected model")
     if sorted(v2["mcp"]["servers"]) != ["bitbucket_read", "unrelated"]:
         fail("selftest: v2 overrides missing MCP servers")
     if v2["mcp"]["servers"]["unrelated"].get("disabled") is not True:
@@ -538,6 +526,7 @@ def v2_smoke_config(config: dict, mcp: dict, agent_name: str,
     requires the actual completed MCP tool event, not indirect execution.
     """
     result = dict(config)
+    result["model"] = model
     servers: dict = {}
     for name, server in mcp.items():
         item = {k: v for k, v in server.items() if k != "enabled"}

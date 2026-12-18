@@ -189,7 +189,7 @@ The repo ships three live smoke tests:
 
 - `atlassian-smoke-test`: Rovo MCP connectivity, Jira and Confluence resources, and available Atlassian tools.
 - `bitbucket-read-mcp-smoke-test`: real PR listing, metadata, diff and comments through the read-only MCP. The generic `api-token` pass tests Rovo; the `oauth` pass tests the independent Bitbucket REST fallback.
-- `coding-agents-smoke-test`: invokes **OpenCode only** and verifies a real Bitbucket PR MCP call (optional full mode also verifies Jira and Confluence). Codex is deliberately not probed. To override a slow default model, set `CODING_AGENTS_MODEL=openai/gpt-5.6-sol` if authenticated.
+- `coding-agents-smoke-test`: invokes **OpenCode only** and verifies a real Bitbucket PR MCP call (optional full mode also verifies Jira and Confluence). Codex is deliberately not probed. On this host branch, the smoke defaults to the headless GPT-6.2 Instant Web route, independently of the interactive OpenCode model. The Web route requires its private launcher and never falls back automatically. To explicitly run the smoke with an authenticated native model, set `CODING_AGENTS_MODEL=openai/gpt-5.6-sol`.
 
 #### Bitbucket PRs (read-only MCP)
 
