@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Show the headless OpenCode ChatGPT Web launcher browser on the current
+# desktop, e.g. to sign in again when the GPT Web Instant route is logged out.
+set -euo pipefail
+command -v jq >/dev/null || { echo "chatgpt-web-view: jq is required" >&2; exit 1; }
+[[ -n "${DISPLAY:-}" ]] || { echo "chatgpt-web-view: run it from a graphical session (DISPLAY unset)" >&2; exit 1; }
+base="$HOME/.local/state/opencode-harness-validation"
+for meta in $(ls -td "$base"/launcher-virtual-display.*/viewer.json 2>/dev/null); do
+  pid="$(jq -r .launcher_pid "$meta")"
+  [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || continue
+  exec "$(jq -r .viewer "$meta")" -passwd "$(jq -r .password_file "$meta")" "$(jq -r .socket "$meta")"
+done
+echo "chatgpt-web-view: no running ChatGPT Web launcher; check opencode-chatgpt-web-launcher.service" >&2
+exit 1

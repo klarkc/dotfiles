@@ -365,6 +365,12 @@ def selftest() -> None:
         return "\n".join(json.dumps(event) for event in events)
     if inspect_events(encode(tool, text)) != (42, True, [TOOL]):
         fail("selftest rejected real successful tool evidence")
+    ready = {"checks": [{"id": "proxy", "status": "ok"}, {"id": "browser-host", "status": "ok"}]}
+    blocked = {"checks": [{"id": "browser-host", "status": "error", "message": "Embedded launcher browser is unavailable"}]}
+    if (web_browser_problem(ready) is not None
+            or web_browser_problem(blocked) != "Embedded launcher browser is unavailable"
+            or web_browser_problem(None) is None or web_browser_problem({"checks": []}) is None):
+        fail("selftest misjudged the ChatGPT Web launcher browser check")
     if inspect_events(encode(text))[0] is not None:
         fail("selftest accepted hallucinated textual evidence")
     if session_ids(encode(text)) or session_ids("not JSON"):
@@ -559,6 +565,38 @@ def v2_smoke_config(config: dict, mcp: dict, agent_name: str,
     return result
 
 
+def web_browser_problem(report: object) -> str | None:
+    """The launcher browser check from `codex-chatgpt-web doctor --json`.
+
+    A logged-out session or a blocking dialog in the headless launcher browser
+    otherwise surfaces only as an opaque "model unavailable" failure.
+    """
+    checks = report.get("checks") if isinstance(report, dict) else None
+    if not isinstance(checks, list):
+        return "ChatGPT Web doctor report unreadable"
+    for check in checks:
+        if isinstance(check, dict) and check.get("id") == "browser-host":
+            if check.get("status") == "ok":
+                return None
+            return str(check.get("message") or "launcher browser unavailable")[:160]
+    return "ChatGPT Web doctor reported no launcher browser check"
+
+
+def web_browser_hint() -> str:
+    """Explain a failed Web run; never gate a run on it (doctor can time out)."""
+    try:
+        doctor = subprocess.run(["codex-chatgpt-web", "doctor", "--json"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=120, check=False)
+        report = json.loads(doctor.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        report = None
+    problem = web_browser_problem(report)
+    if not problem:
+        return ""
+    return ("; ChatGPT Web launcher browser not ready (" + problem + "): run chatgpt-web-view "
+            "from the desktop session, sign in if logged out, close any dialog")
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "api-token"
     if mode == "--selftest":
@@ -694,7 +732,8 @@ def main() -> None:
                 category = "provider rate limited"
             else:
                 category = "unclassified (private OpenCode log required)"
-            fail(f"OpenCode run returned status {run.returncode}; {category}")
+            hint = web_browser_hint() if model in WEB_MODELS else ""
+            fail(f"OpenCode run returned status {run.returncode}; {category}{hint}")
 
     pr_id, cited, tools = inspect_events(run.stdout, os.environ["BITBUCKET_WORKSPACE"], os.environ["BITBUCKET_REPOSITORY"])
     if not tools or pr_id is None:
