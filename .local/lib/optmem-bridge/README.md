@@ -245,17 +245,17 @@ Production commands are private operator operations, not agent tools:
 - production_snapshot.py seal --snapshot <new-private-snapshot-path> takes a
   coherent LOG+TREE+config+both SQLite sidecar backup with the live writer lock,
   then independently restores and verifies content, identities and requests.
-- test_zeroclaw_store_e2e.py --production and test_opencode_api_e2e.py
-  --production use actual released binaries, their real MCP protocol and a
-  local deterministic mock provider: both reuse one legitimate integration
-  fact, and the second harness produces no duplicate memory. No browser,
-  Enpass or external model API is needed by these acceptance tests.
+- test_zeroclaw_store_e2e.py --production and the OpenCode 1.x runner (retired
+  2026-12-18; see Git history) used actual released binaries, their real MCP
+  protocol and a local deterministic mock provider: both reused one legitimate
+  integration fact, and the second harness produced no duplicate memory. No
+  browser, Enpass or external model API was needed by these acceptance tests.
 - production_release.py verifies the real OpenCode proof file, its durable
   receipt, native reconciliation and the restorable snapshot before writing a
   `v2` canonical-acceptance.json; it refuses a running ZeroClaw daemon.
   production_preflight.py must report six READY checks, not merely accept a
-  manually written boolean receipt. The 1.x `test_opencode_api_e2e.py` runner
-  predates OpenCode 2.x; `test_opencode_v2_e2e.py` is the isolated 2.x proof.
+  manually written boolean receipt. `test_opencode_v2_e2e.py` is the isolated
+  OpenCode 2.x proof.
 
 The OpenCode MCP config lives in a narrow opencode.jsonc overlay, because the
 main opencode.json is independently managed and can be concurrently edited.
