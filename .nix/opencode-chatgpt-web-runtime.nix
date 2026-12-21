@@ -13,6 +13,12 @@
 # Recheck the upstream manifest, Bun ABI, strict model routes, locked Instant
 # picker evidence, identity plugin, private ingress contract, and isolated
 # tests before updating this package.
+# Upgrade source: only an OpenCode fork release (ristiisa or its parent
+# phishbacon/opencode-chatgpt-web). The launcher's "Update to v6.x" button and
+# the newer miuuyy/codex-chatgpt-web releases (6.1.19-6.2.2 as of 2026-12-21)
+# are the Codex-only original: they lack the native OpenCode passthrough and
+# identity plugin, so taking them breaks the GPT Web Instant route. Never use
+# that button; wait for a fork release rebased on the newer original.
 stdenv.mkDerivation {
   pname = "opencode-chatgpt-web-runtime";
   version = "6.1.18-rc3.oc.2";

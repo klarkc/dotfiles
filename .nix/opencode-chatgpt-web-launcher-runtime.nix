@@ -18,6 +18,8 @@ let
   # Recheck the exact source files, the Chromium sandbox guard and
   # all runtime/asar files before updating. No private configuration is
   # copied, installed or launched during this build.
+  # Upgrade only from an OpenCode fork release, never through the launcher's
+  # "Update" button (Codex-only original); see opencode-chatgpt-web-runtime.nix.
   # The FHS wrapper can hide host fonts and /etc/fonts on non-NixOS.
   # Supply a store-backed config instead of relying on the desktop's fonts.
   fontsConf = makeFontsConf {
