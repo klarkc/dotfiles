@@ -8,9 +8,9 @@ For public-repository changes, review the staged diff before committing and pref
 
 Keep findings and reports private and redacted. Never print, validate remotely, or commit discovered secret values. A scanner result is not proof of privacy compliance; manually review metadata, environment references, fixtures, and false positives. Suspected public credential exposure requires revocation/rotation advice; rewriting history, force-pushing, or deleting unrelated data requires explicit authorization.
 
-## Atlassian Confluence delegated write gate
+## Atlassian and Bitbucket write permissions
 
-Load the canonical `atlassian-write-human-guidance` skill for any requested Atlassian write, including BuildDoc documentation edits. OpenCode auto-discovers this skill from `~/.agents/skills/`. The official single `atlassian` MCP can advertise write tools without effective scope permission: a real Confluence read previously returned HTTP 403. Keep Confluence writes denied until actual reads succeed and admin, token, identity, and space permissions are confirmed. Then, after explicit test authorization and a tested dotfiles change, set only Confluence create/update tools to `ask` for the disposable-page smoke test; retain generic write and destructive tools at `deny`. Never lift the deny rules based on `opencode mcp list`, tool discovery, or an API token's name alone. Do not permit updates to official pages until the test page's persisted version has been verified. No REST, browser or secondary MCP fallback after access denial. Preserve full HTML, `snapshotToken`, explicit approval and re-read/version proof for every eventual authorized update. Keep ChatGPT connector authorization separate from OpenCode.
+MCP permissions follow one table, enforced by `.nix/tests/mcp-permission-policy-test.py`: reads and reversible writes (Jira issues, comments, transitions, Confluence create/update, PR comments and approvals) run without a prompt; operations that cannot be undone (PR merge or decline, the Atlassian `executeDestructive` tier) and the Atlassian `executeWrite` dispatcher, which mixes reversible and irreversible deferred tools, require `ask`. Change the table only together with that test. For any Atlassian write, load the `atlassian-write-human-guidance` skill. Never switch connector, identity, REST or browser to get around a refusal or a missing scope; report it instead. Keep ChatGPT connector authorization separate from OpenCode.
 
 ## Shared Firefox: independent browser executions
 
@@ -44,3 +44,36 @@ working artifacts under `~/.local/state/<topic>/` (directory mode `0700`,
 files `0600`), worktrees under `~/Sources/.worktrees/`, and runtime-only
 secrets under `$XDG_RUNTIME_DIR`. Use `/tmp` only for throwaway intermediates
 consumed within the same command, and say where durable outputs were written.
+
+## Agent workflow and handoffs
+
+OpenCode runs its native agents (Build, Plan and the General and Explore
+subagents) with their native prompts. Handoffs between agents are written in
+English and travel in the conversation or the subagent prompt, never in a
+repository file; private working notes follow the rule above. Give the
+executing agent one recommended option, not a menu of alternatives, and do
+not advance while questions that affect the outcome remain open: resolve them
+from evidence or ask the user.
+
+When reviewing, report findings first, ordered by severity, with file and line
+evidence. Prefer the smallest design that fits existing conventions. Verify the
+actual files and command output before accepting another agent's report; when
+a handoff conflicts with current evidence, trust the evidence.
+
+Never modify `git config user.name` or `git config user.email`, and never use
+the AI model as the Git author or committer.
+
+Generic, reusable skills live in `.agents/skills/<name>/SKILL.md`. To turn
+completed work into a skill, follow the `learn-from-work` skill.
+
+## Memory: OptMem or the tool's native memory
+
+OptMem is the global memory shared by every tool (OpenCode, ZeroClaw or any
+other harness); each tool may also keep its own native memory. Store in
+OptMem what any agent in any tool or project should know: the user's
+preferences and way of working, decisions and policies that span projects or
+tools, and durable facts about the user and the infrastructure. Keep in the
+tool's native memory what only matters there: a project's context and
+conventions, task and session state, tool-specific procedures and short-lived
+operational notes. Test: if another tool, in another project, would benefit
+from knowing it tomorrow, it belongs in OptMem. Never store secrets in either.

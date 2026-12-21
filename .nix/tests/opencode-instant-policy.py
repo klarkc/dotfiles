@@ -87,7 +87,7 @@ class InstantPolicyTest(unittest.TestCase):
         actual = json.loads(self.path.read_text())
         self.assertEqual(actual["model"], "claude-agent/opus")
         self.assertEqual(actual["small_model"], actual["model"])
-        for name in ("build", "plan", "design", "learn", "general", "explore", "scout", "summary", "title"):
+        for name in ("build", "plan", "general", "explore", "summary", "title"):
             self.assertEqual(actual["agent"][name]["model"], actual["model"])
             self.assertEqual(actual["agent"][name]["variant"], "medium")
         self.assertNotIn(DENY_VLLM, actual.get("policies", []))

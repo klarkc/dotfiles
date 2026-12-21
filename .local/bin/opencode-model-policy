@@ -39,16 +39,13 @@ WEB_VLLM_DENY = {"action": "provider.use", "resource": "vllm", "effect": "deny"}
 FULL_GPT_VARIANTS = {
     "build": "medium",
     "plan": "medium",
-    "design": "medium",
-    "learn": "medium",
     "general": "low",
     "explore": "none",
-    "scout": "none",
     "summary": "low",
     "title": "none",
 }
-PRIMARY_AGENTS = ("build", "plan", "design", "learn")
-LOCAL_SUBAGENTS = ("general", "explore", "scout")
+PRIMARY_AGENTS = ("build", "plan")
+LOCAL_SUBAGENTS = ("general", "explore")
 LOCAL_HELPERS = ("title", "summary")
 
 def atomic_write(path, contents, permissions):

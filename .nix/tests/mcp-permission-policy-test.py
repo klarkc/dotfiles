@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Offline regression for Atlassian Confluence scope and OpenCode write gates."""
+"""Compliance tests for the MCP permission table of OpenCode agents.
+
+The table below is the contract: reads and reversible writes run without a
+prompt; operations that cannot be undone, and the Atlassian `executeWrite`
+dispatcher (which mixes reversible and irreversible deferred tools), require
+an `ask`. Any configuration drift from this table fails.
+"""
 
 import importlib.machinery
 import importlib.util
@@ -20,29 +26,54 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 module = importlib.util.module_from_spec(spec)
 loader.exec_module(module)
 
-DENIED_TOOLS = {
-    "atlassian_createConfluenceContent",
-    "atlassian_updateConfluenceContent",
+# The permission table (OpenCode). Reads are never listed: they inherit allow.
+OPENCODE_ASK = {
+    # Deferred Atlassian tools: merges, declines, permission replacement and
+    # other irreversible operations share this dispatcher with reversible ones.
     "atlassian_executeWrite",
     "atlassian_executeDestructive",
 }
+OPENCODE_ALLOW = {
+    # Reversible primary writes: edits keep history; issues can be edited back.
+    "atlassian_createJiraIssue",
+    "atlassian_editJiraIssue",
+    "atlassian_transitionJiraIssue",
+    "atlassian_addOrEditJiraIssueComment",
+    "atlassian_addGraphContext",
+    "atlassian_createConfluenceContent",
+    "atlassian_updateConfluenceContent",
+}
+
+
+def effective(policy, tool):
+    """The rule OpenCode applies to a tool: exact key first, then wildcards."""
+    if tool in policy:
+        return policy[tool]
+    matches = [k for k in policy if k.endswith("*") and tool.startswith(k[:-1])]
+    return policy[max(matches, key=len)] if matches else "allow"
 
 
 def check_config(data):
     mcp = data["mcp"]
     assert "atlassian_token" not in mcp, "duplicate MCP integration"
-    atlas = mcp["atlassian"]
-    assert atlas == {
+    assert mcp["atlassian"] == {
         "type": "remote",
         "url": "https://mcp.atlassian.com/v2/mcp",
         "oauth": False,
         "headers": {"Authorization": "Basic {env:ATLASSIAN_MCP_BASIC_AUTH}"},
         "enabled": True,
     }, "unexpected auth integration or committed secret"
-    policy = data["permission"]
-    assert all(policy.get(k) == "deny" for k in DENIED_TOOLS), "write must remain denied while auth fails"
-    assert policy.get("atlassian_*") not in ("allow", "ask"), "broad grant bypasses gate"
-    assert policy.get("atlassian_getConfluenceContent") != "deny", "read probe must remain available"
+    scopes = [("global", data.get("permission") or {})]
+    scopes += [(name, agent.get("permission") or {}) for name, agent in (data.get("agent") or {}).items()]
+    for where, policy in scopes:
+        assert isinstance(policy, dict), f"{where}: permission must be an object"
+        for tool in OPENCODE_ASK:
+            rule = effective(policy, tool) if where == "global" else policy.get(tool)
+            assert rule in (("ask",) if where == "global" else (None, "ask", "deny")), f"{where}: {tool} must be ask"
+        for tool in OPENCODE_ALLOW:
+            rule = effective(policy, tool) if where == "global" else policy.get(tool, "allow")
+            assert rule == "allow" or (where != "global" and rule == "deny"), f"{where}: {tool} must not prompt"
+    assert effective(dict(scopes[0][1]), "atlassian_getConfluenceContent") == "allow", "reads must stay available"
 
 
 class MockMcp:
@@ -78,36 +109,47 @@ class MockMcp:
 
 
 class PolicyTests(unittest.TestCase):
-    def test_canonical_skill_and_selection(self):
-        text = SKILL.read_text()
-        self.assertTrue(text.startswith("---\nname: atlassian-write-human-guidance\n"))
-        self.assertIn("description: Use for requests to create, update", text)
-        for phrase in (
-            "OpenCode", "read:confluence:agent-interface",
-            "write:confluence:agent-interface", "write_confluence",
-            "Keep the generic `atlassian_executeWrite` and destructive",
-            "create -> read -> update -> read",
-            "snapshotToken", "explicit permission", "HTTP 403",
-            "atlassian_executeDestructive", "manual", "Connectors",
-            "getContentFormatGuide", "dryRun=true",
-        ):
-            self.assertIn(phrase, text)
+    def test_permission_table(self):
+        check_config(json.loads(CONFIG.read_text()))
 
-    def test_current_write_gate(self):
+    def test_drift_from_the_table_fails(self):
         data = json.loads(CONFIG.read_text())
-        check_config(data)
-        for target in DENIED_TOOLS:
+        for tool in OPENCODE_ASK:
+            for value in ("allow", None):
+                copy = json.loads(json.dumps(data))
+                if value is None:
+                    del copy["permission"][tool]
+                else:
+                    copy["permission"][tool] = value
+                with self.subTest(tool=tool, value=value), self.assertRaises(AssertionError):
+                    check_config(copy)
+        for tool in OPENCODE_ALLOW:
             copy = json.loads(json.dumps(data))
-            copy["permission"][target] = "ask"
-            with self.assertRaises(AssertionError):
+            copy["permission"][tool] = "ask"
+            with self.subTest(tool=tool), self.assertRaises(AssertionError):
                 check_config(copy)
-            del copy["permission"][target]
-            with self.assertRaises(AssertionError):
-                check_config(copy)
+        copy = json.loads(json.dumps(data))
+        copy["permission"]["atlassian_*"] = "deny"
+        with self.assertRaises(AssertionError):
+            check_config(copy)
+        copy = json.loads(json.dumps(data))
+        copy["agent"]["build"]["permission"] = {"atlassian_executeDestructive": "allow"}
+        with self.assertRaises(AssertionError):
+            check_config(copy)
         copy = json.loads(json.dumps(data))
         copy["mcp"]["atlassian_token"] = copy["mcp"]["atlassian"]
         with self.assertRaises(AssertionError):
             check_config(copy)
+
+    def test_skill_documents_the_table(self):
+        text = SKILL.read_text()
+        self.assertTrue(text.startswith("---\nname: atlassian-write-human-guidance\n"))
+        for phrase in (
+            "atlassian_executeWrite", "atlassian_executeDestructive", "ask",
+            "write:confluence:agent-interface", "snapshotToken", "HTTP 401/403",
+            "getContentFormatGuide", "manual",
+        ):
+            self.assertIn(phrase, text)
 
     def test_tools_list_never_grants_write_or_bypasses_403(self):
         client = MockMcp(read_authorized=False)

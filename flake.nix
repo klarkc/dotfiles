@@ -617,7 +617,7 @@
                 {
                   nativeBuildInputs = [ pkgs.python3 ];
                   src = ./.config/opencode/opencode.json;
-                  policyTest = ./.nix/tests/atlassian-confluence-policy-test.py;
+                  policyTest = ./.nix/tests/mcp-permission-policy-test.py;
                   policySkill = ./.agents/skills/atlassian-write-human-guidance/SKILL.md;
                   readProbe = ./.local/bin/atlassian-confluence-preflight;
                 }
@@ -752,10 +752,10 @@
                           if actual.get("model") != primary or actual.get("small_model") != subagent:
                               sys.exit(f"FAIL: model policy {mode}: unexpected primary/small model")
                           agents = actual.get("agent") or {}
-                          for name in ("build", "plan", "design", "learn"):
+                          for name in ("build", "plan"):
                               if agents.get(name, {}).get("model") != primary:
                                   sys.exit(f"FAIL: {mode}: primary agent {name} model differs")
-                          for name in ("general", "explore", "scout", "summary", "title"):
+                          for name in ("general", "explore", "summary", "title"):
                               if agents.get(name, {}).get("model") != subagent:
                                   sys.exit(f"FAIL: {mode}: subagent {name} model differs")
                           command[command.index(mode)] = "keep"
