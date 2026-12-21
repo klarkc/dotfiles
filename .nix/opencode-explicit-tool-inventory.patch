@@ -1,8 +1,8 @@
 diff --git a/packages/ai/src/protocols/open-responses.ts b/packages/ai/src/protocols/open-responses.ts
-index c2dc5369..9819449f 100644
+index 001972b1..86e147b7 100644
 --- a/packages/ai/src/protocols/open-responses.ts
 +++ b/packages/ai/src/protocols/open-responses.ts
-@@ -907,7 +907,10 @@ export const fromRequestWithAdapter = Effect.fn("OpenResponses.fromRequestWithAd
+@@ -941,7 +941,10 @@ export const fromRequestWithAdapter = Effect.fn("OpenResponses.fromRequestWithAd
    return {
      ...(yield* lowerConversation(updates.request, adapter)),
      ...lowerGeneration(request, { ...options, reasoningEffort: updates.effort }),
@@ -11,30 +11,47 @@ index c2dc5369..9819449f 100644
 +      definitions.length === 0 && !options.explicitToolInventory
 +        ? undefined
 +        : yield* lowerTools(definitions, adapter, custom),
-     tool_choice:
-       allowedToolChoice(options, custom) ??
-       (request.toolChoice ? lowerToolChoice(request.toolChoice, custom) : undefined),
+     tool_choice: lowerChoice(request, options, custom),
+   }
+ })
 diff --git a/packages/ai/src/protocols/openai-responses.ts b/packages/ai/src/protocols/openai-responses.ts
-index ee456f0d..f734f760 100644
+index 9e43b6a7..7cf618cf 100644
 --- a/packages/ai/src/protocols/openai-responses.ts
 +++ b/packages/ai/src/protocols/openai-responses.ts
-@@ -333,7 +333,10 @@ const fromRequest = Effect.fn("OpenAIResponses.fromRequest")(function* (request:
-         }
+@@ -7,7 +7,7 @@ import { HttpTransport } from "../route/transport/http.js"
+ import type { AIError, LLMRequest, ToolChanges, ToolDefinition, ToolEntry } from "../schema/index.js"
+ import { requestTTL } from "../cache-policy.js"
+ import { resolveEffortUpdates } from "../effort-updates.js"
+-import { toolUpdateKinds, type ToolUpdateEncoding } from "../tool-updates.js"
++import { addsTools, toolUpdateKinds, type ToolUpdateEncoding } from "../tool-updates.js"
+ import { OpenResponses } from "./open-responses.js"
+ import { OpenResponsesOptions } from "./utils/open-responses-options.js"
+ import { JsonObject, lenient, optionalNull, ProviderShared } from "./shared.js"
+@@ -355,6 +355,10 @@ const fromRequest = Effect.fn("OpenAIResponses.fromRequest")(function* (
+   })
+   const custom = OpenAIFreeform.tools(request)
+   const layout = yield* lowerToolLayout(request, custom)
++  // Do not confuse in-place declarations or historical tool additions with an empty inventory.
++  const tools =
++    layout.tools ??
++    (options.explicitToolInventory && request.tools.length === 0 && !addsTools(request) ? [] : undefined)
+   const conversation = yield* OpenResponses.lowerConversation(updates.request, {
+     ...adapter,
+     lowerToolChanges: toolChangeLowering(layout.head.length > 0, custom),
+@@ -380,7 +384,7 @@ const fromRequest = Effect.fn("OpenAIResponses.fromRequest")(function* (
        : {}),
      context_management: management?.map((edit) => ({ type: edit.type, compact_threshold: edit.compactThreshold })),
--    tools: layout.tools,
-+    // Do not confuse in-place declarations or historical tool additions with an empty inventory.
-+    tools:
-+      layout.tools ??
-+      (options.explicitToolInventory && request.tools.length === 0 && !addsTools(request) ? [] : undefined),
-     tool_choice:
-       request.tools.length === 0 && !addsTools(request)
-         ? undefined
+     // Persistent reasoning requires OpenAI's hosted clock.
+-    tools: persistent ? [...(layout.tools ?? []), { type: "clock" as const }] : layout.tools,
++    tools: persistent ? [...(tools ?? []), { type: "clock" as const }] : tools,
+     tool_choice: OpenResponses.lowerChoice(request, options, custom, (choice) =>
+       lowerToolChoice(choice, request.tools, custom),
+     ),
 diff --git a/packages/ai/src/protocols/utils/open-responses-options.ts b/packages/ai/src/protocols/utils/open-responses-options.ts
-index 8973e445..ef80bfbc 100644
+index 2ae830d3..e06b832d 100644
 --- a/packages/ai/src/protocols/utils/open-responses-options.ts
 +++ b/packages/ai/src/protocols/utils/open-responses-options.ts
-@@ -56,6 +56,8 @@ export const Options = Schema.Struct({
+@@ -55,6 +55,8 @@ export const Options = Schema.Struct({
    serviceTier: lenient(ServiceTierSchema),
    truncation: lenient(TruncationSchema),
    allowedTools: lenient(AllowedTools),
@@ -44,32 +61,32 @@ index 8973e445..ef80bfbc 100644
    parallelToolCalls: lenient(Schema.Boolean),
  })
 diff --git a/packages/ai/test/provider/openai-compatible-responses.test.ts b/packages/ai/test/provider/openai-compatible-responses.test.ts
-index 14f89d00..a4d4ae3f 100644
+index 4cebc5bc..7ba394df 100644
 --- a/packages/ai/test/provider/openai-compatible-responses.test.ts
 +++ b/packages/ai/test/provider/openai-compatible-responses.test.ts
-@@ -58,6 +58,30 @@ describe("Open Responses-compatible route", () => {
+@@ -50,6 +50,30 @@ describe("Open Responses-compatible route", () => {
      }),
    )
-
+ 
 +  it.effect("preserves an explicitly requested tool inventory without inventing or removing tools", () =>
 +    Effect.gen(function* () {
-+      const model = configure({
++      const model = openaiCompatible({
 +        apiKey: "test-key",
 +        baseURL: "https://responses.example.test/v1",
 +        provider: "example",
-+        providerOptions: { explicitToolInventory: true },
-+      }).model("example-model")
++        explicitToolInventory: true,
++      }).model("example-model", { api: "responses" })
 +      const empty = yield* compileRequest(ai.request({ model, prompt: "Hello.", tools: [] }))
 +      expect(empty.body.tools).toEqual([])
 +      const tool = ToolDefinition.make({ name: "lookup", description: "Lookup data", inputSchema: { type: "object" } })
 +      const nonempty = yield* compileRequest(ai.request({ model, prompt: "Hello.", tools: [tool] }))
 +      const ordinaryWithTool = yield* compileRequest(ai.request({
-+        model, prompt: "Hello.", tools: [tool], providerOptions: { explicitToolInventory: false },
++        model, prompt: "Hello.", tools: [tool], native: { explicitToolInventory: false },
 +      }))
 +      expect(nonempty.body.tools).toEqual(ordinaryWithTool.body.tools)
 +      expect(nonempty.body.tools).toHaveLength(1)
 +      const ordinary = yield* compileRequest(ai.request({
-+        model, prompt: "Hello.", providerOptions: { explicitToolInventory: false },
++        model, prompt: "Hello.", native: { explicitToolInventory: false },
 +      }))
 +      expect(ordinary.body.tools).toBeUndefined()
 +    }),
@@ -77,15 +94,15 @@ index 14f89d00..a4d4ae3f 100644
 +
    it.effect("allows callers to override stateless encrypted reasoning defaults", () =>
      Effect.gen(function* () {
-       const model = configure({
+       const model = openaiCompatible({
 diff --git a/packages/ai/test/provider/openai-responses.test.ts b/packages/ai/test/provider/openai-responses.test.ts
-index c29e5012..8c91b096 100644
+index 3e906b1b..112b965e 100644
 --- a/packages/ai/test/provider/openai-responses.test.ts
 +++ b/packages/ai/test/provider/openai-responses.test.ts
-@@ -141,6 +141,27 @@ describe("OpenAI Responses route", () => {
+@@ -144,6 +144,27 @@ describe("OpenAI Responses route", () => {
      }),
    )
-
+ 
 +  it.effect("keeps the actual tool inventory explicit only when requested", () =>
 +    Effect.gen(function* () {
 +      const configured = OpenAI.model("example-model", {
@@ -101,7 +118,7 @@ index c29e5012..8c91b096 100644
 +      expect(nonempty.body.tools).toEqual(ordinary.body.tools)
 +      expect(nonempty.body.tools).toHaveLength(1)
 +      const disabled = yield* compileRequest(ai.request({
-+        model: configured, prompt: "Hello.", providerOptions: { explicitToolInventory: false },
++        model: configured, prompt: "Hello.", native: { explicitToolInventory: false },
 +      }))
 +      expect(disabled.body.tools).toBeUndefined()
 +    }),

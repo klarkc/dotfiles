@@ -5,7 +5,14 @@
     # build, the inventory/catalog readiness patches, provider/permission compatibility,
     # version contract and wrapped profile/dev-shell smoke must move together.
     # Includes the upstream MCP first-request registration fix (#60490).
-    opencode-upstream.url = "github:anomalyco/opencode/v2.4.4";
+    # Since v2.6.6 (#71261) the explicit-tool-inventory patch hooks the
+    # `tools` lowering in openai-responses.ts and OpenResponses.fromRequestWithAdapter;
+    # re-check both, and the patch's two provider tests, on every bump.
+    # The run catalog-readiness patch relies on the plugin inventory being
+    # published after the whole activation batch and on MCP "pending" status
+    # (core/src/plugin.ts, core/src/mcp/lifecycle.ts); re-check both, plus
+    # MCP STARTUP_GRACE_MS, and run cli/test/run/process.test.ts on every bump.
+    opencode-upstream.url = "github:anomalyco/opencode/v2.6.6";
     # Use the upstream release's exact Nixpkgs toolchain (Bun 1.4.4).
     opencode-native-nixpkgs.url = "github:NixOS/nixpkgs/e21fec321d73511849707a7585e4ea155ee4bf40";
     opencode-upstream.inputs.nixpkgs.follows = "opencode-native-nixpkgs";
@@ -203,12 +210,12 @@
           opencodeUpstream = inputs.opencode-upstream.packages.${system}.opencode;
           opencodeNative =
             (opencodeUpstream.override {
-              # Bump note: v2.4.4 changes bun.lock after the upstream hashes
-              # update (b0cda201). Recompute with upstream node_modules_updater
-              # and the upstream nixpkgs/Bun pin when upgrading; do not reuse
+              # Bump note: v2.6.6 matches upstream nix/hashes.json nodeModules
+              # (x86_64-linux; v2.4.4 needed a local recompute). Recompute with a fake
+              # hash and the upstream nixpkgs/Bun pin when upgrading; do not reuse
               # this hash for a different source or architecture.
               node_modules = opencodeUpstream.node_modules.override {
-                hash = "sha256-9UT1bxXzWyavSQuQed8P7jBGd21qIPQYIA7fnn2K2jI=";
+                hash = "sha256-sEpEq1jjM71fbwWG5+zAj7if8V97k7hrPAZiTOAGBcA=";
               };
             }).overrideAttrs
               (old: {
@@ -216,6 +223,10 @@
                   ./.nix/opencode-explicit-tool-inventory.patch
                   ./.nix/opencode-run-catalog-readiness.patch
                   ./.nix/opencode-local-provider-policy.patch
+                  # Bump note: upstream PR #69553 commit 51616d5c only (lets
+                  # `opencode acp` reuse the background service instead of a
+                  # private server per client); drop once #69553 is merged.
+                  ./.nix/opencode-acp-background-service.patch
                 ];
                 # Bump note: the native discovery regression exercises the
                 # pinned Effect policy/refresh implementation, with loopback
@@ -434,7 +445,7 @@
               export XDG_DATA_HOME="$TMPDIR/opencode-data"
               export XDG_CONFIG_HOME="$TMPDIR/opencode-config"
               actual="$(${opencodePackage}/bin/opencode --version)"
-              if [ "$actual" != "opencode v2.4.4+5b84793" ]; then
+              if [ "$actual" != "opencode v2.6.6+bd15a6c" ]; then
                 echo "Unexpected pinned OpenCode version: $actual" >&2
                 exit 1
               fi

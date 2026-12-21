@@ -1,28 +1,41 @@
+diff --git a/packages/cli/src/run/run.ts b/packages/cli/src/run/run.ts
+index b36335fa..76387906 100644
 --- a/packages/cli/src/run/run.ts
 +++ b/packages/cli/src/run/run.ts
-@@ -1,3 +1,4 @@
-+import { Effect } from "effect"
- import { Service, type Endpoint } from "@opencode/client/effect/service"
- import { OpenCode, type SessionMessageAssistantTool } from "@opencode/client/promise"
- import { FSUtil } from "@opencode/util/fs-util"
-@@ -7,6 +8,7 @@
- import path from "node:path"
- import { readStdin, readStdinIfReady } from "../util/io"
- import { ServerConnection } from "../services/server-connection"
-+import { waitForPlugins } from "../services/plugin-startup"
- import { createWorktreeLocation, parseSessionTargetModel, resolveSessionTarget } from "../session-target"
- import { toolInlineInfo } from "@opencode/tui/mini/tool"
- import { runNonInteractivePrompt } from "./noninteractive"
-@@ -106,7 +108,22 @@
+@@ -77,6 +77,9 @@ async function run(input: RunCommandInput, signal: AbortSignal) {
+   return execute(input, { directory, message, files }, input.server.endpoint, signal)
+ }
+ 
++// Bounds the wait for a cold Location's plugins and MCP servers before a run's first step.
++const RUN_READINESS_MS = 60_000
++
+ async function execute(input: RunCommandInput, prepared: Prepared, endpoint: Endpoint, signal: AbortSignal) {
+   const client = OpenCode.make({
+     baseUrl: endpoint.url,
+@@ -106,7 +109,36 @@ async function execute(input: RunCommandInput, prepared: Prepared, endpoint: End
        : undefined,
      agent: input.agent,
      environment: input.server.service ? Env.session() : undefined,
 +    signal,
      prepare: async (next) => {
-+      // Like the models and auth list commands, activate the Location's
-+      // provider plugins before using its model catalog. Never enable an
-+      // excluded model or substitute another provider.
-+      await Effect.runPromise(waitForPlugins(next.client, next.location.directory), { signal })
++      // Activate the Location's provider plugins before using its model
++      // catalog, and let its configured MCP servers settle before the first
++      // step. Never enable an excluded model or substitute another provider.
++      // A cold Location under load can take longer than the 5 s the catalog
++      // commands give it, and a step waits only 2 s for a starting MCP server
++      // before dispatching without its tools. The plugin inventory is
++      // published after the whole activation batch, config providers
++      // included; each pending MCP server settles within its own timeout.
++      const location = { location: { directory: next.location.directory } }
++      const deadline = Date.now() + RUN_READINESS_MS
++      const until = async (ready: () => Promise<boolean>) => {
++        while (!signal.aborted && Date.now() < deadline && !(await ready()))
++          await new Promise((resolve) => setTimeout(resolve, 50))
++      }
++      await until(async () => (await next.client.plugin.list(location, { signal })).data.length > 0)
++      await until(async () =>
++        (await next.client.mcp.list(location, { signal })).data.every((server) => server.status.status !== "pending"),
++      )
 +      if (next.model) {
 +        const { data } = await next.client.model.list(
 +          { location: { directory: next.location.directory } },
@@ -36,18 +49,20 @@
        if (explicit?.variant && !next.model)
          throw new RunTargetError("Cannot select a variant before selecting a model", next.session?.id)
        return { model: next.model, agent: next.agent }
+diff --git a/packages/cli/test/run/process.test.ts b/packages/cli/test/run/process.test.ts
+index 2b9b3372..9e53bce8 100644
 --- a/packages/cli/test/run/process.test.ts
 +++ b/packages/cli/test/run/process.test.ts
-@@ -10,7 +10,7 @@
+@@ -10,7 +10,7 @@ const cli = path.join(import.meta.dir, "../..")
  const opencode = [process.execPath, `--config=${path.join(cli, "bunfig.toml")}`, "run", path.join(cli, "src/index.ts")]
-
+ 
  // A server that admits the prompt and then keeps the Session running until interrupted.
 -async function serve(directory: string) {
 +async function serve(directory: string, models: { providerID: string; id: string }[] = []) {
    const requests: { method: string; path: string; body?: unknown }[] = []
    const prompted = Promise.withResolvers<void>()
    const interrupted = Promise.withResolvers<void>()
-@@ -26,6 +26,13 @@
+@@ -26,6 +26,17 @@ async function serve(directory: string) {
        if (url.pathname === "/api/info")
          return Response.json({ version: "test", pid: 0, urls: [], paths: { tmp: directory } })
        if (request.method === "GET" && url.pathname === "/api/location") return Response.json(location)
@@ -56,17 +71,21 @@
 +        return Response.json({ data: reads === 1 ? [] : [{ id: "fixture", source: { type: "builtin" }, state: { status: "active" }, features: { server: true } }] })
 +      }
 +      if (url.pathname === "/api/model") return Response.json({ data: models })
++      if (url.pathname === "/api/mcp") {
++        const reads = requests.filter((item) => item.path === "/api/mcp").length
++        return Response.json({ data: [{ name: "fixture", status: { status: reads === 1 ? "pending" : "connected" } }] })
++      }
 +      if (request.method === "POST" && url.pathname === "/api/session/ses_1/model")
 +        return new Response(null, { status: 204 })
        if (request.method === "POST" && url.pathname === "/api/session")
          return Response.json({
            data: {
-@@ -254,3 +261,39 @@
+@@ -254,3 +265,41 @@ posix(
    },
    30_000,
  )
 +
-+test("run waits for the native catalog before admitting a selected model", async () => {
++test("run waits for the native catalog and MCP startup before admitting a selected model", async () => {
 +  await using directory = await tmpdir()
 +  const fake = await serve(directory.path, [{ providerID: "fixture", id: "model" }])
 +  const child = spawnRun(fake.server.url.toString(), directory.path, ["-m", "fixture/model", "hello"], "ignore")
@@ -77,7 +96,9 @@
 +    ])
 +    const paths = fake.requests.map((request) => request.path)
 +    expect(paths.filter((path) => path === "/api/plugin").length).toBeGreaterThanOrEqual(2)
-+    expect(paths.indexOf("/api/model")).toBeGreaterThan(paths.lastIndexOf("/api/plugin"))
++    expect(paths.filter((path) => path === "/api/mcp").length).toBeGreaterThanOrEqual(2)
++    expect(paths.indexOf("/api/mcp")).toBeGreaterThan(paths.lastIndexOf("/api/plugin"))
++    expect(paths.indexOf("/api/model")).toBeGreaterThan(paths.lastIndexOf("/api/mcp"))
 +    expect(paths.indexOf("/api/session")).toBeGreaterThan(paths.indexOf("/api/model"))
 +  } finally {
 +    child.kill("SIGKILL")

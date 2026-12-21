@@ -174,7 +174,7 @@
        ),
 --- a/packages/core/test/plugin/provider-vllm.test.ts
 +++ b/packages/core/test/plugin/provider-vllm.test.ts
-@@ -36,6 +36,112 @@
+@@ -36,6 +36,115 @@
  })
 
  describe("VLLMPlugin", () => {
@@ -220,6 +220,9 @@
 +          yield* config.setEntries([deny, endpoint])
 +          yield* bus.publish(Event.Updated, {})
 +          yield* eventually(modelState.get(providerID, modelID), (model) => model === undefined)
++          // A request permitted just before the denial may still be in flight; the
++          // in-process server records it only when this fiber yields.
++          yield* Effect.promise(() => Bun.sleep(100))
 +          const count = requests.length
 +          yield* Effect.promise(() => Bun.sleep(100))
 +          expect(requests).toHaveLength(count)
@@ -287,7 +290,7 @@
    it.live("waits for readiness and discovers official vLLM model metadata", () =>
      Effect.acquireUseRelease(
        Effect.sync(() => {
-@@ -380,3 +486,10 @@
+@@ -380,3 +489,10 @@
      info: decode({ providers: { vllm: { settings } } }),
    })
  }

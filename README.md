@@ -349,10 +349,19 @@ single-session MVP is complete.
 
 The `codex` executable remains in the Nix profile **only** to perform or renew ChatGPT web OAuth login. It is not configured as a separate coding agent, MCP client, reviewer, or smoke-test target. The tracked `.codex/config.toml` and Codex-specific Atlassian MCP have been retired. Preserve the private runtime `~/.codex/auth.json`: it is still consumed by OpenCode's OAuth import wrapper.
 
-The Nix profile pins **OpenCode 2.4.4** from upstream source, using the
+The Nix profile pins **OpenCode 2.6.6** from upstream source, using the
 release's locked toolchain, a local opt-in explicit-tool-inventory patch, and
 a CLI catalog-readiness patch that checks the selected model without enabling
-an excluded model or changing providers.
+an excluded model or changing providers. Before that check, `opencode run`
+waits (bounded to 60 s) for plugin activation and for configured MCP servers to
+leave `pending`. Upstream waits only 5 s for plugins and 2 s for MCP, so a
+loaded host otherwise loses the race ("Model unavailable", or a first step
+without MCP tools). A backport of upstream PR #69553 (commit 51616d5c) makes
+`opencode acp` reuse the running background service, or start it once, instead
+of spawning a private server per editor client that contends on the same
+database; `opencode acp --standalone` keeps the private server. It refuses a
+background service of another version, so restart that service after an
+OpenCode upgrade. It is dropped once that PR is merged upstream.
 The development shell uses that same wrapped binary so full commit hooks test
 the release they will install. These patches do not change the default provider,
 permissions or authentication. Native background subagents are asynchronous;
