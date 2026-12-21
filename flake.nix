@@ -597,6 +597,17 @@
                   python3 "$agentProbe" --selftest
                   touch $out
                 '';
+            # Offline contract of the stale-service-credential smoke.
+            opencode-service-env-smoke-contract =
+              pkgs.runCommand "opencode-service-env-smoke-contract"
+                {
+                  nativeBuildInputs = [ pkgs.python3 ];
+                  probe = ./.local/bin/opencode-service-env-smoke-test;
+                }
+                ''
+                  python3 "$probe" --selftest
+                  touch $out
+                '';
             # Pure contract for the single Atlassian token-authenticated MCP:
             # credentials are generated from local profile values at runtime;
             # tracked config may contain only the exact env reference, never

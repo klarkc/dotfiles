@@ -186,10 +186,11 @@ The CI workflow at `.github/workflows/test.yml` invokes `SMOKE_TESTS_ENABLED=fal
 
 Smoke tests follow the repo convention `.local/bin/*-smoke-test`. They are out-of-band: they need network access and user secrets, must never be added to `nix flake check`, and must never print tokens, Authorization headers, or generated Basic base64 strings.
 
-The repo ships three live smoke tests:
+The repo ships these live smoke tests:
 
 - `atlassian-smoke-test`: Rovo MCP connectivity, `getAccessibleAtlassianResources` for the expected site, and available Atlassian tools. It fails if the MCP exposes any Bitbucket tool: the Atlassian token deliberately carries no Bitbucket scopes.
 - `bitbucket-read-mcp-smoke-test`: real PR listing, metadata, diff and comments through the read-only MCP. The generic `api-token` pass tests the default `auto` selection (Rovo first, then REST); the `oauth` pass tests the independent Bitbucket REST fallback.
+- `opencode-service-env-smoke-test`: fails when a running `opencode serve --service` holds a different value (compared by SHA-256 only) than a fresh `~/.profile` for any `{env:NAME}` the OpenCode config references, for example a stale `ATLASSIAN_MCP_BASIC_AUTH` after a token rotation, which makes every Atlassian MCP call return HTTP 401. Fix it with `opencode service restart` from a fresh login shell.
 - `coding-agents-smoke-test`: invokes **OpenCode only** and verifies a real Bitbucket PR MCP call (optional full mode also verifies Jira and Confluence). Codex is deliberately not probed. On this host branch, the smoke defaults to the headless GPT-6.2 Instant Web route, independently of the interactive OpenCode model. The Web route requires its private launcher and never falls back automatically. To explicitly run the smoke with an authenticated native model, set `CODING_AGENTS_MODEL=openai/gpt-5.6-sol`. Every OpenCode call in the smoke runs `--standalone` with a per-run private `XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`, so it never opens, migrates or logs into the real OpenCode data (a newer pinned release would otherwise migrate the operator's database). Only the stored provider credential rows are copied, read-only, into the private database; the offline selftest rejects any environment that reaches the real `opencode` data directories.
 
 #### Bitbucket PRs (read-only MCP)
