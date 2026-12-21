@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Live Bitbucket MCP smoke test: Rovo in api-token mode, REST in oauth mode.
+"""Live Bitbucket MCP smoke test: default backend in api-token mode, REST in oauth mode.
+
+The Atlassian Rovo token deliberately carries no Bitbucket scopes, so the
+api-token pass exercises the production `auto` selection (Rovo first, then
+the REST fallback) instead of requiring Rovo to serve Bitbucket.
 
 The generic Makefile tests each *-smoke-test twice. In this script the second
 mode validates the independent REST fallback; it is not an OAuth flow.
@@ -204,7 +208,7 @@ def selftest():
             pass
         else:
             raise AssertionError("invalid reference accepted")
-    for backend in ("rovo", "rest"):
+    for backend in ("auto", "rovo", "rest"):
         scenario(backend, None)
         scenario(backend, 7)
         scenario(backend, 7, empty_open=True)
@@ -218,9 +222,9 @@ def main():
     if mode == "--selftest":
         selftest()
         return
-    backend = {"api-token": "rovo", "oauth": "rest", "rovo": "rovo", "rest": "rest"}.get(mode)
+    backend = {"api-token": "auto", "oauth": "rest", "auto": "auto", "rovo": "rovo", "rest": "rest"}.get(mode)
     if backend is None:
-        fail("choose api-token/rovo (Rovo MCP) or oauth/rest (REST fallback)")
+        fail("choose api-token/auto (default selection), rovo (Rovo MCP) or oauth/rest (REST fallback)")
     load_private_config()
     for name in ("BITBUCKET_WORKSPACE", "BITBUCKET_REPOSITORY"):
         if not os.environ.get(name):

@@ -39,12 +39,13 @@
 #   3  Initialization handshake failed.
 #   4  tools/list call failed or returned unexpected payload.
 #   5  Accessible resources call failed (or did not return the expected
-#      Atlassian site URL / Bitbucket tools).
+#      Atlassian site URL).
 #
 # Acceptance for api-token mode:
 #   - initialize returns 200 with an Mcp-Session-Id
-#   - tools/list returns 200 with at least getAccessibleAtlassianResources
-#     and bitbucketPullRequest present (other tools may or may not be
+#   - tools/list returns 200 with getAccessibleAtlassianResources present
+#     and NO Bitbucket tool: the token must not carry Bitbucket scopes,
+#     which have their own read-only MCP (other tools may or may not be
 #     present depending on token scopes)
 #   - getAccessibleAtlassianResources returns 200 with parseable JSON,
 #     no top-level JSON-RPC error, no embedded "MCP error" content text,
@@ -239,10 +240,10 @@ mode_api_token() {
   fi
 
   # Validate the tools/list payload: parse JSON, surface JSON-RPC
-  # errors, then verify that the required tools are present. We
-  # require at least one resource-discovery tool and the Bitbucket PR
-  # tool; everything else (Jira, Confluence, Teamwork Graph) is
-  # permitted but not required for the api-token smoke test.
+  # errors, then verify that the resource-discovery tool is present and
+  # that no Bitbucket tool is exposed (Bitbucket scopes are deliberately
+  # absent from this token). Everything else (Jira, Confluence,
+  # Teamwork Graph) is permitted but not required for this smoke test.
   local tools_validation
   tools_validation="$(
     python3 - "$tools_json" <<'PY'
@@ -258,12 +259,16 @@ tools = result.get("tools") or []
 names = [t.get("name") for t in tools if isinstance(t, dict) and t.get("name")]
 required = [
     "getAccessibleAtlassianResources",
-    "bitbucketPullRequest",
 ]
 missing = [n for n in required if n not in names]
 if missing:
     print("missing_tools")
     print("missing_required_tools=true")
+    sys.exit(0)
+forbidden = [n for n in names if "bitbucket" in n.lower()]
+if forbidden:
+    print("forbidden_tools")
+    print("bitbucket_tool_count=" + str(len(forbidden)))
     sys.exit(0)
 print("ok")
 print(f"tool_count={len(names)}")
@@ -280,10 +285,13 @@ PY
   if [ "$tools_status_line" = "missing_tools" ]; then
     fail "tools/list missing required tools" 4
   fi
+  if [ "$tools_status_line" = "forbidden_tools" ]; then
+    fail "tools/list exposes Bitbucket tools; the Atlassian token must not carry Bitbucket scopes" 4
+  fi
 
   local count
   count="$(printf '%s\n' "$tools_validation" | sed -n 's/^tool_count=//p' | head -1)"
-  log "tools_list http_status=200 tool_count=$count"
+  log "tools_list http_status=200 tool_count=$count bitbucket_tools=0"
 
   local resources_payload='{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"getAccessibleAtlassianResources","arguments":{}}}'
   local resources_result resources_status resources_body resources_headers

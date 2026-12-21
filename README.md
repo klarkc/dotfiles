@@ -188,15 +188,15 @@ Smoke tests follow the repo convention `.local/bin/*-smoke-test`. They are out-o
 
 The repo ships three live smoke tests:
 
-- `atlassian-smoke-test`: Rovo MCP connectivity, Jira and Confluence resources, and available Atlassian tools.
-- `bitbucket-read-mcp-smoke-test`: real PR listing, metadata, diff and comments through the read-only MCP. The generic `api-token` pass tests Rovo; the `oauth` pass tests the independent Bitbucket REST fallback.
-- `coding-agents-smoke-test`: invokes **OpenCode only** and verifies a real Bitbucket PR MCP call (optional full mode also verifies Jira and Confluence). Codex is deliberately not probed. On this host branch, the smoke defaults to the headless GPT-6.2 Instant Web route, independently of the interactive OpenCode model. The Web route requires its private launcher and never falls back automatically. To explicitly run the smoke with an authenticated native model, set `CODING_AGENTS_MODEL=openai/gpt-5.6-sol`.
+- `atlassian-smoke-test`: Rovo MCP connectivity, `getAccessibleAtlassianResources` for the expected site, and available Atlassian tools. It fails if the MCP exposes any Bitbucket tool: the Atlassian token deliberately carries no Bitbucket scopes.
+- `bitbucket-read-mcp-smoke-test`: real PR listing, metadata, diff and comments through the read-only MCP. The generic `api-token` pass tests the default `auto` selection (Rovo first, then REST); the `oauth` pass tests the independent Bitbucket REST fallback.
+- `coding-agents-smoke-test`: invokes **OpenCode only** and verifies a real Bitbucket PR MCP call (optional full mode also verifies Jira and Confluence). Codex is deliberately not probed. On this host branch, the smoke defaults to the headless GPT-6.2 Instant Web route, independently of the interactive OpenCode model. The Web route requires its private launcher and never falls back automatically. To explicitly run the smoke with an authenticated native model, set `CODING_AGENTS_MODEL=openai/gpt-5.6-sol`. Every OpenCode call in the smoke runs `--standalone` with a per-run private `XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`, so it never opens, migrates or logs into the real OpenCode data (a newer pinned release would otherwise migrate the operator's database). Only the stored provider credential rows are copied, read-only, into the private database; the offline selftest rejects any environment that reaches the real `opencode` data directories.
 
 #### Bitbucket PRs (read-only MCP)
 
 OpenCode's `bitbucket_read` local MCP is backed by `.local/bin/bitbucket-read-mcp`. It exposes **only** `get` / `list` for repositories and `list` / `get` / `diff` / `comments` / `listTasks` for pull requests. Write attempts fail before any network request. The remote `atlassian` MCP remains available for Jira and Confluence OAuth.
 
-The bridge prefers the official Rovo MCP with `ATLASSIAN_USER_EMAIL` + `ATLASSIAN_MCP_TOKEN`, falling back to Bitbucket REST with `SOLO098_ATLASSIAN_USER_EMAIL` + `SOLO098_ATLASSIAN_BB_READ_TOKEN`. It also accepts the generic runtime alias `BITBUCKET_READ_TOKEN`. Existing variables are loaded from `~/.profile_override`; **never commit secrets, materialize them in Nix evaluation, or configure MCP Authorization headers in tracked JSON**. No new secret or token is necessary.
+The bridge tries the official Rovo MCP with `ATLASSIAN_USER_EMAIL` + `ATLASSIAN_MCP_TOKEN` first (that token currently has no Bitbucket scopes, so Rovo declines), falling back to Bitbucket REST with `SOLO098_ATLASSIAN_USER_EMAIL` + `SOLO098_ATLASSIAN_BB_READ_TOKEN`. It also accepts the generic runtime alias `BITBUCKET_READ_TOKEN`. Existing variables are loaded from `~/.profile_override`; **never commit secrets, materialize them in Nix evaluation, or configure MCP Authorization headers in tracked JSON**. No new secret or token is necessary.
 
 ```bash
 # Offline safety/contract checks

@@ -66,9 +66,9 @@ def registered_openai_oauth(data: object) -> bool:
     return False
 
 
-def token_available() -> bool:
+def token_available(env: dict) -> bool:
     """Accept validated OAuth metadata from both OpenCode 1.x and 2.x."""
-    path = Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")).expanduser() / "opencode/auth.json"
+    path = Path(env["XDG_DATA_HOME"]) / "opencode/auth.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8")).get("openai", {})
         if data.get("type") == "oauth" and bool(data.get("access")):
@@ -80,9 +80,9 @@ def token_available() -> bool:
     # Query only provider/connection metadata. Never print token material.
     try:
         proc = subprocess.run(
-            ["opencode", "auth", "list", "--format", "json"],
+            ["opencode", "auth", "list", "--standalone", "--format", "json"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            timeout=15, check=False,
+            timeout=60, env=env, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -92,6 +92,93 @@ def token_available() -> bool:
         return registered_openai_oauth(json.loads(proc.stdout))
     except ValueError:
         return False
+
+
+PRIVATE_XDG = ("XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+
+
+def real_xdg_dirs(env: dict) -> dict[str, Path]:
+    """The operator's OpenCode data roots, which no smoke may write to."""
+    home = Path(env.get("HOME") or Path.home()).expanduser()
+    defaults = {"XDG_DATA_HOME": home / ".local/share", "XDG_STATE_HOME": home / ".local/state",
+                "XDG_CACHE_HOME": home / ".cache"}
+    return {key: Path(env.get(key) or default).expanduser().resolve() for key, default in defaults.items()}
+
+
+def private_opencode_env(base: dict, root: Path) -> dict:
+    """Run OpenCode against per-run data/state/cache roots under `root`.
+
+    HOME and XDG_CONFIG_HOME stay real, so Claude Max, Codex OAuth and the
+    global OpenCode config keep working; only OpenCode's database, logs,
+    service registration and caches move into the disposable directory.
+    """
+    env = dict(base)
+    for key in PRIVATE_XDG:
+        path = root / ("xdg-" + key.split("_")[1].lower())
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        env[key] = str(path)
+    assert_private_env(env, base, root)
+    return env
+
+
+def assert_private_env(env: dict, base: dict, root: Path) -> None:
+    """Fail closed unless every OpenCode data root is inside `root`."""
+    real = real_xdg_dirs(base)
+    root = root.resolve()
+    for key in PRIVATE_XDG:
+        value = env.get(key)
+        path = Path(value).expanduser().resolve() if value else None
+        if path is None or root not in (path, *path.parents):
+            fail(f"{key} is not private to this smoke run")
+        # OpenCode keeps everything under `<root>/opencode`.
+        mine = path / "opencode"
+        for other in (root_dir / "opencode" for root_dir in real.values()):
+            if mine == other or other in mine.parents or mine in other.parents:
+                fail(f"{key} overlaps the operator's real OpenCode data")
+
+
+def seed_private_credentials(base: dict, env: dict) -> None:
+    """Copy only OpenCode's credential rows into the private database.
+
+    OpenCode 2.x keeps provider logins in the `credential` table, not in a
+    separate file. The real database is opened read-only; nothing else from
+    it (sessions, projects, logs) is copied, and no value is ever printed.
+    """
+    import sqlite3
+
+    source_dir = real_xdg_dirs(base)["XDG_DATA_HOME"] / "opencode"
+    target_dir = Path(env["XDG_DATA_HOME"]) / "opencode"
+    try:
+        # A standalone CLI call creates and migrates the private database.
+        subprocess.run(["opencode", "auth", "list", "--standalone", "--format", "json"],
+                       stdin=subprocess.DEVNULL, capture_output=True, timeout=120, env=env, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        fail("could not initialize the private OpenCode database")
+    targets = sorted(target_dir.glob("opencode*.db"))
+    if len(targets) != 1:
+        fail("private OpenCode database not created")
+    source = source_dir / targets[0].name
+    if not source.is_file():
+        return
+    try:
+        src = sqlite3.connect(f"file:{source}?mode=ro", uri=True, timeout=30)
+        dst = sqlite3.connect(str(targets[0]), timeout=30)
+        try:
+            columns = [row[1] for row in src.execute("pragma table_info(credential)")]
+            wanted = {row[1] for row in dst.execute("pragma table_info(credential)")}
+            shared = [column for column in columns if column in wanted]
+            if "id" not in shared or "value" not in shared:
+                return
+            names = ", ".join('"' + column + '"' for column in shared)
+            rows = src.execute(f"select {names} from credential").fetchall()
+            with dst:
+                dst.executemany(
+                    f"insert or replace into credential ({names}) values ({', '.join('?' * len(shared))})", rows)
+        finally:
+            src.close()
+            dst.close()
+    except sqlite3.Error:
+        fail("could not copy OpenCode credentials into the private database")
 
 
 WEB_PROVIDER = "opencode-chatgpt-web"
@@ -305,7 +392,7 @@ def opencode_export_cmd(session_id: str, run_args: list[str]) -> list[str]:
     if run_args == ["--pure"]:
         return ["opencode", "export", "--pure", session_id]
     if run_args == ["--standalone"]:
-        return ["opencode", "session", "export", session_id]
+        return ["opencode", "session", "export", "--standalone", session_id]
     fail("unrecognized OpenCode isolation mode")
 
 
@@ -501,8 +588,37 @@ def selftest() -> None:
         fail("selftest: new CLI standalone mode not detected")
     if opencode_export_cmd("ses_123", ["--pure"]) != ["opencode", "export", "--pure", "ses_123"]:
         fail("selftest: old CLI export not pinned to selected session")
-    if opencode_export_cmd("ses_123", ["--standalone"]) != ["opencode", "session", "export", "ses_123"]:
+    if opencode_export_cmd("ses_123", ["--standalone"]) != ["opencode", "session", "export", "--standalone", "ses_123"]:
         fail("selftest: new CLI export not pinned to selected session")
+    with tempfile.TemporaryDirectory(prefix="smoke-xdg-selftest-") as scratch:
+        root = Path(scratch)
+        fake = {"HOME": str(root / "home"), "PATH": "/usr/bin"}
+        isolated = private_opencode_env(fake, root / "run")
+        real_data = (root / "home/.local/share/opencode").resolve()
+        for key in PRIVATE_XDG:
+            path = Path(isolated[key]).resolve()
+            if (root / "run").resolve() not in path.parents:
+                fail("selftest: " + key + " escaped the per-run directory")
+        private_data = Path(isolated["XDG_DATA_HOME"]).resolve() / "opencode"
+        if private_data == real_data or real_data in private_data.parents or private_data in real_data.parents:
+            fail("selftest: smoke environment points at the real OpenCode data")
+        for leak in ({**isolated, "XDG_DATA_HOME": str(root / "home/.local/share")},
+                     {**isolated, "XDG_STATE_HOME": str(root / "home/.local/state/sub")},
+                     {k: v for k, v in isolated.items() if k != "XDG_CACHE_HOME"}):
+            try:
+                assert_private_env(leak, fake, root / "run")
+            except SystemExit:
+                pass
+            else:
+                fail("selftest: a smoke environment reaching real OpenCode data was accepted")
+        custom = {**fake, "XDG_DATA_HOME": str(root / "custom-data")}
+        try:
+            assert_private_env({**private_opencode_env(custom, root / "run2"),
+                                "XDG_DATA_HOME": str(root / "custom-data")}, custom, root / "run2")
+        except SystemExit:
+            pass
+        else:
+            fail("selftest: the operator's custom XDG_DATA_HOME was accepted")
     print("coding-agents-smoke-test: offline selftest PASS")
 
 
@@ -626,14 +742,19 @@ def main() -> None:
     model = choose_model(config)
     if not model:
         fail("no model configured for OpenCode")
-    if model.startswith("openai/") and not token_available():
-        fail("OpenCode OAuth credentials unavailable")
-
-    runtime_args = opencode_runtime_args_live(os.environ.copy())
-    if model in WEB_MODELS and runtime_args != ["--standalone"]:
-        fail("Web MVP smoke requires the native OpenCode runtime")
 
     with tempfile.TemporaryDirectory(prefix="bitbucket-agent-e2e-") as tmp:
+        # Never let a smoke open, migrate or log into the operator's real
+        # OpenCode data; reuse only its stored provider credentials.
+        base = os.environ.copy()
+        private = private_opencode_env(base, Path(tmp))
+        runtime_args = opencode_runtime_args_live(private)
+        if model in WEB_MODELS and runtime_args != ["--standalone"]:
+            fail("Web MVP smoke requires the native OpenCode runtime")
+        if runtime_args == ["--standalone"]:
+            seed_private_credentials(base, private)
+        if model.startswith("openai/") and not token_available(private):
+            fail("OpenCode OAuth credentials unavailable")
         test_config = smoke_tool_output_config(config)
         # Rovo and Atlassian have separate checks; no unrelated MCP (such
         # as a browser MCP) may influence this isolated Bitbucket proof.
@@ -675,8 +796,9 @@ def main() -> None:
         config_path = Path(tmp) / "opencode.json"
         config_path.write_text(json.dumps(test_config), encoding="utf-8")
         config_path.chmod(0o600)
-        env = os.environ.copy()
+        env = dict(private)
         env["OPENCODE_CONFIG"] = str(config_path)
+        assert_private_env(env, base, Path(tmp))
         # Rovo's own smoke tests cover its remote backend. Prefer fast REST
         # here; this remains a genuine call through the same local MCP.
         env["BITBUCKET_READ_BACKEND"] = "rest"
@@ -711,7 +833,9 @@ def main() -> None:
                 check=False,
             )
         except (subprocess.TimeoutExpired, OSError) as exc:
-            fail(f"OpenCode run could not complete ({type(exc).__name__})")
+            # A Web turn with no launcher browser never completes; say so.
+            hint = web_browser_hint() if model in WEB_MODELS and isinstance(exc, subprocess.TimeoutExpired) else ""
+            fail(f"OpenCode run could not complete ({type(exc).__name__}){hint}")
         if run.returncode != 0:
             # Only report a coarse error category; never expose model output,
             # HTTP bodies, credentials, callback URLs or a private PR title.
