@@ -20,7 +20,7 @@ presence without printing values:
 | `WORK_REPORT_REPO_DIR`                        | local clone of the main work repository (read-only use)             |
 | `WORK_REPORT_ORG`                             | organization / product label for the subtitle                       |
 | `WORK_REPORT_AUTHOR`                          | author display name; defaults to `git config user.name` in the repo |
-| `BITBUCKET_WORKSPACE`, `BITBUCKET_REPOSITORY` | Bitbucket coordinates used by the `bitbucket_read` MCP              |
+| `BITBUCKET_WORKSPACE`, `BITBUCKET_REPOSITORY` | Bitbucket coordinates used by the `bitbucket` MCP                   |
 | `ATLASSIAN_EXPECTED_SITE_URL`                 | Atlassian site; the cloudId is resolved at run time                 |
 
 ```bash
@@ -71,8 +71,8 @@ errors and the truncation workaround. Summary:
    issues (tags created/assigned/updated/actioned), Confluence pages with
    `webUrl`, authored/reviewed PR counts. A second call with `types: "dev"`,
    `activity: "authored"`, `itemsPerSection: "300"` gives commit activity by day.
-3. Bitbucket: `bitbucketPullRequest` with `action: "get"` per PR number for
-   every merge found by `collect_git.py`, plus `action: "list"` with
+3. Bitbucket: `getPullRequest` per PR number for
+   every merge found by `collect_git.py`, plus `listPullRequests` with
    `pagelen: 2` per state (OPEN, MERGED, DECLINED) to discover the author's PRs
    that target other branches or are still open. PR descriptions are the only
    acceptable source for "objective" sentences; participants with

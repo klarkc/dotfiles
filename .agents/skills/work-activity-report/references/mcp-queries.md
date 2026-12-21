@@ -44,22 +44,23 @@ only ARIs; take titles from Bitbucket.
 If a page summary (for example an access or credentials page) contains
 secrets, cite it by title only and tell the user to rotate them.
 
-## Bitbucket (`bitbucket_read`)
+## Bitbucket (`bitbucket`)
+
+Use only the read tools (`getPullRequest`, `listPullRequests`); this MCP also
+exposes write tools, which this report must never call.
 
 ```js
 const ws = process.env.BITBUCKET_WORKSPACE,
 	repo = process.env.BITBUCKET_REPOSITORY; // or ask the user
 // Details for one PR: title, description, author, state, participants (approved / state), dates
-const pr = await tools.bitbucket_read.bitbucketPullRequest({
-	action: "get",
+const pr = await tools.bitbucket.getPullRequest({
 	workspaceId: ws,
 	repoId: repo,
 	prId: 172,
 });
 
 // Discovery lists truncate above ~2 items per page; page with pagelen 2 and stop when updated_on < start
-const page = await tools.bitbucket_read.bitbucketPullRequest({
-	action: "list",
+const page = await tools.bitbucket.listPullRequests({
 	workspaceId: ws,
 	repoId: repo,
 	state: "MERGED",

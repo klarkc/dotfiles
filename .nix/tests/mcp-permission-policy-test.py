@@ -32,6 +32,11 @@ OPENCODE_ASK = {
     # other irreversible operations share this dispatcher with reversible ones.
     "atlassian_executeWrite",
     "atlassian_executeDestructive",
+    # Bitbucket MCP: a merged or declined PR cannot be reopened; a stopped
+    # pipeline cannot be resumed.
+    "bitbucket_mergePullRequest",
+    "bitbucket_declinePullRequest",
+    "bitbucket_stopPipeline",
 }
 OPENCODE_ALLOW = {
     # Reversible primary writes: edits keep history; issues can be edited back.
@@ -42,6 +47,21 @@ OPENCODE_ALLOW = {
     "atlassian_addGraphContext",
     "atlassian_createConfluenceContent",
     "atlassian_updateConfluenceContent",
+    # Bitbucket MCP reversible writes: each has an undo (edit, withdraw,
+    # reopen, unresolve, overwrite the status by key).
+    "bitbucket_createPullRequest",
+    "bitbucket_updatePullRequest",
+    "bitbucket_addPullRequestComment",
+    "bitbucket_updatePullRequestComment",
+    "bitbucket_resolvePullRequestComment",
+    "bitbucket_reopenPullRequestComment",
+    "bitbucket_approvePullRequest",
+    "bitbucket_unapprovePullRequest",
+    "bitbucket_requestPullRequestChanges",
+    "bitbucket_withdrawPullRequestChangeRequest",
+    "bitbucket_createPullRequestTask",
+    "bitbucket_resolvePullRequestTask",
+    "bitbucket_setCommitBuildStatus",
 }
 
 

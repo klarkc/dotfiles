@@ -189,23 +189,29 @@ Smoke tests follow the repo convention `.local/bin/*-smoke-test`. They are out-o
 The repo ships these live smoke tests:
 
 - `atlassian-smoke-test`: Rovo MCP connectivity, `getAccessibleAtlassianResources` for the expected site, and available Atlassian tools. It fails if the MCP exposes any Bitbucket tool: the Atlassian token deliberately carries no Bitbucket scopes.
-- `bitbucket-read-mcp-smoke-test`: real PR listing, metadata, diff and comments through the read-only MCP. The generic `api-token` pass tests the default `auto` selection (Rovo first, then REST); the `oauth` pass tests the independent Bitbucket REST fallback.
+- `bitbucket-mcp-smoke-test`: real PR listing (including two merged pages followed through `nextPage`), metadata, diff, comments, tasks and commit statuses through the Bitbucket MCP's **read** tools only (it never writes). Both `api-token` and `oauth` modes run the same REST checks; pipelines are listed too when `BITBUCKET_MCP_TOKEN` is set.
 - `opencode-service-env-smoke-test`: fails when a running `opencode serve --service` holds a different value (compared by SHA-256 only) than a fresh `~/.profile` for any `{env:NAME}` the OpenCode config references, for example a stale `ATLASSIAN_MCP_BASIC_AUTH` after a token rotation, which makes every Atlassian MCP call return HTTP 401. Fix it with `opencode service restart` from a fresh login shell.
 - `coding-agents-smoke-test`: invokes **OpenCode only** and verifies a real Bitbucket PR MCP call (optional full mode also verifies Jira and Confluence). Codex is deliberately not probed. On this host branch, the smoke defaults to the headless GPT-6.2 Instant Web route, independently of the interactive OpenCode model. The Web route requires its private launcher and never falls back automatically. To explicitly run the smoke with an authenticated native model, set `CODING_AGENTS_MODEL=openai/gpt-5.6-sol`. Every OpenCode call in the smoke runs `--standalone` with a per-run private `XDG_DATA_HOME`/`XDG_STATE_HOME`/`XDG_CACHE_HOME`, so it never opens, migrates or logs into the real OpenCode data (a newer pinned release would otherwise migrate the operator's database). Only the stored provider credential rows are copied, read-only, into the private database; the offline selftest rejects any environment that reaches the real `opencode` data directories.
 
-#### Bitbucket PRs (read-only MCP)
+#### Bitbucket pull requests MCP
 
-OpenCode's `bitbucket_read` local MCP is backed by `.local/bin/bitbucket-read-mcp`. It exposes **only** `get` / `list` for repositories and `list` / `get` / `diff` / `comments` / `listTasks` for pull requests. Write attempts fail before any network request. The remote `atlassian` MCP remains available for Jira and Confluence OAuth.
+OpenCode's `bitbucket` local MCP is backed by `.local/bin/bitbucket-mcp` and talks to the Bitbucket Cloud REST API only. Scope: pull requests (read + write), commit build statuses (read + set) and stopping a pipeline. Anything plain `git` over SSH already does (code search, ref diffs, history, branch deletion) is out of scope. There is one tool per action, so OpenCode permissions are set per tool (`bitbucket_<tool>`):
 
-The bridge tries the official Rovo MCP with `ATLASSIAN_USER_EMAIL` + `ATLASSIAN_MCP_TOKEN` first (that token currently has no Bitbucket scopes, so Rovo declines), falling back to Bitbucket REST with `SOLO098_ATLASSIAN_USER_EMAIL` + `SOLO098_ATLASSIAN_BB_READ_TOKEN`. It also accepts the generic runtime alias `BITBUCKET_READ_TOKEN`. Existing variables are loaded from `~/.profile_override`; **never commit secrets, materialize them in Nix evaluation, or configure MCP Authorization headers in tracked JSON**. No new secret or token is necessary.
+| Risk             | Permission | Tools                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| read             | allow      | `listPullRequests`, `getPullRequest`, `getPullRequestDiff`, `listPullRequestComments`, `listPullRequestTasks`, `listCommitStatuses`, `listPipelines`, `getPipeline`                                                                                                                                                                                                           |
+| reversible write | allow      | `createPullRequest`, `updatePullRequest`, `addPullRequestComment` (inline via `path` + `line`), `updatePullRequestComment`, `resolvePullRequestComment`, `reopenPullRequestComment`, `approvePullRequest`, `unapprovePullRequest`, `requestPullRequestChanges`, `withdrawPullRequestChangeRequest`, `createPullRequestTask`, `resolvePullRequestTask`, `setCommitBuildStatus` |
+| irreversible     | **ask**    | `mergePullRequest` (requires the reviewed `expectedSourceCommit`; refused if the PR head moved), `declinePullRequest`, `stopPipeline`                                                                                                                                                                                                                                         |
+
+Every argument is validated strictly before any request; mutations return the state read back from the API. Every result is complete, valid JSON: pull requests are compact summaries (id, title, state, draft, author, branches and commits, dates, link; descriptions only with `includeDescription`), other objects drop links and HTML renderings, long fields are clipped per field, and lists carry `nextPage` for the `page` argument. Credentials come from `~/.profile_override` (values only): `ATLASSIAN_USER_EMAIL` plus `BITBUCKET_MCP_TOKEN`, a Bitbucket API token (app "Bitbucket") with scopes `read:pullrequest`, `write:pullrequest`, `read:repository`, `write:repository`, `read:pipeline` and `write:pipeline` (all `:bitbucket`). Until it exists the legacy `BITBUCKET_READ_TOKEN` is used, which allows reads only. `BITBUCKET_WORKSPACE` / `BITBUCKET_REPOSITORY` are the defaults. **Never commit secrets, materialize them in Nix evaluation, or configure MCP Authorization headers in tracked JSON.**
 
 ```bash
-# Offline safety/contract checks
-~/.local/bin/bitbucket-read-mcp --selftest
+# Offline contract and mocked-HTTP unit tests (also run by the flake check)
+~/.local/bin/bitbucket-mcp --selftest
+python3 -B ~/.nix/tests/bitbucket-mcp-test.py ~/.local/bin/bitbucket-mcp
 
-# Real read tests, no agent or write API calls
-~/.local/bin/bitbucket-read-mcp-smoke-test rovo
-~/.local/bin/bitbucket-read-mcp-smoke-test rest
+# Real read-only test, no agent and no write calls
+~/.local/bin/bitbucket-mcp-smoke-test api-token
 
 # OpenCode-mediated PR test
 CODING_AGENTS_MODEL=openai/gpt-5.6-sol ~/.local/bin/coding-agents-smoke-test api-token
@@ -216,13 +222,11 @@ CODING_AGENTS_MODEL=openai/gpt-5.6-sol CODING_AGENTS_TIMEOUT_SECONDS=360 ~/.loca
 For repeatable live smoke tests, optionally set `BITBUCKET_SMOKE_PR_ID` to
 a positive integer in your private `~/.profile_override`. Choose a real,
 already merged PR with a small, nonempty diff in the configured repository.
-Both backends still test real PR listing, metadata, diff, comments and
-write rejection; the explicit reference is used for the latter four
-operations. A failing configured reference fails the test, with no fallback
-to another PR. When unset, the smoke retains its listed-PR selection.
-This setting affects only the direct Bitbucket smoke test.
-
-Use `BITBUCKET_READ_BACKEND=rovo` or `rest` to force a backend for diagnosis (default `auto`). PR write guidance stays manual through `.agents/skills/atlassian-write-human-guidance/SKILL.md`.
+The smoke still tests real PR listing; the explicit reference is used for
+metadata, diff, comments, tasks and commit statuses. A failing configured
+reference fails the test, with no fallback to another PR. When unset, the
+smoke retains its listed-PR selection. This setting affects only the direct
+Bitbucket smoke test.
 
 #### Concurrent authenticated Firefox (preferred browser workflow)
 

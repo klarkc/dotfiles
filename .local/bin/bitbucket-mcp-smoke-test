@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Live, strictly read-only smoke test for .local/bin/bitbucket-mcp.
+
+The Makefile runs every *-smoke-test with `api-token` and `oauth`. This MCP
+has a single REST backend authenticated with an API token, so both modes run
+the same read-only checks against Bitbucket REST.
+
+Only read tools are ever called (an allowlist enforced in `call`); write
+tools are covered by the offline tests in .nix/tests/bitbucket-mcp-test.py.
+An optional BITBUCKET_SMOKE_PR_ID selects a stable, real reference PR for
+metadata, diff, comments, tasks and its commit statuses. Listing is still
+verified independently. Pipelines are listed only when BITBUCKET_MCP_TOKEN
+(which carries read:pipeline) is configured.
+Print only status and counts, never PR contents or credentials.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+BRIDGE = Path(__file__).with_name("bitbucket-mcp")
+READ_TOOLS = frozenset({
+    "listPullRequests", "getPullRequest", "getPullRequestDiff", "listPullRequestComments",
+    "listPullRequestTasks", "listCommitStatuses", "listPipelines", "getPipeline",
+})
+IRREVERSIBLE = frozenset({"mergePullRequest", "declinePullRequest", "stopPipeline"})
+
+
+def load_private_config():
+    path = Path.home() / ".profile_override"
+    if not path.is_file():
+        return
+    proc = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-c",
+         'set +x; set -a; source "$HOME/.profile_override" >/dev/null 2>&1 || exit 2; exec env -0'],
+        capture_output=True, text=False, check=False,
+    )
+    if proc.returncode:
+        fail("could not load .profile_override")
+    for item in proc.stdout.split(b"\0"):
+        if b"=" in item:
+            key, value = item.split(b"=", 1)
+            try:
+                os.environ[key.decode()] = value.decode()
+            except UnicodeDecodeError:
+                pass
+
+
+def fail(message):
+    raise SystemExit("bitbucket-mcp-smoke-test: FAIL " + message)
+
+
+def call(actions):
+    for tool, _ in actions:
+        if tool not in READ_TOOLS:
+            fail(f"refusing to call non-read tool {tool}")
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    ]
+    for i, (tool, arguments) in enumerate(actions, start=3):
+        messages.append({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                         "params": {"name": tool, "arguments": arguments}})
+    env = os.environ.copy()
+    proc = subprocess.run(
+        [str(BRIDGE)], env=env, capture_output=True, text=True, timeout=135,
+        input="\n".join(json.dumps(message) for message in messages) + "\n",
+    )
+    # Do not surface raw stderr/stdout: MCP payloads can contain private data.
+    if proc.returncode:
+        fail(f"MCP subprocess exited {proc.returncode}")
+    try:
+        responses = [json.loads(line) for line in proc.stdout.splitlines()]
+    except ValueError:
+        fail("MCP returned invalid JSON")
+    if len(responses) != len(messages):
+        fail(f"MCP returned {len(responses)} responses instead of {len(messages)}")
+    for response in responses:
+        if "error" in response:
+            fail(f"JSON-RPC error for request {response.get('id')}")
+    names = {t["name"] for t in responses[1]["result"]["tools"]}
+    if not READ_TOOLS <= names or not IRREVERSIBLE <= names:
+        fail("unexpected MCP tool list")
+    return [r["result"] for r in responses[2:]]
+
+
+def payload(result):
+    try:
+        return json.loads(result.get("content", [{}])[0].get("text", ""))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def first_pr_id(result):
+    data = payload(result)
+    values = data.get("values") if isinstance(data, dict) else None
+    for obj in values or []:
+        if isinstance(obj, dict) and type(obj.get("id")) is int and obj["id"] > 0:
+            return obj["id"]
+    return None
+
+
+def reference_pr_id(value):
+    """An invalid explicit reference must fail, never fall back silently."""
+    if value is None:
+        return None
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", value):
+        fail("BITBUCKET_SMOKE_PR_ID must be a positive decimal PR ID")
+    return int(value)
+
+
+def run_smoke(mode, workspace, repo, reference=None, pipelines=False, invoke=call, report=print):
+    # Selection is independent of failures: never try another PR to turn a
+    # failing reference operation into a passing test.
+    ctx = {"workspaceId": workspace, "repoId": repo}
+    listing = {**ctx, "state": "OPEN", "pagelen": 1}
+    result = invoke([("listPullRequests", listing)])[0]
+    if result.get("isError"):
+        fail("PR list returned a tool error")
+    listed = first_pr_id(result)
+    if listed is None:
+        # Listing can be empty when all PRs have been merged.
+        result = invoke([("listPullRequests", {**listing, "state": "MERGED"})])[0]
+        if result.get("isError"):
+            fail("merged PR list returned a tool error")
+        listed = first_pr_id(result)
+    if listed is None:
+        fail("cannot identify a PR from list response")
+
+    check_pagination(ctx, invoke)
+
+    pr_id = reference if reference is not None else listed
+    verbs = ("getPullRequest", "getPullRequestDiff", "listPullRequestComments", "listPullRequestTasks")
+    results = invoke([(verb, {**ctx, "prId": pr_id}) for verb in verbs])
+    for verb, res in zip(verbs, results):
+        if res.get("isError") or not res.get("content"):
+            fail(f"{verb} failed")
+    for verb, res in zip(verbs, results):
+        if verb != "getPullRequestDiff" and not isinstance(payload(res), dict):
+            fail(f"{verb} did not return a complete JSON object")
+    commit = (payload(results[0]) or {}).get("source", {}).get("commit")
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{12,40}", commit):
+        fail("PR has no usable source commit hash")
+    extra = [("listCommitStatuses", {**ctx, "commit": commit, "pagelen": 5})]
+    if pipelines:
+        extra.append(("listPipelines", {**ctx, "pagelen": 1}))
+    for (verb, _), res in zip(extra, invoke(extra)):
+        if res.get("isError"):
+            fail(f"{verb} failed")
+    selection = "configured-reference" if reference is not None else "listed-PR"
+    checked = "list/pages/get/diff/comments/tasks/statuses" + ("/pipelines" if pipelines else "")
+    report(f"bitbucket-mcp-smoke-test: PASS mode={mode} backend=rest selection={selection} "
+          f"{checked}; read-only")
+
+
+def page_ids(result, what):
+    data = payload(result)
+    values = data.get("values") if isinstance(data, dict) else None
+    if result.get("isError") or not isinstance(values, list) or data.get("truncated"):
+        fail(f"{what} is not a complete JSON page")
+    ids = [v.get("id") for v in values if isinstance(v, dict)]
+    if not ids or any(type(i) is not int for i in ids) or len(set(ids)) != len(ids):
+        fail(f"{what} has missing or duplicate PR ids")
+    return ids, data.get("nextPage")
+
+
+def check_pagination(ctx, invoke):
+    """Two merged pages through nextPage must be valid JSON with disjoint ids."""
+    query = {**ctx, "state": "MERGED", "pagelen": 2}
+    first, nxt = page_ids(invoke([("listPullRequests", query)])[0], "merged page 1")
+    if nxt is None:
+        return
+    if nxt != 2:
+        fail("merged page 1 nextPage is not 2")
+    second, _ = page_ids(invoke([("listPullRequests", {**query, "page": nxt})])[0], "merged page 2")
+    if set(first) & set(second):
+        fail("merged pages 1 and 2 overlap")
+
+
+def selftest():
+    """Offline selection contract; no real credentials, config or network."""
+    def response(value, error=False):
+        return {"content": [{"type": "text", "text": json.dumps(value)}], "isError": error}
+
+    def scenario(reference, *, empty_open=False, failure=None, pipelines=False):
+        observed = []
+
+        def invoke(actions):
+            out = []
+            for name, args in actions:
+                assert name in READ_TOOLS
+                assert args["workspaceId"] == "workspace-example" and args["repoId"] == "repo-example"
+                observed.append((name, args.get("state"), args.get("prId")))
+                if name == "listPullRequests" and args.get("pagelen") == 2:
+                    page = args.get("page", 1)
+                    out.append(response({"values": [{"id": 40 - 2 * page}, {"id": 39 - 2 * page}],
+                                         "nextPage": 2 if page == 1 else None}))
+                elif name == "listPullRequests":
+                    values = [] if empty_open and args["state"] == "OPEN" else [{"id": 42}]
+                    out.append(response({"values": values}, error=failure == name))
+                elif name == "getPullRequest":
+                    out.append(response({"id": args["prId"], "source": {"commit": "abcdef123456"}},
+                                        error=failure == name))
+                else:
+                    out.append(response({"values": []}, error=failure == name))
+            return out
+
+        try:
+            run_smoke("api-token", "workspace-example", "repo-example", reference, pipelines, invoke,
+                      report=lambda _: None)
+        except SystemExit:
+            assert failure is not None, "unexpected failure"
+        else:
+            assert failure is None, "a failing operation did not fail the smoke"
+        expected = [("listPullRequests", "OPEN", None)]
+        if empty_open and failure != "listPullRequests":
+            expected.append(("listPullRequests", "MERGED", None))
+        if failure != "listPullRequests":
+            expected += [("listPullRequests", "MERGED", None)] * 2
+            selected = 42 if reference is None else reference
+            expected += [(v, None, selected) for v in (
+                "getPullRequest", "getPullRequestDiff", "listPullRequestComments", "listPullRequestTasks")]
+            if failure not in ("getPullRequest", "getPullRequestDiff",
+                               "listPullRequestComments", "listPullRequestTasks"):
+                expected.append(("listCommitStatuses", None, None))
+                if pipelines:
+                    expected.append(("listPipelines", None, None))
+        assert observed == expected, ("unexpected selection, missing operation, or fallback", observed)
+
+    assert reference_pr_id(None) is None and reference_pr_id("7") == 7
+    for bad in ("", "0", "-1", "1.2", "1e3", " 7", "07", "9" * 19):
+        try:
+            reference_pr_id(bad)
+        except SystemExit:
+            pass
+        else:
+            raise AssertionError("invalid reference accepted")
+    try:
+        call([("mergePullRequest", {})])
+    except SystemExit:
+        pass
+    else:
+        raise AssertionError("smoke allowed a write tool")
+    for pipelines in (False, True):
+        scenario(None, pipelines=pipelines)
+        scenario(7, pipelines=pipelines)
+        scenario(7, empty_open=True, pipelines=pipelines)
+        for operation in ("listPullRequests", "getPullRequest", "getPullRequestDiff",
+                          "listPullRequestComments", "listPullRequestTasks", "listCommitStatuses"):
+            scenario(7, failure=operation, pipelines=pipelines)
+    scenario(7, failure="listPipelines", pipelines=True)
+    print("bitbucket-mcp-smoke-test: offline reference selection PASS")
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "api-token"
+    if mode == "--selftest":
+        selftest()
+        return
+    if mode not in ("api-token", "oauth"):
+        fail("choose api-token or oauth (both run the read-only REST smoke)")
+    load_private_config()
+    for name in ("BITBUCKET_WORKSPACE", "BITBUCKET_REPOSITORY", "ATLASSIAN_USER_EMAIL"):
+        if not os.environ.get(name):
+            fail(f"{name} is required")
+    if not (os.environ.get("BITBUCKET_MCP_TOKEN") or os.environ.get("BITBUCKET_READ_TOKEN")):
+        fail("BITBUCKET_MCP_TOKEN (or legacy BITBUCKET_READ_TOKEN) is required")
+    reference = reference_pr_id(os.environ.get("BITBUCKET_SMOKE_PR_ID"))
+    run_smoke(mode, os.environ["BITBUCKET_WORKSPACE"], os.environ["BITBUCKET_REPOSITORY"],
+              reference, pipelines=bool(os.environ.get("BITBUCKET_MCP_TOKEN")))
+
+
+if __name__ == "__main__":
+    main()

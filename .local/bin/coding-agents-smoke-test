@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-TOOL = "bitbucket_read_bitbucketPullRequest"
+TOOL = "bitbucket_listPullRequests"
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -316,8 +316,7 @@ def inspect_events(output: str, workspace: str = "workspace-example", repo: str 
             continue
         arguments = state.get("input") or {}
         if (
-            arguments.get("action") != "list"
-            or arguments.get("workspaceId") != workspace
+            arguments.get("workspaceId") != workspace
             or arguments.get("repoId") != repo
         ):
             continue
@@ -442,7 +441,7 @@ def selftest() -> None:
             "tool": TOOL,
             "state": {
                 "status": "completed",
-                "input": {"action": "list", "workspaceId": "workspace-example", "repoId": "repo-example"},
+                "input": {"workspaceId": "workspace-example", "repoId": "repo-example"},
                 "output": json.dumps({"values": [{"id": 42}], "pagelen": 1}),
             },
         },
@@ -471,13 +470,13 @@ def selftest() -> None:
         "mcp": {
             "unrelated_remote": {"type": "remote", "enabled": True},
             "atlassian": {"type": "remote", "enabled": True},
-            "bitbucket_read": {"type": "local", "enabled": True},
+            "bitbucket": {"type": "local", "enabled": True},
         }
     }
     for mode in ("api-token", "full"):
         filtered = smoke_mcp_config(fixture, mode)
         assert filtered["unrelated_remote"]["enabled"] is False
-        assert filtered["bitbucket_read"]["enabled"] is True
+        assert filtered["bitbucket"]["enabled"] is True
         assert filtered["atlassian"]["enabled"] is (mode == "full")
     test_config = smoke_tool_output_config({"tool_output": {"max_lines": 300, "max_bytes": 16000}})
     if test_config["tool_output"]["max_bytes"] < 262144:
@@ -565,16 +564,16 @@ def selftest() -> None:
         fail("selftest: Ollama timeout too short")
     if model_timeout_seconds("vllm/qwen3.8-27b", "42") != 42:
         fail("selftest: explicit timeout was ignored")
-    v2 = v2_smoke_config(web_fixture, {"bitbucket_read": {"type": "local", "command": ["test"], "enabled": True},
+    v2 = v2_smoke_config(web_fixture, {"bitbucket": {"type": "local", "command": ["test"], "enabled": True},
                             "unrelated": {"type": "local", "command": ["test"], "enabled": False}},
                          "check", DEFAULT_SMOKE_MODEL, [TOOL])
     if v2["model"] != DEFAULT_SMOKE_MODEL or v2["agents"]["check"]["model"] != DEFAULT_SMOKE_MODEL:
         fail("selftest: isolated Web smoke model differs from the selected model")
-    if sorted(v2["mcp"]["servers"]) != ["bitbucket_read", "unrelated"]:
+    if sorted(v2["mcp"]["servers"]) != ["bitbucket", "unrelated"]:
         fail("selftest: v2 overrides missing MCP servers")
     if v2["mcp"]["servers"]["unrelated"].get("disabled") is not True:
         fail("selftest: unrelated MCP server not explicitly disabled in v2")
-    if v2["mcp"]["servers"]["bitbucket_read"].get("codemode") is not False:
+    if v2["mcp"]["servers"]["bitbucket"].get("codemode") is not False:
         fail("selftest: read-only MCP tool not exposed directly in v2")
     if v2["agents"]["check"]["permissions"][-1] != {"action": TOOL, "resource": "*", "effect": "allow"}:
         fail("selftest: v2 only-approved-tool policy absent")
@@ -631,7 +630,7 @@ def smoke_tool_output_config(config: dict) -> dict:
 
 def smoke_mcp_config(config: dict, mode: str) -> dict:
     """Prevent unrelated MCPs from breaking the isolated Bitbucket E2E test."""
-    enabled = {"bitbucket_read"}
+    enabled = {"bitbucket"}
     if mode == "full":
         enabled.add("atlassian")
     return {
@@ -756,12 +755,12 @@ def main() -> None:
         if model.startswith("openai/") and not token_available(private):
             fail("OpenCode OAuth credentials unavailable")
         test_config = smoke_tool_output_config(config)
-        # Rovo and Atlassian have separate checks; no unrelated MCP (such
+        # Atlassian has separate checks; no unrelated MCP (such
         # as a browser MCP) may influence this isolated Bitbucket proof.
         mcp = smoke_mcp_config(config, mode)
-        mcp["bitbucket_read"] = {
+        mcp["bitbucket"] = {
             "type": "local",
-            "command": [sys.executable, str(ROOT / ".local/bin/bitbucket-read-mcp")],
+            "command": [sys.executable, str(ROOT / ".local/bin/bitbucket-mcp")],
             "enabled": True,
             "timeout": 120000,
         }
@@ -799,15 +798,9 @@ def main() -> None:
         env = dict(private)
         env["OPENCODE_CONFIG"] = str(config_path)
         assert_private_env(env, base, Path(tmp))
-        # Rovo's own smoke tests cover its remote backend. Prefer fast REST
-        # here; this remains a genuine call through the same local MCP.
-        env["BITBUCKET_READ_BACKEND"] = "rest"
-        # Bitbucket's full PR objects often overflow the OpenCode tool-output
-        # budget even with pagelen=1. Require genuine bounded REST results.
-        env["BITBUCKET_READ_COMPACT_LIST"] = "1"
         prompt = (
-            "Use the real MCP tool bitbucket_read_bitbucketPullRequest with "
-            f"action=list, workspaceId={os.environ['BITBUCKET_WORKSPACE']}, repoId={os.environ['BITBUCKET_REPOSITORY']}, state=OPEN, pagelen=1. "
+            "Use the real MCP tool bitbucket_listPullRequests with "
+            f"workspaceId={os.environ['BITBUCKET_WORKSPACE']}, repoId={os.environ['BITBUCKET_REPOSITORY']}, state=OPEN, pagelen=1. "
             "If none exist, try state=MERGED. Answer with the exact first PR ID "
             "from the returned values, like PR #123. No other tools. Do not invent."
         )

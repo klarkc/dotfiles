@@ -55,8 +55,8 @@
 !/.local/bin/atlassian-smoke-test
 !/.local/bin/chatgpt-web-view
 !/.local/bin/atlassian-confluence-preflight
-!/.local/bin/bitbucket-read-mcp
-!/.local/bin/bitbucket-read-mcp-smoke-test
+!/.local/bin/bitbucket-mcp
+!/.local/bin/bitbucket-mcp-smoke-test
 !/.local/bin/optmem-bash-smoke-test
 !/.local/bin/optmem-nap
 !/.local/bin/coding-agents-smoke-test

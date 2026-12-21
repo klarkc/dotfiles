@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""Bitbucket pull-request, build-status and pipeline-stop MCP (stdio).
+
+Scope: pull requests (read + write), commit build statuses (read + set) and
+stopping a pipeline. Anything plain git over SSH already does (code search,
+ref diffs, history, branch deletion) is intentionally out of scope.
+
+One MCP tool per action so that clients can set permissions per tool:
+read and reversible-write tools are meant to be allowed; the irreversible
+tools mergePullRequest, declinePullRequest and stopPipeline should require
+confirmation ("ask" in OpenCode).
+
+Backend: Bitbucket Cloud REST API 2.0 only, HTTP Basic auth with the
+Atlassian account email and an API token.
+
+Environment (loaded from the private ~/.profile_override, values only):
+  ATLASSIAN_USER_EMAIL   Atlassian account email (Basic auth user name).
+  BITBUCKET_MCP_TOKEN    Bitbucket API token (app "Bitbucket") with scopes
+                         read:pullrequest:bitbucket, write:pullrequest:bitbucket,
+                         read:repository:bitbucket, write:repository:bitbucket,
+                         read:pipeline:bitbucket, write:pipeline:bitbucket.
+  BITBUCKET_READ_TOKEN   Legacy read-only token, used only when
+                         BITBUCKET_MCP_TOKEN is absent (writes then fail
+                         upstream with HTTP 403).
+  BITBUCKET_WORKSPACE    Default workspace slug.
+  BITBUCKET_REPOSITORY   Default repository slug.
+
+Output: every result is complete, valid JSON. Pull requests are projected to
+compact summaries (descriptions only with includeDescription); other objects
+drop links, HTML renderings and type tags. Long fields are clipped per field,
+and lists that still exceed the budget drop trailing values, reporting
+omittedValues. Lists carry nextPage for the page argument.
+
+Tokens are never logged, printed, put on argv, or written to disk.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+REST_ENDPOINT = "https://api.bitbucket.org/2.0"
+SERVER_NAME = "bitbucket-mcp"
+MAX_TEXT = 100_000
+FIELD_LIMIT = 4_000
+DESCRIPTION_LIMIT = 16_000
+MAX_RESPONSE = 8_000_000
+MAX_BODY = 32_000
+ENV_NAMES = (
+    "ATLASSIAN_USER_EMAIL", "BITBUCKET_MCP_TOKEN", "BITBUCKET_READ_TOKEN",
+    "BITBUCKET_WORKSPACE", "BITBUCKET_REPOSITORY",
+)
+
+
+def load_private_config() -> None:
+    path = Path.home() / ".profile_override"
+    try:
+        info = path.lstat()
+    except OSError:
+        raise RuntimeError("missing .profile_override") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise RuntimeError("unsafe .profile_override permissions")
+    try:
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c",
+             'set +x; set -a; source "$HOME/.profile_override" >/dev/null 2>&1 || exit 2; exec env -0'],
+            env={key: os.environ[key] for key in ("HOME", "PATH", "LANG", "USER", "SHELL") if key in os.environ},
+            capture_output=True, text=False, check=False,
+        )
+    except OSError:
+        raise RuntimeError("could not load .profile_override") from None
+    if proc.returncode:
+        raise RuntimeError("could not load .profile_override")
+    for item in proc.stdout.split(b"\0"):
+        if b"=" in item:
+            key, value = item.split(b"=", 1)
+            try:
+                name = key.decode()
+                if name in ENV_NAMES:
+                    os.environ[name] = value.decode()
+            except UnicodeDecodeError:
+                continue
+
+
+class BackendError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- schema --
+
+S_STR = {"type": "string"}
+S_ID = {"type": "integer", "minimum": 1}
+S_BOOL = {"type": "boolean"}
+COMMON = {"workspaceId": S_STR, "repoId": S_STR}
+PAGING = {"page": {"type": "integer", "minimum": 1},
+          "pagelen": {"type": "integer", "minimum": 1, "maximum": 50}}
+PR_STATES = ("OPEN", "MERGED", "DECLINED", "SUPERSEDED")
+BUILD_STATES = ("INPROGRESS", "SUCCESSFUL", "FAILED", "STOPPED")
+MERGE_STRATEGIES = ("merge_commit", "squash", "fast_forward", "squash_fast_forward",
+                    "rebase_fast_forward", "rebase_merge")
+
+# name -> (risk, description, extra properties, required)
+SPEC: dict[str, tuple[str, str, dict[str, Any], list[str]]] = {
+    "listPullRequests": ("read", (
+        "List pull requests as compact summaries (default pagelen 20). "
+        "Use nextPage as page for the next page; includeDescription adds clipped descriptions."),
+                         {"state": {"type": "string", "enum": list(PR_STATES)},
+                          "includeDescription": S_BOOL, **PAGING}, []),
+    "getPullRequest": ("read", (
+        "Get one pull request summary: commits, participants, dates and a clipped "
+        "description (omit it with includeDescription=false)."),
+                       {"prId": S_ID, "includeDescription": S_BOOL}, ["prId"]),
+    "getPullRequestDiff": ("read", "Get the unified diff of a pull request (truncated if huge).",
+                           {"prId": S_ID}, ["prId"]),
+    "listPullRequestComments": ("read", "List pull request comments, including inline anchors.",
+                                {"prId": S_ID, **PAGING}, ["prId"]),
+    "listPullRequestTasks": ("read", "List pull request tasks.",
+                             {"prId": S_ID, **PAGING}, ["prId"]),
+    "listCommitStatuses": ("read", "List build statuses of a commit.",
+                           {"commit": S_STR, **PAGING}, ["commit"]),
+    "listPipelines": ("read", "List pipelines, newest first.", {**PAGING}, []),
+    "getPipeline": ("read", "Get one pipeline by UUID.", {"pipelineUuid": S_STR}, ["pipelineUuid"]),
+    "createPullRequest": ("write", "Create a pull request. Destination defaults to the main branch.", {
+        "title": S_STR, "sourceBranch": S_STR, "destinationBranch": S_STR,
+        "description": S_STR, "closeSourceBranch": S_BOOL, "draft": S_BOOL,
+        "reviewers": {"type": "array", "items": S_STR, "maxItems": 20,
+                      "description": "Reviewer account UUIDs ({...})."},
+    }, ["title", "sourceBranch"]),
+    "updatePullRequest": ("write", "Update title, description, destination branch or draft flag.", {
+        "prId": S_ID, "title": S_STR, "description": S_STR, "destinationBranch": S_STR, "draft": S_BOOL,
+    }, ["prId"]),
+    "addPullRequestComment": ("write", (
+        "Add a pull request comment. For an inline comment pass path and line; "
+        "side 'to' (default) anchors on the new file, 'from' on the old file. "
+        "parentId replies to a comment."), {
+        "prId": S_ID, "content": S_STR, "path": S_STR, "line": S_ID,
+        "side": {"type": "string", "enum": ["to", "from"]}, "parentId": S_ID,
+    }, ["prId", "content"]),
+    "updatePullRequestComment": ("write", "Edit the text of a pull request comment.",
+                                 {"prId": S_ID, "commentId": S_ID, "content": S_STR},
+                                 ["prId", "commentId", "content"]),
+    "resolvePullRequestComment": ("write", "Resolve a pull request comment thread.",
+                                  {"prId": S_ID, "commentId": S_ID}, ["prId", "commentId"]),
+    "reopenPullRequestComment": ("write", "Reopen a resolved pull request comment thread.",
+                                 {"prId": S_ID, "commentId": S_ID}, ["prId", "commentId"]),
+    "approvePullRequest": ("write", "Approve a pull request as the token owner.", {"prId": S_ID}, ["prId"]),
+    "unapprovePullRequest": ("write", "Withdraw the token owner's approval.", {"prId": S_ID}, ["prId"]),
+    "requestPullRequestChanges": ("write", "Request changes on a pull request.", {"prId": S_ID}, ["prId"]),
+    "withdrawPullRequestChangeRequest": ("write", "Withdraw the token owner's change request.",
+                                         {"prId": S_ID}, ["prId"]),
+    "createPullRequestTask": ("write", "Create a pull request task, optionally attached to a comment.",
+                              {"prId": S_ID, "content": S_STR, "commentId": S_ID}, ["prId", "content"]),
+    "resolvePullRequestTask": ("write", "Resolve (default) or reopen a pull request task.",
+                               {"prId": S_ID, "taskId": S_ID, "resolved": S_BOOL}, ["prId", "taskId"]),
+    "setCommitBuildStatus": ("write", "Create or update a commit build status identified by key.", {
+        "commit": S_STR, "key": S_STR, "state": {"type": "string", "enum": list(BUILD_STATES)},
+        "url": S_STR, "name": S_STR, "description": S_STR, "refname": S_STR,
+    }, ["commit", "key", "state", "url"]),
+    "mergePullRequest": ("irreversible", (
+        "Merge an OPEN pull request. expectedSourceCommit must be the source commit hash "
+        "you reviewed; the merge is refused if the PR head moved."), {
+        "prId": S_ID, "expectedSourceCommit": S_STR,
+        "mergeStrategy": {"type": "string", "enum": list(MERGE_STRATEGIES)},
+        "message": S_STR, "closeSourceBranch": S_BOOL,
+    }, ["prId", "expectedSourceCommit"]),
+    "declinePullRequest": ("irreversible", "Decline an OPEN pull request (cannot be reopened).",
+                           {"prId": S_ID}, ["prId"]),
+    "stopPipeline": ("irreversible", "Stop a running pipeline.", {"pipelineUuid": S_STR}, ["pipelineUuid"]),
+}
+
+TOOLS = [
+    {
+        "name": name,
+        "description": f"[{risk}] {desc}",
+        "inputSchema": {
+            "type": "object",
+            "properties": {**COMMON, **props},
+            "required": required,
+            "additionalProperties": False,
+        },
+    }
+    for name, (risk, desc, props, required) in SPEC.items()
+]
+RISK = {name: spec[0] for name, spec in SPEC.items()}
+
+# ------------------------------------------------------------ validation --
+
+SLUG = re.compile(r"[A-Za-z0-9_.~-]{1,100}")
+HASH = re.compile(r"[0-9a-f]{12,40}")
+UUID = re.compile(r"\{?([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\}?")
+BRANCH = re.compile(r"[A-Za-z0-9._/@+-]{1,200}")
+BUILD_KEY = re.compile(r"[A-Za-z0-9._:-]{1,100}")
+CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+def _int(raw: dict[str, Any], name: str, hi: int = 10**12) -> int:
+    v = raw[name]
+    if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= hi:
+        raise ValueError(f"invalid {name}: positive integer required")
+    return v
+
+
+def _text(raw: dict[str, Any], name: str, limit: int, *, multiline: bool = True) -> str:
+    v = raw[name]
+    if not isinstance(v, str) or not v.strip() or len(v) > limit:
+        raise ValueError(f"invalid {name}: non-empty string up to {limit} characters")
+    if CONTROL.search(v) or (not multiline and ("\n" in v or "\r" in v)):
+        raise ValueError(f"invalid {name}: control characters")
+    return v
+
+
+def _branch(raw: dict[str, Any], name: str) -> str:
+    v = raw[name]
+    if (not isinstance(v, str) or not BRANCH.fullmatch(v) or ".." in v or v.startswith(("-", "/"))
+            or v.endswith(("/", ".lock", ".")) or "//" in v or "@{" in v):
+        raise ValueError(f"invalid {name}")
+    return v
+
+
+def _bool(raw: dict[str, Any], name: str) -> bool:
+    if not isinstance(raw[name], bool):
+        raise ValueError(f"invalid {name}: boolean required")
+    return raw[name]
+
+
+def _enum(raw: dict[str, Any], name: str, allowed: tuple[str, ...]) -> str:
+    if raw[name] not in allowed:
+        raise ValueError(f"invalid {name}: choose one of {', '.join(allowed)}")
+    return raw[name]
+
+
+def validate(tool: str, raw: Any) -> dict[str, Any]:
+    if tool not in SPEC:
+        raise ValueError("unknown tool")
+    if not isinstance(raw, dict):
+        raise ValueError("tool arguments must be an object")
+    schema = next(t for t in TOOLS if t["name"] == tool)["inputSchema"]
+    if set(raw) - set(schema["properties"]):
+        raise ValueError("unknown or forbidden arguments")
+    missing = [n for n in schema["required"] if n not in raw]
+    if missing:
+        raise ValueError("missing required arguments: " + ", ".join(missing))
+    out: dict[str, Any] = {}
+    for name, env_name in (("workspaceId", "BITBUCKET_WORKSPACE"), ("repoId", "BITBUCKET_REPOSITORY")):
+        value = raw.get(name, os.environ.get(env_name, ""))
+        if not value:
+            raise ValueError(f"{env_name} is required")
+        if not isinstance(value, str) or value in (".", "..") or not SLUG.fullmatch(value):
+            raise ValueError(f"invalid {name}")
+        out[name] = value
+    for name in raw:
+        if name in out:
+            continue
+        if name in ("prId", "commentId", "taskId", "parentId"):
+            out[name] = _int(raw, name)
+        elif name == "line":
+            out[name] = _int(raw, name, 10**7)
+        elif name == "page":
+            out[name] = _int(raw, name, 10_000)
+        elif name == "pagelen":
+            out[name] = _int(raw, name, 50)
+        elif name == "state":
+            out[name] = _enum(raw, name, PR_STATES if tool == "listPullRequests" else BUILD_STATES)
+        elif name == "side":
+            out[name] = _enum(raw, name, ("to", "from"))
+        elif name == "mergeStrategy":
+            out[name] = _enum(raw, name, MERGE_STRATEGIES)
+        elif name in ("commit", "expectedSourceCommit"):
+            v = raw[name]
+            if not isinstance(v, str) or not HASH.fullmatch(v):
+                raise ValueError(f"invalid {name}: 12-40 lowercase hex characters")
+            out[name] = v
+        elif name == "pipelineUuid":
+            v = raw[name]
+            m = UUID.fullmatch(v) if isinstance(v, str) else None
+            if not m:
+                raise ValueError("invalid pipelineUuid")
+            out[name] = "{" + m.group(1).lower() + "}"
+        elif name == "reviewers":
+            v = raw[name]
+            if not isinstance(v, list) or len(v) > 20:
+                raise ValueError("invalid reviewers")
+            uuids = []
+            for item in v:
+                m = UUID.fullmatch(item) if isinstance(item, str) else None
+                if not m:
+                    raise ValueError("invalid reviewers: account UUIDs required")
+                uuids.append("{" + m.group(1).lower() + "}")
+            out[name] = uuids
+        elif name in ("sourceBranch", "destinationBranch", "refname"):
+            out[name] = _branch(raw, name)
+        elif name in ("closeSourceBranch", "draft", "resolved", "includeDescription"):
+            out[name] = _bool(raw, name)
+        elif name == "title":
+            out[name] = _text(raw, name, 255, multiline=False)
+        elif name == "name":
+            out[name] = _text(raw, name, 255, multiline=False)
+        elif name == "key":
+            v = raw[name]
+            if not isinstance(v, str) or not BUILD_KEY.fullmatch(v):
+                raise ValueError("invalid key")
+            out[name] = v
+        elif name == "url":
+            v = raw[name]
+            parsed = urllib.parse.urlsplit(v) if isinstance(v, str) else None
+            if (not parsed or parsed.scheme != "https" or not parsed.hostname or parsed.username
+                    or parsed.password or len(v) > 2000 or CONTROL.search(v) or any(c.isspace() for c in v)):
+                raise ValueError("invalid url: https URL without credentials required")
+            out[name] = v
+        elif name in ("description", "content", "message"):
+            limit = 255 if tool == "setCommitBuildStatus" else MAX_BODY
+            v = raw[name]
+            if name == "description" and tool != "setCommitBuildStatus" and v == "":
+                out[name] = v  # allow clearing a PR description
+            else:
+                out[name] = _text(raw, name, limit)
+        elif name == "path":
+            v = raw[name]
+            if (not isinstance(v, str) or not v or len(v) > 1000 or CONTROL.search(v)
+                    or v.startswith("/") or ".." in v.split("/")):
+                raise ValueError("invalid path: repository-relative file path required")
+            out[name] = v
+        else:  # pragma: no cover - schema and validator must stay in sync
+            raise ValueError(f"unsupported argument {name}")
+    if tool == "addPullRequestComment" and (("path" in out) != ("line" in out)):
+        raise ValueError("inline comments need both path and line")
+    if "side" in out and "path" not in out:
+        raise ValueError("side requires path and line")
+    if tool == "updatePullRequest" and not set(out) & {"title", "description", "destinationBranch", "draft"}:
+        raise ValueError("nothing to update")
+    return out
+
+
+# ------------------------------------------------------------- transport --
+
+def _credentials() -> str:
+    email = os.environ.get("ATLASSIAN_USER_EMAIL")
+    token = os.environ.get("BITBUCKET_MCP_TOKEN") or os.environ.get("BITBUCKET_READ_TOKEN")
+    if not email or not token:
+        raise BackendError("Bitbucket REST runtime credentials unavailable "
+                           "(ATLASSIAN_USER_EMAIL + BITBUCKET_MCP_TOKEN)")
+    return base64.b64encode(f"{email}:{token}".encode()).decode("ascii")
+
+
+def urllib_transport(method: str, url: str, body: bytes | None,
+                     headers: dict[str, str]) -> tuple[int, str]:
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            return response.status, response.read(MAX_RESPONSE).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            text = exc.read(4096).decode("utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - error bodies are best effort
+            text = ""
+        return exc.code, text
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise BackendError(f"Bitbucket REST transport unavailable ({type(exc).__name__})") from None
+
+
+# Replaced by the offline tests; signature (method, url, body, headers).
+TRANSPORT: Callable[[str, str, bytes | None, dict[str, str]], tuple[int, str]] = urllib_transport
+
+
+def api(method: str, path: str, *, params: dict[str, Any] | None = None,
+        body: Any = None, raw: bool = False) -> Any:
+    url = REST_ENDPOINT + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    headers = {"Authorization": f"Basic {_credentials()}",
+               "Accept": "text/plain" if raw else "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body, ensure_ascii=False).encode()
+        headers["Content-Type"] = "application/json"
+    status, text = TRANSPORT(method, url, data, headers)
+    if status >= 400:
+        detail = ""
+        try:
+            err = json.loads(text).get("error", {})
+            if isinstance(err, dict) and isinstance(err.get("message"), str):
+                detail = ": " + CONTROL.sub(" ", err["message"])[:240]
+        except (ValueError, AttributeError):
+            pass
+        raise BackendError(f"Bitbucket REST {method} HTTP {status}{detail}")
+    if raw:
+        return text
+    if not text.strip():
+        return {"_status": status}
+    try:
+        return json.loads(text)
+    except ValueError:
+        raise BackendError(f"Bitbucket REST {method} returned non-JSON") from None
+
+
+# ---------------------------------------------------------------- output --
+
+def fail(message: str) -> dict[str, Any]:
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
+def _clip(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f" [... {len(text) - limit} more characters]"
+
+
+def _slim(value: Any, limit: int = FIELD_LIMIT) -> Any:
+    """Drop links, HTML renderings and type tags; clip every string field."""
+    if isinstance(value, str):
+        return _clip(value, limit)
+    if isinstance(value, list):
+        return [_slim(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    if "raw" in value and ("html" in value or "markup" in value):
+        return _slim(value.get("raw"), limit)
+    if isinstance(value.get("display_name"), str) and ("uuid" in value or "account_id" in value):
+        return _clip(value["display_name"], 200)
+    out = {}
+    for key, v in value.items():
+        if key in ("links", "type", "rendered"):
+            continue
+        out[key] = _slim(v, DESCRIPTION_LIMIT if key == "description" else FIELD_LIMIT)
+    href = _get(value, "links", "html", "href")
+    if isinstance(href, str) and "url" not in out:
+        out["url"] = href
+    return out
+
+
+def next_page(obj: Any) -> int | None:
+    nxt = obj.get("next") if isinstance(obj, dict) else None
+    if not isinstance(nxt, str):
+        return None
+    try:
+        return int(urllib.parse.parse_qs(urllib.parse.urlsplit(nxt).query)["page"][0])
+    except (KeyError, IndexError, ValueError):
+        return None
+
+
+def listing(obj: Any, values: list[Any]) -> dict[str, Any]:
+    return {"page": obj.get("page"), "pagelen": obj.get("pagelen"), "size": obj.get("size"),
+            "nextPage": next_page(obj), "next": obj.get("next"), "values": values}
+
+
+def result_text(value: Any) -> dict[str, Any]:
+    """Return complete, valid JSON within MAX_TEXT; never cut a document mid-way."""
+    if isinstance(value, str):
+        if len(value) <= MAX_TEXT:
+            return {"content": [{"type": "text", "text": value}], "isError": False}
+        value = {"truncated": True, "totalCharacters": len(value), "text": value[:MAX_TEXT // 2]}
+    value = _slim(value)
+    text = json.dumps(value, ensure_ascii=False)
+    if len(text) > MAX_TEXT and isinstance(value, dict) and isinstance(value.get("values"), list):
+        values = value["values"]
+        omitted = 0
+        while values and len(text) > MAX_TEXT:
+            values.pop()
+            omitted += 1
+            value["omittedValues"] = omitted
+            value["truncated"] = True
+            value["hint"] = "omitted values are not on nextPage; retry this page with a smaller pagelen"
+            text = json.dumps(value, ensure_ascii=False)
+    if len(text) > MAX_TEXT:
+        return fail("Bitbucket result exceeds the output budget even after clipping fields")
+    return {"content": [{"type": "text", "text": text}], "isError": False}
+
+
+def _get(obj: Any, *path: str) -> Any:
+    for key in path:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(key)
+    return obj
+
+
+PR_LIST_FIELDS = ",".join(["next", "page", "pagelen", "size"] + [f"values.{f}" for f in (
+    "id", "title", "state", "draft", "author.display_name", "source.branch.name",
+    "source.commit.hash", "destination.branch.name", "destination.commit.hash",
+    "created_on", "updated_on", "comment_count", "task_count", "links.html.href")])
+
+
+def pr_item(pr: dict[str, Any], description: bool) -> dict[str, Any]:
+    item = {
+        "id": pr.get("id"),
+        "title": _clip(pr["title"], 300) if isinstance(pr.get("title"), str) else None,
+        "state": pr.get("state"),
+        "draft": pr.get("draft"),
+        "author": _get(pr, "author", "display_name"),
+        "source": {"branch": _get(pr, "source", "branch", "name"),
+                   "commit": _get(pr, "source", "commit", "hash")},
+        "destination": {"branch": _get(pr, "destination", "branch", "name"),
+                        "commit": _get(pr, "destination", "commit", "hash")},
+        "created_on": pr.get("created_on"),
+        "updated_on": pr.get("updated_on"),
+        "comment_count": pr.get("comment_count"),
+        "task_count": pr.get("task_count"),
+        "url": _get(pr, "links", "html", "href"),
+    }
+    if description:
+        text = pr.get("description")
+        item["description"] = _clip(text, DESCRIPTION_LIMIT) if isinstance(text, str) else None
+    return item
+
+
+def pr_summary(pr: Any, description: bool = False) -> dict[str, Any]:
+    if not isinstance(pr, dict):
+        return {}
+    summary = pr_item(pr, False)
+    summary["merge_commit"] = _get(pr, "merge_commit", "hash")
+    summary["participants"] = [
+        {"name": _get(p, "user", "display_name"), "role": p.get("role"),
+         "approved": p.get("approved"), "state": p.get("state")}
+        for p in pr.get("participants", []) if isinstance(p, dict)
+    ]
+    if description:
+        text = pr.get("description")
+        summary["description"] = _clip(text, DESCRIPTION_LIMIT) if isinstance(text, str) else None
+    return summary
+
+
+def pr_listing(obj: Any, description: bool) -> dict[str, Any]:
+    if not isinstance(obj, dict) or not isinstance(obj.get("values"), list):
+        return fail("Bitbucket PR list: response was not a complete JSON list")
+    prs = []
+    for item in obj["values"]:
+        if not isinstance(item, dict) or type(item.get("id")) is not int or item["id"] < 1:
+            return fail("Bitbucket PR list: invalid PR record")
+        prs.append(pr_item(item, description))
+    return result_text(listing(obj, prs))
+
+
+def paged(obj: Any) -> dict[str, Any]:
+    if isinstance(obj, dict) and isinstance(obj.get("values"), list):
+        return result_text(listing(obj, obj["values"]))
+    return result_text(obj)
+
+
+def _same_commit(a: Any, b: str) -> bool:
+    # Bitbucket PR objects carry 12-character abbreviated hashes.
+    if not isinstance(a, str) or len(a) < 12:
+        return False
+    n = min(len(a), len(b))
+    return a[:n].lower() == b[:n].lower()
+
+
+# --------------------------------------------------------------- actions --
+
+def run_tool(tool: str, a: dict[str, Any]) -> dict[str, Any]:
+    repo = (f"/repositories/{urllib.parse.quote(a['workspaceId'], safe='')}"
+            f"/{urllib.parse.quote(a['repoId'], safe='')}")
+    pr = f"{repo}/pullrequests/{a['prId']}" if "prId" in a else None
+    paging = {k: a[k] for k in ("page", "pagelen") if k in a}
+    paging.setdefault("pagelen", 20)
+
+    def read_pr() -> dict[str, Any]:
+        return pr_summary(api("GET", pr))
+
+    if tool == "listPullRequests":
+        params = dict(paging)
+        if "state" in a:
+            params["state"] = a["state"]
+        description = a.get("includeDescription", False)
+        params["fields"] = PR_LIST_FIELDS + (",values.description" if description else "")
+        return pr_listing(api("GET", f"{repo}/pullrequests", params=params), description)
+    if tool == "getPullRequest":
+        return result_text(pr_summary(api("GET", pr), a.get("includeDescription", True)))
+    if tool == "getPullRequestDiff":
+        return result_text(api("GET", f"{pr}/diff", raw=True))
+    if tool == "listPullRequestComments":
+        return paged(api("GET", f"{pr}/comments", params=paging))
+    if tool == "listPullRequestTasks":
+        return paged(api("GET", f"{pr}/tasks", params=paging))
+    if tool == "listCommitStatuses":
+        return paged(api("GET", f"{repo}/commit/{a['commit']}/statuses", params=paging))
+    if tool == "listPipelines":
+        return paged(api("GET", f"{repo}/pipelines", params={**paging, "sort": "-created_on"}))
+    if tool == "getPipeline":
+        return result_text(api("GET", f"{repo}/pipelines/{urllib.parse.quote(a['pipelineUuid'], safe='')}"))
+
+    if tool == "createPullRequest":
+        body: dict[str, Any] = {"title": a["title"], "source": {"branch": {"name": a["sourceBranch"]}}}
+        if "destinationBranch" in a:
+            body["destination"] = {"branch": {"name": a["destinationBranch"]}}
+        if "description" in a:
+            body["description"] = a["description"]
+        if "closeSourceBranch" in a:
+            body["close_source_branch"] = a["closeSourceBranch"]
+        if "draft" in a:
+            body["draft"] = a["draft"]
+        if "reviewers" in a:
+            body["reviewers"] = [{"uuid": u} for u in a["reviewers"]]
+        created = api("POST", f"{repo}/pullrequests", body=body)
+        new_id = created.get("id") if isinstance(created, dict) else None
+        if type(new_id) is not int:
+            raise BackendError("Bitbucket did not return the new pull request id")
+        return result_text({"created": True,
+                            "pullRequest": pr_summary(api("GET", f"{repo}/pullrequests/{new_id}"))})
+    if tool == "updatePullRequest":
+        body = {}
+        if "title" in a:
+            body["title"] = a["title"]
+        if "description" in a:
+            body["description"] = a["description"]
+        if "destinationBranch" in a:
+            body["destination"] = {"branch": {"name": a["destinationBranch"]}}
+        if "draft" in a:
+            body["draft"] = a["draft"]
+        api("PUT", pr, body=body)
+        return result_text({"updated": True, "pullRequest": read_pr()})
+    if tool == "addPullRequestComment":
+        body = {"content": {"raw": a["content"]}}
+        if "path" in a:
+            body["inline"] = {"path": a["path"], a.get("side", "to"): a["line"]}
+        if "parentId" in a:
+            body["parent"] = {"id": a["parentId"]}
+        created = api("POST", f"{pr}/comments", body=body)
+        cid = created.get("id") if isinstance(created, dict) else None
+        if type(cid) is not int:
+            raise BackendError("Bitbucket did not return the new comment id")
+        return result_text({"created": True, "comment": api("GET", f"{pr}/comments/{cid}")})
+    if tool == "updatePullRequestComment":
+        api("PUT", f"{pr}/comments/{a['commentId']}", body={"content": {"raw": a["content"]}})
+        return result_text({"updated": True, "comment": api("GET", f"{pr}/comments/{a['commentId']}")})
+    if tool in ("resolvePullRequestComment", "reopenPullRequestComment"):
+        method = "POST" if tool == "resolvePullRequestComment" else "DELETE"
+        api(method, f"{pr}/comments/{a['commentId']}/resolve")
+        comment = api("GET", f"{pr}/comments/{a['commentId']}")
+        return result_text({"commentId": a["commentId"],
+                            "resolved": bool(_get(comment, "resolution")),
+                            "resolution": _get(comment, "resolution")})
+    if tool in ("approvePullRequest", "unapprovePullRequest",
+                "requestPullRequestChanges", "withdrawPullRequestChangeRequest"):
+        method, suffix = {
+            "approvePullRequest": ("POST", "approve"),
+            "unapprovePullRequest": ("DELETE", "approve"),
+            "requestPullRequestChanges": ("POST", "request-changes"),
+            "withdrawPullRequestChangeRequest": ("DELETE", "request-changes"),
+        }[tool]
+        api(method, f"{pr}/{suffix}")
+        return result_text({"done": tool, "pullRequest": read_pr()})
+    if tool == "createPullRequestTask":
+        body = {"content": {"raw": a["content"]}}
+        if "commentId" in a:
+            body["comment"] = {"id": a["commentId"]}
+        created = api("POST", f"{pr}/tasks", body=body)
+        tid = created.get("id") if isinstance(created, dict) else None
+        if type(tid) is not int:
+            raise BackendError("Bitbucket did not return the new task id")
+        return result_text({"created": True, "task": api("GET", f"{pr}/tasks/{tid}")})
+    if tool == "resolvePullRequestTask":
+        state = "RESOLVED" if a.get("resolved", True) else "UNRESOLVED"
+        api("PUT", f"{pr}/tasks/{a['taskId']}", body={"state": state})
+        task = api("GET", f"{pr}/tasks/{a['taskId']}")
+        return result_text({"taskId": a["taskId"], "state": _get(task, "state"), "task": task})
+    if tool == "setCommitBuildStatus":
+        body = {"key": a["key"], "state": a["state"], "url": a["url"]}
+        for name in ("name", "description", "refname"):
+            if name in a:
+                body[name] = a[name]
+        base = f"{repo}/commit/{a['commit']}/statuses/build"
+        api("POST", base, body=body)
+        status = api("GET", f"{base}/{urllib.parse.quote(a['key'], safe='')}")
+        return result_text({"key": _get(status, "key"), "state": _get(status, "state"),
+                            "url": _get(status, "url"), "name": _get(status, "name"),
+                            "updated_on": _get(status, "updated_on")})
+
+    if tool == "mergePullRequest":
+        current = api("GET", pr)
+        if _get(current, "state") != "OPEN":
+            return fail(f"refused: pull request is {_get(current, 'state')}, not OPEN")
+        head = _get(current, "source", "commit", "hash")
+        if not _same_commit(head, a["expectedSourceCommit"]):
+            return fail(f"refused: pull request source moved to {head}; review it and retry "
+                        "with the new expectedSourceCommit")
+        body = {}
+        if "mergeStrategy" in a:
+            body["merge_strategy"] = a["mergeStrategy"]
+        if "message" in a:
+            body["message"] = a["message"]
+        if "closeSourceBranch" in a:
+            body["close_source_branch"] = a["closeSourceBranch"]
+        response = api("POST", f"{pr}/merge", body=body)
+        pending = isinstance(response, dict) and response.get("_status") == 202
+        return result_text({"merge": "pending" if pending else "requested", "pullRequest": read_pr()})
+    if tool == "declinePullRequest":
+        current = api("GET", pr)
+        if _get(current, "state") != "OPEN":
+            return fail(f"refused: pull request is {_get(current, 'state')}, not OPEN")
+        api("POST", f"{pr}/decline")
+        return result_text({"declined": True, "pullRequest": read_pr()})
+    if tool == "stopPipeline":
+        path = f"{repo}/pipelines/{urllib.parse.quote(a['pipelineUuid'], safe='')}"
+        api("POST", f"{path}/stopPipeline")
+        pipe = api("GET", path)
+        return result_text({"pipelineUuid": a["pipelineUuid"], "build_number": _get(pipe, "build_number"),
+                            "state": _get(pipe, "state")})
+    raise BackendError("unhandled tool")  # pragma: no cover
+
+
+def handle_tool(tool: str, args: Any) -> dict[str, Any]:
+    try:
+        clean = validate(tool, args)
+    except ValueError as exc:
+        return fail(str(exc))
+    try:
+        return run_tool(tool, clean)
+    except BackendError as exc:
+        return fail(str(exc))
+
+
+def dispatch(request: dict[str, Any]) -> dict[str, Any] | None:
+    rid = request.get("id")
+    method = request.get("method")
+    if method == "notifications/initialized" or rid is None:
+        return None
+    response: dict[str, Any] = {"jsonrpc": "2.0", "id": rid}
+    if method == "initialize":
+        response["result"] = {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": SERVER_NAME, "version": "2.0.0"},
+        }
+    elif method == "ping":
+        response["result"] = {}
+    elif method == "tools/list":
+        response["result"] = {"tools": TOOLS}
+    elif method == "tools/call":
+        params = request.get("params")
+        if not isinstance(params, dict):
+            params = {}
+        tool = params.get("name", "")
+        if tool not in SPEC:
+            response["error"] = {"code": -32601, "message": "unknown tool"}
+        else:
+            response["result"] = handle_tool(tool, params.get("arguments", {}))
+    else:
+        response["error"] = {"code": -32601, "message": "unknown method"}
+    return response
+
+
+def selftest() -> None:
+    """Minimal offline sanity check; full coverage lives in .nix/tests/bitbucket-mcp-test.py."""
+    def no_network(*_: Any) -> tuple[int, str]:
+        raise AssertionError("network reached")
+
+    global TRANSPORT
+    TRANSPORT = no_network
+    assert len(TOOLS) == len(SPEC) and {t["name"] for t in TOOLS} == set(SPEC)
+    assert {n for n, r in RISK.items() if r == "irreversible"} == {
+        "mergePullRequest", "declinePullRequest", "stopPipeline"}
+    os.environ["BITBUCKET_WORKSPACE"] = "workspace-example"
+    os.environ["BITBUCKET_REPOSITORY"] = "repo-example"
+    for tool, args in (("getPullRequest", {"prId": 0}),
+                       ("getPullRequest", {"prId": 1, "url": "http://localhost"}),
+                       ("getPullRequest", {"prId": 1, "workspaceId": ".."}),
+                       ("mergePullRequest", {"prId": 1}),
+                       ("mergePullRequest", {"prId": 1, "expectedSourceCommit": "HEAD"}),
+                       ("stopPipeline", {"pipelineUuid": "../x"})):
+        assert handle_tool(tool, args)["isError"], (tool, args)
+    assert dispatch({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    print(f"{SERVER_NAME}: offline selftest PASS")
+
+
+def main() -> None:
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+        return
+    try:
+        load_private_config()
+    except RuntimeError as exc:
+        print(f"{SERVER_NAME}: {exc}", file=sys.stderr)
+        raise SystemExit(1)
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        try:
+            message = json.loads(line)
+            if not isinstance(message, dict):
+                continue
+            response = dispatch(message)
+            if response is not None:
+                print(json.dumps(response, separators=(",", ":"), ensure_ascii=False), flush=True)
+        except (ValueError, TypeError):
+            print(json.dumps({
+                "jsonrpc": "2.0", "id": None,
+                "error": {"code": -32700, "message": "invalid request"},
+            }), flush=True)
+
+
+if __name__ == "__main__":
+    main()

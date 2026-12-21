@@ -581,18 +581,20 @@
                   archive-pack-test
                   touch $out
                 '';
-            # Pure offline contract: unsafe Bitbucket mutations are rejected
-            # before either API backend is reached.
-            bitbucket-read-mcp-contract =
-              pkgs.runCommand "bitbucket-read-mcp-contract"
+            # Pure offline contract: every Bitbucket MCP tool is validated and
+            # exercised against a mocked HTTP layer; no network or credentials.
+            bitbucket-mcp-contract =
+              pkgs.runCommand "bitbucket-mcp-contract"
                 {
                   nativeBuildInputs = [ pkgs.python3 ];
-                  bridge = ./.local/bin/bitbucket-read-mcp;
-                  smokeProbe = ./.local/bin/bitbucket-read-mcp-smoke-test;
+                  bridge = ./.local/bin/bitbucket-mcp;
+                  unitTest = ./.nix/tests/bitbucket-mcp-test.py;
+                  smokeProbe = ./.local/bin/bitbucket-mcp-smoke-test;
                   agentProbe = ./.local/bin/coding-agents-smoke-test;
                 }
                 ''
                   python3 "$bridge" --selftest
+                  python3 -B "$unitTest" "$bridge"
                   python3 "$smokeProbe" --selftest
                   python3 "$agentProbe" --selftest
                   touch $out
@@ -647,15 +649,21 @@
                       )
                   if "atlassian_token" in mcp:
                       sys.exit("FAIL: duplicate atlassian_token MCP is not allowed")
-                  bb = mcp.get("bitbucket_read") or {}
+                  if "bitbucket_read" in mcp:
+                      sys.exit("FAIL: retired bitbucket_read MCP must not be configured")
+                  bb = mcp.get("bitbucket") or {}
                   if bb.get("type") != "local" or not bb.get("enabled", False):
-                      sys.exit("FAIL: bitbucket_read local MCP must be enabled")
-                  expected_command = ["sh", "-c", 'exec "$HOME/.local/bin/bitbucket-read-mcp"']
+                      sys.exit("FAIL: bitbucket local MCP must be enabled")
+                  expected_command = ["sh", "-c", 'exec "$HOME/.local/bin/bitbucket-mcp"']
                   if bb.get("command") != expected_command:
-                      sys.exit("FAIL: bitbucket_read MCP command differs from tracked read-only bridge")
+                      sys.exit("FAIL: bitbucket MCP command differs from tracked bridge")
                   if bb.get("environment") or bb.get("headers"):
-                      sys.exit("FAIL: bitbucket_read MCP must inherit runtime credentials, not store secrets")
-                  print("opencode-mcp-atlassian-config: token via environment + Bitbucket read-only; no inline secrets")
+                      sys.exit("FAIL: bitbucket MCP must inherit runtime credentials, not store secrets")
+                  permission = data.get("permission") or {}
+                  for tool in ("mergePullRequest", "declinePullRequest", "stopPipeline"):
+                      if permission.get("bitbucket_" + tool) != "ask":
+                          sys.exit(f"FAIL: irreversible bitbucket_{tool} must require confirmation (ask)")
+                  print("opencode-mcp-atlassian-config: token via environment + Bitbucket irreversible tools ask; no inline secrets")
                   PY
                   python3 -B "$policyTest" "$src" "$policySkill" "$readProbe"
                   touch $out

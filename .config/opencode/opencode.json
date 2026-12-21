@@ -177,7 +177,10 @@
 			"/nix/store/**": "allow"
 		},
 		"atlassian_executeWrite": "ask",
-		"atlassian_executeDestructive": "ask"
+		"atlassian_executeDestructive": "ask",
+		"bitbucket_mergePullRequest": "ask",
+		"bitbucket_declinePullRequest": "ask",
+		"bitbucket_stopPipeline": "ask"
 	},
 	"mcp": {
 		"atlassian": {
@@ -189,12 +192,12 @@
 			},
 			"enabled": true
 		},
-		"bitbucket_read": {
+		"bitbucket": {
 			"type": "local",
 			"command": [
 				"sh",
 				"-c",
-				"exec \"$HOME/.local/bin/bitbucket-read-mcp\""
+				"exec \"$HOME/.local/bin/bitbucket-mcp\""
 			],
 			"enabled": true,
 			"timeout": 30000
