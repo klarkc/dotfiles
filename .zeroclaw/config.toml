@@ -13,6 +13,19 @@ temperature = 0.7
 timeout_secs = 86400
 uri = "http://localhost:8000/v1"
 
+[providers.models.opencode_acp.local]
+# Bare name: resolved from the service PATH (~/.nix-profile/bin first).
+binary_path = "opencode"
+working_directory = "${OPTMEM_HOME}"
+# The opencode client finds the shared background service through these.
+env_passthrough = ["HOME", "PATH", "XDG_RUNTIME_DIR"]
+# OpenCode agent with every MCP write on ask (see .config/opencode/opencode.json).
+agent = "zeroclaw"
+permission = "ask"
+permission_timeout_secs = 300
+sessions_tool = true
+timeout_secs = 86400
+
 [providers.transcription.groq.default]
 api_url = "https://api.groq.com/openai/v1/audio/transcriptions"
 model = "whisper-large-v3-turbo"
@@ -33,7 +46,10 @@ collection = "zeroclaw_memories"
 
 [agents.default]
 mcp_bundles = ["optmem"]
-model_provider = "vllm.default"
+# The brain is OpenCode over ACP (local patch .nix/zeroclaw-opencode-acp.patch):
+# it follows OpenCode's default model (llm-config), uses OpenCode's MCPs, and
+# its permission requests become ZeroClaw approvals (Discord buttons).
+model_provider = "opencode_acp.local"
 risk_profile = "default"
 runtime_profile = "default"
 
@@ -383,6 +399,14 @@ idempotency_ttl_secs = 300
 idempotency_max_keys = 10000
 session_persistence = true
 session_ttl_hours = 0
+
+# Deterministic loopback alerts (local patch .nix/zeroclaw-opencode-acp.patch):
+# POST /api/notify with a paired bearer delivers text to this channel and
+# recipient without a model turn. Rendered from ~/.profile_override by
+# .nix/zeroclaw-private-config.py; empty here disables the route.
+[gateway.notify]
+channel = ""
+recipient = ""
 
 [gateway.pairing_dashboard]
 code_ttl_secs = 600

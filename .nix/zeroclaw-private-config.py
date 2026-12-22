@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Render ZeroClaw's private runtime TOML without persisting host identifiers."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -80,6 +81,12 @@ def render(template_path=TEMPLATE, runtime_base=None):
     peers = _ids(values.get("ZEROCLAW_DISCORD_PEER_IDS_JSON", ""), "ZEROCLAW_DISCORD_PEER_IDS_JSON")
     token = values.get("DISCORD_BOT", "")
     discord_enabled = bool(token and guilds and peers)
+    # Loopback alerts: a locally generated value, stored only in the private
+    # profile; the rendered config keeps just its SHA-256 as a paired token.
+    notify_token = values.get("ZEROCLAW_NOTIFY_TOKEN", "")
+    if notify_token and (len(notify_token) < 32 or any(c.isspace() for c in notify_token)):
+        raise ValueError("ZEROCLAW_NOTIFY_TOKEN must be at least 32 non-space characters")
+    notify_enabled = bool(discord_enabled and notify_token)
     read_only_roots = _json_env(
         values, "ZEROCLAW_READ_ONLY_ROOTS_JSON", DEFAULT_READ_ONLY_ROOTS
     )
@@ -94,11 +101,16 @@ def render(template_path=TEMPLATE, runtime_base=None):
         "external_peers": peers if discord_enabled else [],
         "allowed_roots": allowed_roots,
         "allowed_roots_read_only": read_only_roots,
+        "paired_tokens": [hashlib.sha256(notify_token.encode()).hexdigest()] if notify_enabled else [],
+        "channel": "discord.default" if notify_enabled else "",
+        "recipient": peers[0] if notify_enabled else "",
     }
     sections = {
         "[channels.discord.default]": {"enabled", "guild_ids"},
         "[peer_groups.discord_default]": {"external_peers"},
         "[risk_profiles.default]": {"allowed_roots", "allowed_roots_read_only"},
+        "[gateway]": {"paired_tokens"},
+        "[gateway.notify]": {"channel", "recipient"},
     }
     section_pattern = re.compile(r"(?ms)^\[([^\]\n]+)\]\s*\n(.*?)(?=^\[|\Z)")
     seen = set()

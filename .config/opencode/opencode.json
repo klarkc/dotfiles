@@ -164,6 +164,37 @@
 			"top_p": 0.7,
 			"model": "claude-agent/opus",
 			"variant": "medium"
+		},
+		"zeroclaw": {
+			"description": "Autonomous assistant session driven by ZeroClaw over ACP; every MCP write asks the human through ZeroClaw's approvals.",
+			"mode": "primary",
+			"permission": {
+				"atlassian_addGraphContext": "ask",
+				"atlassian_addOrEditJiraIssueComment": "ask",
+				"atlassian_createConfluenceContent": "ask",
+				"atlassian_createJiraIssue": "ask",
+				"atlassian_editJiraIssue": "ask",
+				"atlassian_executeDestructive": "ask",
+				"atlassian_executeWrite": "ask",
+				"atlassian_transitionJiraIssue": "ask",
+				"atlassian_updateConfluenceContent": "ask",
+				"bitbucket_addPullRequestComment": "ask",
+				"bitbucket_approvePullRequest": "ask",
+				"bitbucket_createPullRequest": "ask",
+				"bitbucket_createPullRequestTask": "ask",
+				"bitbucket_declinePullRequest": "ask",
+				"bitbucket_mergePullRequest": "ask",
+				"bitbucket_reopenPullRequestComment": "ask",
+				"bitbucket_requestPullRequestChanges": "ask",
+				"bitbucket_resolvePullRequestComment": "ask",
+				"bitbucket_resolvePullRequestTask": "ask",
+				"bitbucket_setCommitBuildStatus": "ask",
+				"bitbucket_stopPipeline": "ask",
+				"bitbucket_unapprovePullRequest": "ask",
+				"bitbucket_updatePullRequest": "ask",
+				"bitbucket_updatePullRequestComment": "ask",
+				"bitbucket_withdrawPullRequestChangeRequest": "ask"
+			}
 		}
 	},
 	"permission": {

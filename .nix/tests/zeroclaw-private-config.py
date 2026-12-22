@@ -26,7 +26,7 @@ def write_profile(home, values):
     return path
 
 
-def check(enabled):
+def check(enabled, notify=False):
     with tempfile.TemporaryDirectory(prefix="zeroclaw-private-config-") as temporary:
         base = Path(temporary)
         home = base / "synthetic-home"
@@ -40,6 +40,8 @@ def check(enabled):
                 ZEROCLAW_DISCORD_GUILD_IDS_JSON='["123456789012345678"]',
                 ZEROCLAW_DISCORD_PEER_IDS_JSON='["234567890123456789"]',
             )
+        if notify:
+            values["ZEROCLAW_NOTIFY_TOKEN"] = "synthetic-notify-token-not-a-credential-0123"
         write_profile(home, values)
         original_home = os.environ.get("HOME")
         os.environ["HOME"] = str(home)
@@ -76,6 +78,14 @@ def check(enabled):
             "/proc/stat",
         ]
         assert str(Path.home()) not in config_text
+        gateway = config["gateway"]
+        if enabled and notify:
+            import hashlib
+            assert gateway["paired_tokens"] == [hashlib.sha256(values["ZEROCLAW_NOTIFY_TOKEN"].encode()).hexdigest()]
+            assert gateway["notify"] == {"channel": "discord.default", "recipient": "234567890123456789"}
+            assert values["ZEROCLAW_NOTIFY_TOKEN"] not in config_text
+        else:
+            assert gateway["paired_tokens"] == [] and gateway["notify"] == {"channel": "", "recipient": ""}
         assert "synthetic-token-not-a-credential" not in config_text
 
 
@@ -111,5 +121,7 @@ assert template["peer_groups"]["discord_default"]["external_peers"] == []
 assert str(Path.home()) not in template_text
 check(False)
 check(True)
+check(True, notify=True)
+check(False, notify=True)
 check_invalid_ids()
 print("zeroclaw-private-config: passed")

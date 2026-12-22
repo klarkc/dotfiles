@@ -277,6 +277,11 @@
               ./.nix/zeroclaw-nix-approvals.patch
               # At-most-once Discord MESSAGE_CREATE handling across Gateway replays.
               ./.nix/zeroclaw-discord-dedupe.patch
+              # OpenCode over ACP as a model provider, its permission requests
+              # forwarded to ZeroClaw approvals, the opencode_sessions tool and
+              # the loopback /api/notify route. Local; drop once upstream ships
+              # an equivalent (see the header of the patch).
+              ./.nix/zeroclaw-opencode-acp.patch
             ];
             cargoDeps = pkgs.rustPlatform.importCargoLock {
               lockFile = "${inputs.zeroclaw-src}/Cargo.lock";

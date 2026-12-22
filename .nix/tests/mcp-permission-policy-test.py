@@ -64,6 +64,11 @@ OPENCODE_ALLOW = {
     "bitbucket_setCommitBuildStatus",
 }
 
+# The autonomous assistant (ZeroClaw drives OpenCode over ACP with this agent):
+# every MCP write asks, so each one becomes an approval button for the human.
+ASSISTANT_AGENT = "zeroclaw"
+ASSISTANT_ASK = OPENCODE_ASK | OPENCODE_ALLOW
+
 
 def effective(policy, tool):
     """The rule OpenCode applies to a tool: exact key first, then wildcards."""
@@ -85,8 +90,15 @@ def check_config(data):
     }, "unexpected auth integration or committed secret"
     scopes = [("global", data.get("permission") or {})]
     scopes += [(name, agent.get("permission") or {}) for name, agent in (data.get("agent") or {}).items()]
+    assistant = (data.get("agent") or {}).get(ASSISTANT_AGENT)
+    assert isinstance(assistant, dict), f"{ASSISTANT_AGENT} agent missing"
+    assert "model" not in assistant, f"{ASSISTANT_AGENT} must follow the default model (llm-config)"
+    for tool in ASSISTANT_ASK:
+        assert (assistant.get("permission") or {}).get(tool) == "ask", f"{ASSISTANT_AGENT}: {tool} must be ask"
     for where, policy in scopes:
         assert isinstance(policy, dict), f"{where}: permission must be an object"
+        if where == ASSISTANT_AGENT:
+            continue
         for tool in OPENCODE_ASK:
             rule = effective(policy, tool) if where == "global" else policy.get(tool)
             assert rule in (("ask",) if where == "global" else (None, "ask", "deny")), f"{where}: {tool} must be ask"
@@ -154,6 +166,15 @@ class PolicyTests(unittest.TestCase):
             check_config(copy)
         copy = json.loads(json.dumps(data))
         copy["agent"]["build"]["permission"] = {"atlassian_executeDestructive": "allow"}
+        with self.assertRaises(AssertionError):
+            check_config(copy)
+        for tool in ASSISTANT_ASK:
+            copy = json.loads(json.dumps(data))
+            copy["agent"][ASSISTANT_AGENT]["permission"][tool] = "allow"
+            with self.subTest(assistant=tool), self.assertRaises(AssertionError):
+                check_config(copy)
+        copy = json.loads(json.dumps(data))
+        copy["agent"][ASSISTANT_AGENT]["model"] = "claude-agent/opus"
         with self.assertRaises(AssertionError):
             check_config(copy)
         copy = json.loads(json.dumps(data))

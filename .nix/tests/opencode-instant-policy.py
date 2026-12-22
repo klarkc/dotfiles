@@ -107,12 +107,16 @@ class InstantPolicyTest(unittest.TestCase):
         self.assertEqual(actual["permission"], self.data["permission"])
         self.assertEqual(actual["mcp"], self.data["mcp"])
         self.assertEqual(actual["provider"], self.data["provider"])
+        managed = {"build", "plan", "general", "explore", "title", "summary"}
         for name, agent in self.data["agent"].items():
-            if name != "compaction":
+            if name in managed:
                 self.assertEqual(actual["agent"][name]["model"], MODEL)
+            else:
+                # compaction and unmanaged agents (e.g. zeroclaw) inherit the
+                # session or global model, which the policy just set.
+                self.assertNotIn("model", actual["agent"][name])
             for key in agent.keys() - {"model", "variant"}:
                 self.assertEqual(actual["agent"][name][key], agent[key])
-        self.assertNotIn("model", actual["agent"]["compaction"])
 
     def test_keep_after_vllm_restart(self):
         self.save()

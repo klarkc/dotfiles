@@ -1,0 +1,3710 @@
+# Local ZeroClaw patch: OpenCode over ACP + provider approval bridge + /api/notify.
+#
+# Bump note: local only. Drop this patch once upstream ZeroClaw ships an
+# OpenCode/generic ACP model provider that forwards session/request_permission
+# to the human (channel approval) instead of a fixed answer. On every
+# ZeroClaw bump: apply after zeroclaw-readonly-roots, -context-overflow,
+# -nix-approvals and -discord-dedupe; recheck crates/zeroclaw-providers/src/
+# acp_cli/{protocol,process}.rs (shared reader/writer/process helpers),
+# runtime agent/turn/provider_call.rs (call_provider wrapper), the
+# for_each_model_provider_slot!/list_model_providers() tables, gateway
+# webhook auth/idempotency helpers, and run
+#   cargo test -p zeroclaw-api -p zeroclaw-config -p zeroclaw-providers --lib
+#   cargo test -p zeroclaw-runtime -p zeroclaw-gateway -p zeroclaw-channels --lib -- \
+#     approval_gate opencode api_notify provider_approval
+# OpenCode coupling (checked against 2.6.6): sessions ZeroClaw creates send
+# session/new.additionalDirectories = ["<working_directory>/.zeroclaw-acp"],
+# which OpenCode stores as session metadata `opencode.acp.additionalDirectories`
+# (packages/cli/src/acp/directories.ts; the cwd itself is dropped), and select
+# the OpenCode agent with session/set_mode {modeId = <agent>} (default
+# "zeroclaw"). Recheck both when bumping OpenCode.
+#
+diff --git a/crates/zeroclaw-api/src/attribution.rs b/crates/zeroclaw-api/src/attribution.rs
+index 6bc0f6798..870aa441c 100644
+--- a/crates/zeroclaw-api/src/attribution.rs
++++ b/crates/zeroclaw-api/src/attribution.rs
+@@ -264,6 +264,9 @@ pub enum ModelProviderKind {
+     Gemini,
+     GrokCli,
+     AntigravityCli,
++    /// Local patch: OpenCode over ACP.
++    #[strum(serialize = "opencode_acp")]
++    OpenCodeAcp,
+     GoogleAi,
+     Mistral,
+     Groq,
+diff --git a/crates/zeroclaw-api/src/lib.rs b/crates/zeroclaw-api/src/lib.rs
+index fb7e9db54..dfe73a6d3 100644
+--- a/crates/zeroclaw-api/src/lib.rs
++++ b/crates/zeroclaw-api/src/lib.rs
+@@ -24,6 +24,7 @@ pub mod platform;
+ pub mod plugin;
+ pub mod plugin_egress;
+ pub mod plugin_key;
++pub mod provider_approval;
+ pub mod principal;
+ pub mod runtime_status;
+ pub mod runtime_traits;
+diff --git a/crates/zeroclaw-api/src/provider_approval.rs b/crates/zeroclaw-api/src/provider_approval.rs
+new file mode 100644
+index 000000000..26d02731b
+--- /dev/null
++++ b/crates/zeroclaw-api/src/provider_approval.rs
+@@ -0,0 +1,262 @@
++//! Approval bridge for model providers that run an external agent.
++//!
++//! A provider that drives an external agent (for example an ACP subprocess)
++//! may receive permission requests for tools the external agent executes.
++//! Providers have no channel handle, so the turn that owns the provider call
++//! installs a bridge with [`serve_provider_approvals`]: while the provider
++//! future runs, [`request_provider_approval`] forwards requests to the turn's
++//! approval channel (Discord buttons, ACP `session/request_permission`, ...).
++//!
++//! Fail-closed contract: without a bridge, without an approval-capable
++//! channel, on channel error or on timeout, the caller receives a runtime
++//! `Deny`. A provider must never treat a missing answer as approval.
++
++use crate::channel::{
++    ApprovalSource, AttributedApprovalResponse, Channel, ChannelApprovalRequest,
++    ChannelApprovalResponse,
++};
++use std::future::Future;
++use std::time::Duration;
++use tokio::sync::{mpsc, oneshot};
++
++/// One provider-originated approval request awaiting the turn's channel.
++pub struct ProviderApprovalRequest {
++    pub request: ChannelApprovalRequest,
++    pub timeout: Duration,
++    respond: oneshot::Sender<AttributedApprovalResponse>,
++}
++
++tokio::task_local! {
++    static PROVIDER_APPROVAL_TX: mpsc::Sender<ProviderApprovalRequest>;
++}
++
++fn runtime_deny(source: ApprovalSource) -> AttributedApprovalResponse {
++    AttributedApprovalResponse::from_runtime(ChannelApprovalResponse::Deny, source)
++}
++
++/// Ask the operator of the current turn to approve an external agent's action.
++///
++/// Returns a runtime `Deny` when no bridge is installed for this task, when
++/// the bridge is gone, or when the channel cannot answer.
++pub async fn request_provider_approval(
++    request: ChannelApprovalRequest,
++    timeout: Duration,
++) -> AttributedApprovalResponse {
++    let Ok(sender) = PROVIDER_APPROVAL_TX.try_with(Clone::clone) else {
++        return runtime_deny(ApprovalSource::Unavailable);
++    };
++    let (respond, answer) = oneshot::channel();
++    if sender
++        .send(ProviderApprovalRequest {
++            request,
++            timeout,
++            respond,
++        })
++        .await
++        .is_err()
++    {
++        return runtime_deny(ApprovalSource::Unavailable);
++    }
++    answer
++        .await
++        .unwrap_or_else(|_| runtime_deny(ApprovalSource::Unreachable))
++}
++
++/// Whether a provider approval bridge is installed for the current task.
++pub fn provider_approval_available() -> bool {
++    PROVIDER_APPROVAL_TX.try_with(|_| ()).is_ok()
++}
++
++async fn answer_one(
++    channel: &dyn Channel,
++    recipient: &str,
++    request: &ChannelApprovalRequest,
++    timeout: Duration,
++) -> AttributedApprovalResponse {
++    match channel
++        .request_approval_attributed_with_timeout(recipient, request, timeout)
++        .await
++    {
++        Ok(Some(answer)) => answer,
++        Ok(None) => runtime_deny(ApprovalSource::Unavailable),
++        Err(_) => runtime_deny(ApprovalSource::Unreachable),
++    }
++}
++
++/// Run `future` with a provider approval bridge served by `channel`.
++///
++/// With `channel = None` the future runs unchanged, so an outer bridge (if
++/// any) stays in effect and otherwise requests fail closed. Requests are
++/// answered one at a time; the provider future keeps running while an
++/// answer is pending.
++pub async fn serve_provider_approvals<F>(
++    channel: Option<&dyn Channel>,
++    recipient: &str,
++    future: F,
++) -> F::Output
++where
++    F: Future,
++{
++    let Some(channel) = channel else {
++        return future.await;
++    };
++    let (sender, mut requests) = mpsc::channel::<ProviderApprovalRequest>(4);
++    let scoped = PROVIDER_APPROVAL_TX.scope(sender, future);
++    tokio::pin!(scoped);
++    let mut pending: Option<(
++        std::pin::Pin<Box<dyn Future<Output = AttributedApprovalResponse> + Send + '_>>,
++        oneshot::Sender<AttributedApprovalResponse>,
++    )> = None;
++    loop {
++        if let Some((answer, _)) = pending.as_mut() {
++            tokio::select! {
++                output = &mut scoped => return output,
++                answer = answer => {
++                    if let Some((_, respond)) = pending.take() {
++                        let _ = respond.send(answer);
++                    }
++                }
++            }
++        } else {
++            tokio::select! {
++                output = &mut scoped => return output,
++                Some(next) = requests.recv() => {
++                    let ProviderApprovalRequest { request, timeout, respond } = next;
++                    let answer: std::pin::Pin<
++                        Box<dyn Future<Output = AttributedApprovalResponse> + Send + '_>,
++                    > = Box::pin(async move {
++                        answer_one(channel, recipient, &request, timeout).await
++                    });
++                    pending = Some((answer, respond));
++                }
++            }
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::channel::{ChannelMessage, SendMessage};
++    use async_trait::async_trait;
++    use std::sync::Mutex;
++
++    struct ScriptedChannel {
++        answer: Option<ChannelApprovalResponse>,
++        hang: bool,
++        seen: Mutex<Vec<String>>,
++    }
++
++    impl crate::attribution::Attributable for ScriptedChannel {
++        fn role(&self) -> crate::attribution::Role {
++            crate::attribution::Role::Channel(crate::attribution::ChannelKind::Webhook)
++        }
++        fn alias(&self) -> &str {
++            "scripted"
++        }
++    }
++
++    #[async_trait]
++    impl Channel for ScriptedChannel {
++        fn name(&self) -> &str {
++            "scripted"
++        }
++        async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
++            Ok(())
++        }
++        async fn listen(&self, _: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
++            Ok(())
++        }
++        async fn request_approval(
++            &self,
++            _recipient: &str,
++            request: &ChannelApprovalRequest,
++        ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
++            self.seen
++                .lock()
++                .map_err(|_| anyhow::anyhow!("poisoned"))?
++                .push(request.tool_name.clone());
++            if self.hang {
++                std::future::pending::<()>().await;
++            }
++            Ok(self.answer.clone())
++        }
++    }
++
++    fn request() -> ChannelApprovalRequest {
++        ChannelApprovalRequest {
++            tool_name: "opencode:bash".into(),
++            arguments_summary: "run a command".into(),
++            raw_arguments: None,
++            position: None,
++        }
++    }
++
++    #[tokio::test]
++    async fn without_bridge_requests_are_denied_by_runtime() {
++        assert!(!provider_approval_available());
++        let answer = request_provider_approval(request(), Duration::from_secs(1)).await;
++        assert_eq!(answer.response, ChannelApprovalResponse::Deny);
++        assert_eq!(answer.source, ApprovalSource::Unavailable);
++    }
++
++    #[tokio::test]
++    async fn bridge_forwards_to_channel_and_returns_operator_answer() {
++        let channel = ScriptedChannel {
++            answer: Some(ChannelApprovalResponse::Approve),
++            hang: false,
++            seen: Mutex::new(Vec::new()),
++        };
++        let answer = serve_provider_approvals(Some(&channel), "user", async {
++            assert!(provider_approval_available());
++            request_provider_approval(request(), Duration::from_secs(5)).await
++        })
++        .await;
++        assert_eq!(answer.response, ChannelApprovalResponse::Approve);
++        assert_eq!(answer.source, ApprovalSource::Operator);
++        assert_eq!(
++            channel.seen.lock().map(|seen| seen.clone()).unwrap_or_default(),
++            vec!["opencode:bash".to_string()]
++        );
++    }
++
++    #[tokio::test]
++    async fn bridge_times_out_to_runtime_deny() {
++        let channel = ScriptedChannel {
++            answer: None,
++            hang: true,
++            seen: Mutex::new(Vec::new()),
++        };
++        let answer = serve_provider_approvals(Some(&channel), "user", async {
++            request_provider_approval(request(), Duration::from_millis(50)).await
++        })
++        .await;
++        assert_eq!(answer.response, ChannelApprovalResponse::Deny);
++        assert_eq!(answer.source, ApprovalSource::TimedOut);
++    }
++
++    #[tokio::test]
++    async fn channel_without_approval_support_denies() {
++        let channel = ScriptedChannel {
++            answer: None,
++            hang: false,
++            seen: Mutex::new(Vec::new()),
++        };
++        let answer = serve_provider_approvals(Some(&channel), "user", async {
++            request_provider_approval(request(), Duration::from_secs(5)).await
++        })
++        .await;
++        assert_eq!(answer.response, ChannelApprovalResponse::Deny);
++        assert!(answer.source.is_runtime_fail_closed());
++    }
++
++    #[tokio::test]
++    async fn no_channel_leaves_requests_fail_closed() {
++        let answer = serve_provider_approvals(None, "user", async {
++            request_provider_approval(request(), Duration::from_secs(5)).await
++        })
++        .await;
++        assert_eq!(answer.response, ChannelApprovalResponse::Deny);
++        assert_eq!(answer.source, ApprovalSource::Unavailable);
++    }
++}
+diff --git a/crates/zeroclaw-channels/src/acp_channel.rs b/crates/zeroclaw-channels/src/acp_channel.rs
+index 1503ce3b9..996b4ac3f 100644
+--- a/crates/zeroclaw-channels/src/acp_channel.rs
++++ b/crates/zeroclaw-channels/src/acp_channel.rs
+@@ -1591,4 +1591,110 @@ mod tests {
+             "unexpected error: {msg}"
+         );
+     }
++
++    // ── Local patch: OpenCode ACP permission round-trip ─────────────
++
++    /// Minimal fake `opencode acp`: every prompt asks one permission and
++    /// reports the selected option id back as the agent message.
++    #[cfg(unix)]
++    const FAKE_OPENCODE_PERMISSION: &str = r#"#!/bin/sh
++set -eu
++[ "${1-}" = acp ] || exit 9
++out() { printf '%s\n' "$1"; }
++while IFS= read -r line; do
++  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
++  case "$line" in
++  *'"method":"initialize"'*) out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
++  *'"method":"session/new"'*) out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"oc-1\"}}" ;;
++  *'"method":"session/set_mode"'*) out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
++  *'"method":"session/prompt"'*)
++    out '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"oc-1","toolCall":{"toolCallId":"t1","title":"git push","kind":"execute","status":"pending","rawInput":{"command":"git push"}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}'
++    IFS= read -r answer
++    opt=$(printf '%s' "$answer" | sed -n 's/.*"optionId":"\([^"]*\)".*/\1/p')
++    out "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"oc-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"perm=${opt:-cancelled}\"}}}}"
++    out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
++  esac
++done
++"#;
++
++    #[cfg(unix)]
++    async fn opencode_permission_round_trip(option_id: &'static str) -> (String, serde_json::Value) {
++        use std::os::unix::fs::PermissionsExt;
++        use zeroclaw_api::model_provider::ModelProvider;
++
++        let temp = tempfile::TempDir::new().unwrap();
++        let fake = temp.path().join("fake-opencode");
++        let written = std::process::Command::new("/bin/sh")
++            .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
++            .arg(FAKE_OPENCODE_PERMISSION)
++            .arg(&fake)
++            .status()
++            .unwrap();
++        assert!(written.success());
++        let mut permissions = std::fs::metadata(&fake).unwrap().permissions();
++        permissions.set_mode(0o700);
++        std::fs::set_permissions(&fake, permissions).unwrap();
++
++        let provider = zeroclaw_providers::opencode_acp::OpenCodeAcpModelProvider::builder("e2e")
++            .binary_path(fake.to_str())
++            .working_directory(temp.path().to_str().unwrap())
++            .build()
++            .unwrap();
++        let (rpc, mut rx) = make_rpc();
++        let rpc_for_resp = Arc::clone(&rpc);
++        let ch = AcpChannel::new(
++            "acp",
++            "sess-1",
++            rpc,
++            Duration::from_secs(30),
++            ElicitationCapabilities::default(),
++        );
++        // The ACP client (IDE / automated test) answering ZeroClaw's own
++        // session/request_permission.
++        let client = zeroclaw_spawn::spawn!(async move {
++            let line = rx.recv().await.unwrap();
++            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
++            let id = req["id"].as_str().unwrap().to_string();
++            rpc_for_resp.dispatch_response(
++                &id,
++                Some(json!({"outcome": {"outcome": "selected", "optionId": option_id}})),
++                None,
++            );
++            req
++        });
++        let text = zeroclaw_api::provider_approval::serve_provider_approvals(
++            Some(&ch),
++            "",
++            provider.chat_with_system(None, "push it", "default", None),
++        )
++        .await
++        .unwrap();
++        (text, client.await.unwrap())
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn opencode_permission_is_forwarded_to_acp_back_channel_and_approved() {
++        let (text, req) = opencode_permission_round_trip("allow-once").await;
++        assert_eq!(req["method"], "session/request_permission");
++        assert_eq!(req["params"]["sessionId"], "sess-1");
++        assert_eq!(
++            req["params"]["toolCall"]["rawInput"],
++            json!({"tool": "opencode:execute"})
++        );
++        assert!(
++            req["params"]["toolCall"]["content"]
++                .to_string()
++                .contains("git push"),
++            "{req}"
++        );
++        assert_eq!(text, "perm=yes");
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn opencode_permission_rejected_on_acp_back_channel() {
++        let (text, _) = opencode_permission_round_trip("reject-once").await;
++        assert_eq!(text, "perm=no");
++    }
+ }
+diff --git a/crates/zeroclaw-config/src/providers.rs b/crates/zeroclaw-config/src/providers.rs
+index 992a8679d..5c869de5b 100644
+--- a/crates/zeroclaw-config/src/providers.rs
++++ b/crates/zeroclaw-config/src/providers.rs
+@@ -4,7 +4,7 @@ use zeroclaw_macros::Configurable;
+ 
+ use super::schema::{
+     Ai21ModelProviderConfig, AihubmixModelProviderConfig, AnthropicModelProviderConfig,
+-    AntigravityCliModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
++    AntigravityCliModelProviderConfig, OpenCodeAcpModelProviderConfig, AnyscaleModelProviderConfig, ArceeModelProviderConfig,
+     AstraiModelProviderConfig, AtlasCloudModelProviderConfig, AtomicChatModelProviderConfig,
+     AvianModelProviderConfig, AzureModelProviderConfig, BaichuanModelProviderConfig,
+     BasetenModelProviderConfig, BedrockModelProviderConfig, Bf16ModelProviderConfig,
+@@ -166,6 +166,7 @@ macro_rules! for_each_model_provider_slot {
+             (gemini_cli, "gemini_cli", GeminiCliModelProviderConfig),
+             (grok_cli, "grok_cli", GrokCliModelProviderConfig),
+             (antigravity_cli, "antigravity_cli", AntigravityCliModelProviderConfig),
++            (opencode_acp, "opencode_acp", OpenCodeAcpModelProviderConfig),
+             (bedrock, "bedrock", BedrockModelProviderConfig),
+             (telnyx, "telnyx", TelnyxModelProviderConfig),
+             (together, "together", TogetherModelProviderConfig),
+diff --git a/crates/zeroclaw-config/src/schema.rs b/crates/zeroclaw-config/src/schema.rs
+index 53dfe7a26..7b41d0b31 100644
+--- a/crates/zeroclaw-config/src/schema.rs
++++ b/crates/zeroclaw-config/src/schema.rs
+@@ -3441,6 +3441,62 @@ pub struct AntigravityCliModelProviderConfig {
+     pub max_acp_stdout_bytes: Option<usize>,
+ }
+ 
++// ── OpenCode over ACP (local patch) ──
++
++/// How an `opencode_acp` alias answers OpenCode permission requests.
++#[derive(
++    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, zeroclaw_macros::ConfigEnum,
++)]
++#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
++#[serde(rename_all = "snake_case")]
++pub enum OpenCodeAcpPermissionMode {
++    /// Ask the human through the turn's approval channel; deny on timeout,
++    /// error, or when no approval channel is available.
++    #[default]
++    Ask,
++    /// Reject every permission request.
++    Reject,
++}
++
++#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
++#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
++#[prefix = "providers.models.opencode_acp"]
++/// OpenCode driven over ACP (`opencode acp`). Local patch.
++pub struct OpenCodeAcpModelProviderConfig {
++    #[nested]
++    #[serde(flatten)]
++    pub base: ModelProviderConfig,
++    /// Absolute path or bare executable name for the OpenCode CLI (default:
++    /// `opencode`). Bare names resolve only from absolute PATH directories.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub binary_path: Option<String>,
++    /// Required absolute working directory for the `opencode acp` subprocess
++    /// and its new sessions. The directory must exist when the provider is
++    /// built.
++    pub working_directory: String,
++    /// Extra environment variable names inherited by the `opencode`
++    /// subprocess, resolved from the ZeroClaw process environment at spawn
++    /// time. Empty by default so unrelated daemon secrets stay blocked.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    #[credential_class = "legacy_env_path"]
++    pub env_passthrough: Vec<String>,
++    /// How OpenCode permission requests are answered (`ask` or `reject`).
++    #[serde(default)]
++    pub permission: OpenCodeAcpPermissionMode,
++    /// Seconds to wait for a human permission decision before denying.
++    /// Defaults to 300.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub permission_timeout_secs: Option<u64>,
++    /// OpenCode agent (ACP mode, selected with `session/set_mode`) for the
++    /// sessions ZeroClaw creates. Defaults to `zeroclaw`; that agent should
++    /// keep writes on `ask` so permission requests reach ZeroClaw.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub agent: Option<String>,
++    /// Register the read-only `opencode_sessions` tool for this alias.
++    #[serde(default)]
++    pub sessions_tool: bool,
++}
++
+ // ── LMStudio (local default) ──
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+@@ -4125,6 +4181,7 @@ impl_default_family_endpoint! {
+     GeminiCliModelProviderConfig,
+     GrokCliModelProviderConfig,
+     AntigravityCliModelProviderConfig,
++    OpenCodeAcpModelProviderConfig,
+     LmstudioModelProviderConfig,
+     LlamacppModelProviderConfig,
+     SglangModelProviderConfig,
+@@ -8355,6 +8412,32 @@ impl Default for PeripheralBoardConfig {
+ /// this bound keeps timer construction portable across supported targets.
+ pub const GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS: u64 = 86_400;
+ 
++/// Target of the loopback-only `POST /api/notify` route (local patch).
++///
++/// The route sends caller text verbatim through one configured channel to one
++/// recipient, without a model turn. It is disabled (404) unless both fields
++/// are non-empty, and it always requires a paired bearer token.
++#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
++#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
++#[prefix = "gateway.notify"]
++pub struct GatewayNotifyConfig {
++    /// Dotted channel reference, e.g. `discord.default`.
++    #[serde(default)]
++    pub channel: String,
++    /// Channel-specific recipient (for Discord a channel or user id).
++    #[serde(default)]
++    pub recipient: String,
++}
++
++impl GatewayNotifyConfig {
++    /// `(channel, recipient)` when the route is enabled.
++    pub fn target(&self) -> Option<(&str, &str)> {
++        let channel = self.channel.trim();
++        let recipient = self.recipient.trim();
++        (!channel.is_empty() && !recipient.is_empty()).then_some((channel, recipient))
++    }
++}
++
+ /// Gateway server configuration (`[gateway]` section).
+ ///
+ /// Controls the HTTP gateway for webhook and pairing endpoints.
+@@ -8491,6 +8574,13 @@ pub struct GatewayConfig {
+     #[nested]
+     pub dashboard_sign_in: DashboardSignInConfig,
+ 
++    /// Deterministic local notification route `POST /api/notify`
++    /// (`[gateway.notify]`). Local patch. Disabled unless both `channel` and
++    /// `recipient` are set.
++    #[serde(default)]
++    #[nested]
++    pub notify: GatewayNotifyConfig,
++
+     /// Path to the web dashboard `dist` directory. When set, the gateway
+     /// serves the compiled frontend from the filesystem instead of requiring
+     /// it to be embedded in the binary. Accepts absolute paths or paths
+@@ -8616,6 +8706,7 @@ impl Default for GatewayConfig {
+             pairing_code: PairingCodePolicy::default(),
+             pairing_dashboard: PairingDashboardConfig::default(),
+             dashboard_sign_in: DashboardSignInConfig::default(),
++            notify: GatewayNotifyConfig::default(),
+             web_dist_dir: None,
+             tls: None,
+             request_timeout_secs: default_gateway_request_timeout_secs(),
+@@ -36552,6 +36643,74 @@ auto_save = true
+         assert_eq!(parsed.max_acp_stdout_bytes, Some(8_388_608));
+     }
+ 
++    /// Local patch: the deployed shape of an `opencode_acp` default agent plus
++    /// `[gateway.notify]` parses and validates (synthetic values only).
++    #[test]
++    async fn opencode_acp_default_agent_and_gateway_notify_config_validate() {
++        let config: Config = toml::from_str(
++            r#"
++schema_version = 4
++
++[providers.models.opencode_acp.local]
++binary_path = "opencode"
++working_directory = "/home/example"
++env_passthrough = ["HOME", "PATH", "XDG_RUNTIME_DIR"]
++agent = "zeroclaw"
++permission = "ask"
++permission_timeout_secs = 300
++sessions_tool = true
++timeout_secs = 86400
++
++[agents.default]
++model_provider = "opencode_acp.local"
++risk_profile = "default"
++runtime_profile = "default"
++
++[risk_profiles.default]
++
++[runtime_profiles.default]
++
++[gateway]
++require_pairing = true
++paired_tokens = ["0000000000000000000000000000000000000000000000000000000000000000"]
++
++[gateway.notify]
++channel = "discord.default"
++recipient = "100000000000000000"
++
++[tools]
++optional = ["opencode_sessions"]
++"#,
++        )
++        .expect("deployed opencode_acp config parses");
++        let alias = config
++            .providers
++            .models
++            .opencode_acp
++            .get("local")
++            .expect("opencode_acp.local");
++        assert_eq!(alias.working_directory, "/home/example");
++        assert_eq!(alias.agent.as_deref(), Some("zeroclaw"));
++        assert_eq!(alias.permission, OpenCodeAcpPermissionMode::Ask);
++        assert_eq!(alias.permission_timeout_secs, Some(300));
++        assert!(alias.sessions_tool);
++        assert_eq!(alias.base.timeout_secs, Some(86_400));
++        assert_eq!(
++            alias.env_passthrough,
++            ["HOME", "PATH", "XDG_RUNTIME_DIR"]
++        );
++        assert_eq!(
++            config.gateway.notify.target(),
++            Some(("discord.default", "100000000000000000"))
++        );
++        config.validate().expect("deployed opencode_acp config validates");
++
++        let unknown = toml::from_str::<OpenCodeAcpModelProviderConfig>(
++            "working_directory = \"/home/example\"\npermission = \"allow\"",
++        );
++        assert!(unknown.is_err(), "only ask/reject permission modes exist");
++    }
++
+     #[test]
+     async fn retired_gemini_cli_provider_fails_validation_with_migration_path() {
+         let mut config = Config::default();
+@@ -40338,6 +40497,7 @@ allowed_numbers = ["+1", "+2"]
+             pairing_code: PairingCodePolicy::default(),
+             pairing_dashboard: PairingDashboardConfig::default(),
+             dashboard_sign_in: DashboardSignInConfig::default(),
++            notify: GatewayNotifyConfig::default(),
+             web_dist_dir: None,
+             tls: None,
+             request_timeout_secs: 30,
+diff --git a/crates/zeroclaw-gateway/src/api_notify.rs b/crates/zeroclaw-gateway/src/api_notify.rs
+new file mode 100644
+index 000000000..3fdeda13d
+--- /dev/null
++++ b/crates/zeroclaw-gateway/src/api_notify.rs
+@@ -0,0 +1,392 @@
++//! `POST /api/notify` — deterministic loopback notification (local patch).
++//!
++//! Sends caller text verbatim through the channel and recipient configured in
++//! `[gateway.notify]`, without a model turn. The route is closed by default:
++//!
++//! - only loopback peers without any forwarding header (a same-host proxy
++//!   connects from loopback on behalf of remote callers);
++//! - only with `gateway.require_pairing = true` and a paired bearer token,
++//!   checked exactly like `/webhook` (shared webhook and auth rate limits);
++//! - 404 unless both `channel` and `recipient` are configured;
++//! - `idempotencyKey` deduplicates through the webhook idempotency store.
++
++use super::{
++    AppState, RATE_LIMIT_WINDOW_SECS, client_key_from_request, idempotency_storage_key,
++    record_duplicate_idempotency_log,
++};
++use axum::{
++    Json,
++    extract::{ConnectInfo, State, rejection::JsonRejection},
++    http::{HeaderMap, StatusCode, header},
++    response::{IntoResponse, Response},
++};
++use serde::Deserialize;
++use std::future::Future;
++use std::net::SocketAddr;
++
++/// Idempotency namespace; path-shaped like the other endpoint domains.
++const IDEMPOTENCY_NAMESPACE_NOTIFY: &str = "/api/notify";
++
++/// Maximum notification length (characters), matching Discord's limit.
++pub(crate) const MAX_NOTIFY_CHARS: usize = 2_000;
++
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct NotifyBody {
++    text: String,
++    #[serde(default, rename = "idempotencyKey")]
++    idempotency_key: Option<String>,
++}
++
++fn reply(status: StatusCode, body: serde_json::Value) -> Response {
++    (status, Json(body)).into_response()
++}
++
++fn reject(status: StatusCode, error: &str) -> Response {
++    ::zeroclaw_log::record!(
++        WARN,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
++            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++            .with_attrs(::serde_json::json!({"status": status.as_u16()})),
++        "notify: request rejected"
++    );
++    reply(status, serde_json::json!({ "error": error }))
++}
++
++pub(crate) async fn handle_notify(
++    State(state): State<AppState>,
++    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
++    headers: HeaderMap,
++    body: Result<Json<NotifyBody>, JsonRejection>,
++) -> Response {
++    notify_core(
++        &state,
++        peer_addr,
++        &headers,
++        body,
++        |config, channel, recipient, text| async move {
++            zeroclaw_channels::orchestrator::deliver_announcement(
++                &config, &channel, &recipient, None, &text,
++            )
++            .await
++        },
++    )
++    .await
++}
++
++/// The complete route policy, with delivery injected for tests.
++pub(crate) async fn notify_core<D, F>(
++    state: &AppState,
++    peer_addr: SocketAddr,
++    headers: &HeaderMap,
++    body: Result<Json<NotifyBody>, JsonRejection>,
++    deliver: D,
++) -> Response
++where
++    D: FnOnce(zeroclaw_config::schema::Config, String, String, String) -> F,
++    F: Future<Output = anyhow::Result<()>>,
++{
++    // A same-host reverse proxy (for example a tunnel daemon) connects from
++    // loopback on behalf of remote callers, so any forwarding header also
++    // disqualifies the request, whatever `trust_forwarded_headers` says.
++    let forwarded = ["forwarded", "x-forwarded-for", "x-real-ip", "cf-connecting-ip"]
++        .iter()
++        .any(|name| headers.contains_key(*name));
++    if !peer_addr.ip().is_loopback() || forwarded {
++        return reject(StatusCode::FORBIDDEN, "notify is only available from loopback");
++    }
++
++    let rate_key =
++        client_key_from_request(Some(peer_addr), headers, state.trust_forwarded_headers);
++    if !state.rate_limiter.allow_webhook(&rate_key) {
++        return reply(
++            StatusCode::TOO_MANY_REQUESTS,
++            serde_json::json!({
++                "error": "Too many requests. Please retry later.",
++                "retry_after": RATE_LIMIT_WINDOW_SECS,
++            }),
++        );
++    }
++
++    // Never unauthenticated: without pairing there is no bearer to verify.
++    if !state.pairing.require_pairing() {
++        return reject(
++            StatusCode::FORBIDDEN,
++            "notify requires gateway.require_pairing = true",
++        );
++    }
++    let token = headers
++        .get(header::AUTHORIZATION)
++        .and_then(|value| value.to_str().ok())
++        .and_then(|value| value.strip_prefix("Bearer "))
++        .unwrap_or("");
++    match state
++        .auth_limiter
++        .check_paired_bearer(&rate_key, || state.pairing.token_is_paired(token))
++    {
++        Ok(true) => {}
++        Ok(false) => {
++            state.auth_limiter.record_attempt(&rate_key);
++            return reject(StatusCode::UNAUTHORIZED, "Unauthorized");
++        }
++        Err(limit) => {
++            return reply(
++                StatusCode::TOO_MANY_REQUESTS,
++                serde_json::json!({
++                    "error": "Too many auth attempts.",
++                    "retry_after": limit.retry_after_secs,
++                }),
++            );
++        }
++    }
++
++    let config = state.config.read().clone();
++    let Some((channel, recipient)) = config
++        .gateway
++        .notify
++        .target()
++        .map(|(channel, recipient)| (channel.to_string(), recipient.to_string()))
++    else {
++        return reject(StatusCode::NOT_FOUND, "notify is not configured");
++    };
++
++    let Ok(Json(body)) = body else {
++        return reject(
++            StatusCode::BAD_REQUEST,
++            "Invalid JSON body. Expected: {\"text\": \"...\", \"idempotencyKey\"?: \"...\"}",
++        );
++    };
++    if body.text.trim().is_empty() {
++        return reject(StatusCode::BAD_REQUEST, "text must not be empty");
++    }
++    if body.text.chars().count() > MAX_NOTIFY_CHARS {
++        return reject(StatusCode::PAYLOAD_TOO_LARGE, "text exceeds 2000 characters");
++    }
++
++    if let Some(key) = body
++        .idempotency_key
++        .as_deref()
++        .map(str::trim)
++        .filter(|key| !key.is_empty())
++    {
++        let storage_key = idempotency_storage_key(Some(IDEMPOTENCY_NAMESPACE_NOTIFY), key);
++        if !state.idempotency_store.record_if_new(&storage_key) {
++            record_duplicate_idempotency_log();
++            return reply(
++                StatusCode::OK,
++                serde_json::json!({ "status": "duplicate", "idempotent": true }),
++            );
++        }
++    }
++
++    match deliver(config, channel, recipient, body.text).await {
++        Ok(()) => reply(StatusCode::OK, serde_json::json!({ "status": "sent" })),
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": format!("{error:#}")})),
++                "notify: delivery failed"
++            );
++            reply(
++                StatusCode::BAD_GATEWAY,
++                serde_json::json!({ "error": "delivery failed" }),
++            )
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::{Arc, Mutex};
++    use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
++    use zeroclaw_runtime::security::pairing::PairingGuard;
++
++    const TOKEN: &str = "notify-test-token";
++
++    /// Channel double standing in for `discord.default`.
++    #[derive(Default)]
++    struct MockChannel {
++        sent: Mutex<Vec<(String, String)>>,
++    }
++
++    impl zeroclaw_api::attribution::Attributable for MockChannel {
++        fn role(&self) -> zeroclaw_api::attribution::Role {
++            zeroclaw_api::attribution::Role::Channel(
++                zeroclaw_api::attribution::ChannelKind::Webhook,
++            )
++        }
++        fn alias(&self) -> &str {
++            "mock"
++        }
++    }
++
++    #[async_trait::async_trait]
++    impl Channel for MockChannel {
++        fn name(&self) -> &str {
++            "mock"
++        }
++        async fn send(&self, message: &SendMessage) -> anyhow::Result<()> {
++            self.sent
++                .lock()
++                .map_err(|_| anyhow::anyhow!("poisoned"))?
++                .push((message.recipient.clone(), message.content.clone()));
++            Ok(())
++        }
++        async fn listen(
++            &self,
++            _: tokio::sync::mpsc::Sender<ChannelMessage>,
++        ) -> anyhow::Result<()> {
++            Ok(())
++        }
++    }
++
++    fn notify_state(configured: bool, require_pairing: bool) -> AppState {
++        let mut config = zeroclaw_config::schema::Config::default();
++        if configured {
++            config.gateway.notify.channel = "discord.default".into();
++            config.gateway.notify.recipient = "123456789".into();
++        }
++        let mut state = crate::api::tests::test_state(config);
++        state.pairing = Arc::new(PairingGuard::new(
++            require_pairing,
++            &[TOKEN.to_string()],
++            zeroclaw_config::pairing::PairingCodePolicy::default(),
++        ));
++        state
++    }
++
++    fn bearer(token: &str) -> HeaderMap {
++        let mut headers = HeaderMap::new();
++        headers.insert(
++            header::AUTHORIZATION,
++            format!("Bearer {token}").parse().expect("header"),
++        );
++        headers
++    }
++
++    fn body(text: &str, key: Option<&str>) -> Result<Json<NotifyBody>, JsonRejection> {
++        Ok(Json(NotifyBody {
++            text: text.to_string(),
++            idempotency_key: key.map(str::to_string),
++        }))
++    }
++
++    fn loopback() -> SocketAddr {
++        "127.0.0.1:40000".parse().expect("addr")
++    }
++
++    async fn call(
++        state: &AppState,
++        peer: SocketAddr,
++        headers: &HeaderMap,
++        text: &str,
++        key: Option<&str>,
++        channel: &Arc<MockChannel>,
++    ) -> StatusCode {
++        let channel = Arc::clone(channel);
++        notify_core(
++            state,
++            peer,
++            headers,
++            body(text, key),
++            move |config, target, recipient, text| async move {
++                assert_eq!(target, config.gateway.notify.channel);
++                channel
++                    .send(&SendMessage::new(text, recipient))
++                    .await
++            },
++        )
++        .await
++        .status()
++    }
++
++    #[tokio::test]
++    async fn delivers_text_to_configured_channel_and_recipient() {
++        let state = notify_state(true, true);
++        let channel = Arc::new(MockChannel::default());
++        let status = call(&state, loopback(), &bearer(TOKEN), "build done", None, &channel).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(
++            channel.sent.lock().map(|sent| sent.clone()).unwrap_or_default(),
++            vec![("123456789".to_string(), "build done".to_string())]
++        );
++    }
++
++    #[tokio::test]
++    async fn requires_a_paired_bearer() {
++        let state = notify_state(true, true);
++        let channel = Arc::new(MockChannel::default());
++        for headers in [HeaderMap::new(), bearer("wrong-token")] {
++            let status = call(&state, loopback(), &headers, "x", None, &channel).await;
++            assert_eq!(status, StatusCode::UNAUTHORIZED);
++        }
++        // Without pairing there is no way to authenticate: always refused.
++        let open = notify_state(true, false);
++        let status = call(&open, loopback(), &bearer(TOKEN), "x", None, &channel).await;
++        assert_eq!(status, StatusCode::FORBIDDEN);
++        assert!(channel.sent.lock().map(|sent| sent.is_empty()).unwrap_or(false));
++    }
++
++    #[tokio::test]
++    async fn rejects_non_loopback_and_forwarded_requests() {
++        let state = notify_state(true, true);
++        let channel = Arc::new(MockChannel::default());
++        let remote: SocketAddr = "192.0.2.10:40000".parse().expect("addr");
++        let status = call(&state, remote, &bearer(TOKEN), "x", None, &channel).await;
++        assert_eq!(status, StatusCode::FORBIDDEN);
++        let mut proxied = bearer(TOKEN);
++        proxied.insert("x-forwarded-for", "192.0.2.10".parse().expect("header"));
++        let status = call(&state, loopback(), &proxied, "x", None, &channel).await;
++        assert_eq!(status, StatusCode::FORBIDDEN);
++        assert!(channel.sent.lock().map(|sent| sent.is_empty()).unwrap_or(false));
++    }
++
++    #[tokio::test]
++    async fn disabled_when_unconfigured() {
++        let state = notify_state(false, true);
++        let channel = Arc::new(MockChannel::default());
++        let status = call(&state, loopback(), &bearer(TOKEN), "x", None, &channel).await;
++        assert_eq!(status, StatusCode::NOT_FOUND);
++    }
++
++    #[tokio::test]
++    async fn validates_text() {
++        let state = notify_state(true, true);
++        let channel = Arc::new(MockChannel::default());
++        let status = call(&state, loopback(), &bearer(TOKEN), " ", None, &channel).await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        let long = "a".repeat(MAX_NOTIFY_CHARS + 1);
++        let status = call(&state, loopback(), &bearer(TOKEN), &long, None, &channel).await;
++        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
++        let exact = "é".repeat(MAX_NOTIFY_CHARS);
++        let status = call(&state, loopback(), &bearer(TOKEN), &exact, None, &channel).await;
++        assert_eq!(status, StatusCode::OK);
++    }
++
++    #[tokio::test]
++    async fn duplicate_idempotency_key_is_delivered_once() {
++        let state = notify_state(true, true);
++        let channel = Arc::new(MockChannel::default());
++        for _ in 0..2 {
++            let status = call(
++                &state,
++                loopback(),
++                &bearer(TOKEN),
++                "deploy finished",
++                Some("job-42"),
++                &channel,
++            )
++            .await;
++            assert_eq!(status, StatusCode::OK);
++        }
++        let status = call(&state, loopback(), &bearer(TOKEN), "other", Some("job-43"), &channel).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(
++            channel.sent.lock().map(|sent| sent.len()).unwrap_or_default(),
++            2
++        );
++    }
++}
+diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
+index 43b0ad9b7..78105437a 100644
+--- a/crates/zeroclaw-gateway/src/lib.rs
++++ b/crates/zeroclaw-gateway/src/lib.rs
+@@ -8,6 +8,7 @@ pub mod api_config;
+ pub mod api_logs;
+ pub mod api_oidc;
+ mod api_oidc_enroll;
++pub mod api_notify;
+ pub mod api_pairing;
+ pub mod api_personality;
+ pub mod api_plugins;
+@@ -2992,6 +2993,8 @@ pub async fn run_gateway_with_plugin_webhooks(
+     // body and its cancellation remain owned by the streaming path.
+     let long_running_router: Router<AppState> = Router::new()
+         .route("/webhook", post(handle_webhook))
++        // Local patch: deterministic loopback notification, no model turn.
++        .route("/api/notify", post(api_notify::handle_notify))
+         .route("/api/cron/{id}/run", post(api::handle_api_cron_run));
+     #[cfg(feature = "a2a")]
+     let long_running_router = long_running_router.merge(a2a::a2a_task_route());
+diff --git a/crates/zeroclaw-providers/src/acp_cli.rs b/crates/zeroclaw-providers/src/acp_cli.rs
+index f0128603d..896cecfdd 100644
+--- a/crates/zeroclaw-providers/src/acp_cli.rs
++++ b/crates/zeroclaw-providers/src/acp_cli.rs
+@@ -20,6 +20,7 @@
+ pub(crate) mod env;
+ pub(crate) mod process;
+ pub(crate) mod protocol;
++pub(crate) mod session;
+ 
+ use std::ffi::OsStr;
+ use std::path::{Path, PathBuf};
+diff --git a/crates/zeroclaw-providers/src/acp_cli/process.rs b/crates/zeroclaw-providers/src/acp_cli/process.rs
+index 5622958aa..794c34c5a 100644
+--- a/crates/zeroclaw-providers/src/acp_cli/process.rs
++++ b/crates/zeroclaw-providers/src/acp_cli/process.rs
+@@ -299,6 +299,64 @@ where
+     AcpSubprocessOutcome { result, stderr }
+ }
+ 
++/// A long-lived ACP child (local patch: OpenCode ACP). Dropping it kills the
++/// complete process tree; [`PersistentAcpChild::shutdown`] also reaps it.
++pub(crate) struct PersistentAcpChild {
++    child: ManagedChild,
++    process_tree: ProcessTreeGuard,
++    stderr_drain: Option<StderrDrain>,
++}
++
++impl PersistentAcpChild {
++    /// Spawn `cmd` with piped stdio and process-tree containment, returning
++    /// the child guard plus its stdin/stdout for an ACP client.
++    pub(crate) fn spawn(
++        mut cmd: Command,
++    ) -> Result<(Self, ChildStdin, ChildStdout), AcpSubprocessError> {
++        #[cfg(not(windows))]
++        cmd.kill_on_drop(true);
++        cmd.stdin(std::process::Stdio::piped());
++        cmd.stdout(std::process::Stdio::piped());
++        cmd.stderr(std::process::Stdio::piped());
++        #[cfg(unix)]
++        cmd.process_group(0);
++
++        #[cfg(windows)]
++        let spawn_result = {
++            let mut command = CommandWrap::from(cmd);
++            command.wrap(KillOnDrop).wrap(JobObject);
++            command.spawn()
++        };
++        #[cfg(not(windows))]
++        let spawn_result = cmd.spawn();
++
++        let mut child = spawn_result.map_err(AcpSubprocessError::Spawn)?;
++        let process_tree = ProcessTreeGuard::new(child.id());
++        let stdin = take_child_stdin(&mut child).ok_or(AcpSubprocessError::Pipe("stdin"))?;
++        let stdout = take_child_stdout(&mut child).ok_or(AcpSubprocessError::Pipe("stdout"))?;
++        let stderr = take_child_stderr(&mut child).ok_or(AcpSubprocessError::Pipe("stderr"))?;
++        Ok((
++            Self {
++                child,
++                process_tree,
++                stderr_drain: Some(StderrDrain::start(stderr)),
++            },
++            stdin,
++            stdout,
++        ))
++    }
++
++    /// Terminate and reap the process tree; returns bounded stderr metadata.
++    pub(crate) async fn shutdown(mut self) -> (bool, StderrSummary) {
++        let reaped = terminate_child_tree(&mut self.child, &mut self.process_tree).await;
++        let stderr = match self.stderr_drain.take() {
++            Some(drain) => drain.finish().await,
++            None => StderrSummary::default(),
++        };
++        (reaped, stderr)
++    }
++}
++
+ /// Record a failed ACP subprocess phase with bounded stderr metadata only.
+ /// Child stderr content and raw ACP frames are never logged.
+ pub(crate) fn log_acp_failure(
+diff --git a/crates/zeroclaw-providers/src/acp_cli/protocol.rs b/crates/zeroclaw-providers/src/acp_cli/protocol.rs
+index dae09e60d..9b44c1b2a 100644
+--- a/crates/zeroclaw-providers/src/acp_cli/protocol.rs
++++ b/crates/zeroclaw-providers/src/acp_cli/protocol.rs
+@@ -275,7 +275,7 @@ impl AssistantOutput {
+ /// Map a small set of well-known integer JSON-RPC codes to fixed public
+ /// suffixes. Unknown or non-integer codes stay empty so hostile strings never
+ /// escape into provider errors.
+-fn remote_error(phase: &'static str, message: &Value) -> AcpError {
++pub(crate) fn remote_error(phase: &'static str, message: &Value) -> AcpError {
+     let code = message
+         .pointer("/error/code")
+         .and_then(Value::as_i64)
+@@ -296,7 +296,7 @@ fn remote_error(phase: &'static str, message: &Value) -> AcpError {
+ /// Accepts only integer JSON numbers equal to `expected`, or a string whose
+ /// entire content is the decimal form of `expected`. Fractional numbers (e.g.
+ /// `1.9`) must not match, per JSON-RPC 2.0's guidance against fractional IDs.
+-fn json_rpc_id_matches(value: Option<&Value>, expected: u64) -> bool {
++pub(crate) fn json_rpc_id_matches(value: Option<&Value>, expected: u64) -> bool {
+     let Some(value) = value else {
+         return false;
+     };
+@@ -473,7 +473,7 @@ where
+     Ok(trimmed.to_string())
+ }
+ 
+-struct AcpReader<R> {
++pub(crate) struct AcpReader<R> {
+     inner: BufReader<R>,
+     bytes_read: usize,
+     max_stdout_bytes: usize,
+@@ -488,7 +488,7 @@ impl<R> AcpReader<R>
+ where
+     R: AsyncRead + Unpin,
+ {
+-    fn new(reader: R, max_stdout_bytes: usize) -> Self {
++    pub(crate) fn new(reader: R, max_stdout_bytes: usize) -> Self {
+         Self {
+             inner: BufReader::new(reader),
+             bytes_read: 0,
+@@ -497,7 +497,7 @@ where
+         }
+     }
+ 
+-    async fn next_message(&mut self, phase: &'static str) -> Result<Option<Value>, AcpError> {
++    pub(crate) async fn next_message(&mut self, phase: &'static str) -> Result<Option<Value>, AcpError> {
+         loop {
+             let Some(frame) = self.read_frame(phase).await? else {
+                 return Ok(None);
+@@ -631,7 +631,7 @@ where
+     }
+ }
+ 
+-fn validate_protocol_version(initialize: &Value) -> Result<(), AcpError> {
++pub(crate) fn validate_protocol_version(initialize: &Value) -> Result<(), AcpError> {
+     let Some(version) = initialize.get("protocolVersion") else {
+         return Err(AcpError::ProtocolVersion);
+     };
+@@ -651,7 +651,7 @@ fn validate_protocol_version(initialize: &Value) -> Result<(), AcpError> {
+ /// Fail closed on explicit non-success stop reasons from session/prompt.
+ /// Known success tokens only; any other value (including hostile free text)
+ /// becomes a stable StopReason error without echoing the child string.
+-fn reject_failed_stop_reason(prompt_result: &Value) -> Result<(), AcpError> {
++pub(crate) fn reject_failed_stop_reason(prompt_result: &Value) -> Result<(), AcpError> {
+     let Some(stop_reason) = prompt_result
+         .get("stopReason")
+         .or_else(|| prompt_result.get("stop_reason"))
+@@ -696,7 +696,7 @@ impl Write for BoundedVecWriter {
+     }
+ }
+ 
+-async fn write_line<W, T>(stdin: &mut W, value: &T, phase: &'static str) -> Result<(), AcpError>
++pub(crate) async fn write_line<W, T>(stdin: &mut W, value: &T, phase: &'static str) -> Result<(), AcpError>
+ where
+     W: AsyncWrite + Unpin,
+     T: Serialize,
+diff --git a/crates/zeroclaw-providers/src/acp_cli/session.rs b/crates/zeroclaw-providers/src/acp_cli/session.rs
+new file mode 100644
+index 000000000..7aa5bd1f6
+--- /dev/null
++++ b/crates/zeroclaw-providers/src/acp_cli/session.rs
+@@ -0,0 +1,795 @@
++//! Long-lived ACP client (local patch: OpenCode ACP).
++//!
++//! Unlike the one-shot exchange in [`super::protocol`], this client keeps one
++//! ACP agent alive and multiplexes several sessions over it:
++//!
++//! - a reader task routes responses to pending requests by id and
++//!   `session/update` notifications / `session/request_permission` requests
++//!   to the subscriber of their `sessionId`;
++//! - permission requests are never answered by the client itself: they are
++//!   handed to the subscriber (the code awaiting the prompt), which asks a
++//!   human through the turn's approval bridge. Requests for sessions with no
++//!   subscriber are answered `cancelled` (fail closed);
++//! - other agent→client requests (`fs/*`, `terminal/*`) get METHOD_NOT_FOUND.
++//!
++//! Frames are bounded per line; child stderr content and raw frames are never
++//! logged or returned in errors.
++
++use super::process::PersistentAcpChild;
++use super::protocol::{
++    AcpError, AcpReader, json_rpc_id_matches, reject_failed_stop_reason, remote_error,
++    validate_protocol_version, write_line,
++};
++use serde_json::{Value, json};
++use std::collections::HashMap;
++use std::future::Future;
++use std::path::Path;
++use std::pin::Pin;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
++use std::time::Duration;
++use tokio::io::{AsyncRead, AsyncWrite};
++use tokio::sync::{Mutex, mpsc, oneshot};
++use tokio::task::JoinHandle;
++use zeroclaw_api::jsonrpc::{
++    ACP_PROTOCOL_VERSION, JSONRPC_VERSION, JsonRpcError, JsonRpcRequest, JsonRpcResponse,
++    error_codes::METHOD_NOT_FOUND, field,
++};
++
++/// Budget for control requests (initialize, session/new|list|load).
++pub(crate) const ACP_CONTROL_TIMEOUT: Duration = Duration::from_secs(60);
++
++/// Maximum number of replayed events kept from one `session/load`.
++pub(crate) const MAX_REPLAY_EVENTS: usize = 2_000;
++
++type BoxWriter = Pin<Box<dyn AsyncWrite + Send>>;
++type PendingMap = HashMap<u64, oneshot::Sender<Result<Value, AcpError>>>;
++
++/// A typed view of one `session/update` notification.
++#[derive(Debug, Clone, PartialEq)]
++pub enum AcpSessionEvent {
++    UserMessageChunk(String),
++    MessageChunk(String),
++    ThoughtChunk(String),
++    ToolCall {
++        id: String,
++        title: String,
++        kind: String,
++        status: String,
++    },
++    ToolCallUpdate {
++        id: String,
++        title: Option<String>,
++        status: Option<String>,
++    },
++    Plan(Value),
++    Other(String),
++}
++
++impl AcpSessionEvent {
++    pub(crate) fn from_update(update: &Value) -> Self {
++        let text = || {
++            update
++                .pointer("/content/text")
++                .and_then(Value::as_str)
++                .unwrap_or_default()
++                .to_string()
++        };
++        let str_field = |name: &str| {
++            update
++                .get(name)
++                .and_then(Value::as_str)
++                .map(str::to_string)
++        };
++        match update
++            .get("sessionUpdate")
++            .and_then(Value::as_str)
++            .unwrap_or_default()
++        {
++            "user_message_chunk" => Self::UserMessageChunk(text()),
++            "agent_message_chunk" => Self::MessageChunk(text()),
++            "agent_thought_chunk" => Self::ThoughtChunk(text()),
++            "tool_call" => Self::ToolCall {
++                id: str_field("toolCallId").unwrap_or_default(),
++                title: str_field("title").unwrap_or_default(),
++                kind: str_field("kind").unwrap_or_else(|| "other".into()),
++                status: str_field("status").unwrap_or_else(|| "pending".into()),
++            },
++            "tool_call_update" => Self::ToolCallUpdate {
++                id: str_field("toolCallId").unwrap_or_default(),
++                title: str_field("title"),
++                status: str_field("status"),
++            },
++            "plan" => Self::Plan(update.get("entries").cloned().unwrap_or(Value::Null)),
++            other => Self::Other(other.to_string()),
++        }
++    }
++}
++
++/// A permission request raised by the agent for one of its tool calls.
++#[derive(Debug, Clone)]
++pub struct AcpPermissionRequest {
++    pub tool_call: Value,
++    pub options: Vec<Value>,
++}
++
++/// The human's decision, mapped onto the options the agent offered.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum AcpPermissionChoice {
++    AllowOnce,
++    AllowAlways,
++    RejectOnce,
++}
++
++/// Build the `session/request_permission` outcome for `choice`.
++///
++/// `AllowAlways` falls back to `allow_once` when the agent did not offer an
++/// always option. Allow choices never fall back to a different allow scope
++/// in the other direction. When no matching option exists the request is
++/// rejected (`reject_once`, then `reject_always`) or finally `cancelled`.
++pub fn permission_outcome(options: &[Value], choice: AcpPermissionChoice) -> Value {
++    let find = |kind: &str| {
++        options
++            .iter()
++            .find(|option| option.get("kind").and_then(Value::as_str) == Some(kind))
++            .and_then(|option| option.get("optionId"))
++            .and_then(Value::as_str)
++    };
++    let selected = match choice {
++        AcpPermissionChoice::AllowAlways => find("allow_always").or_else(|| find("allow_once")),
++        AcpPermissionChoice::AllowOnce => find("allow_once"),
++        AcpPermissionChoice::RejectOnce => None,
++    }
++    .or_else(|| find("reject_once"))
++    .or_else(|| find("reject_always"));
++    match selected {
++        Some(option_id) => json!({ "outcome": "selected", "optionId": option_id }),
++        None => json!({ "outcome": "cancelled" }),
++    }
++}
++
++/// What a session subscriber receives from the reader task.
++#[derive(Debug)]
++pub(crate) enum AcpInbound {
++    Update(AcpSessionEvent),
++    Permission {
++        rpc_id: Value,
++        request: AcpPermissionRequest,
++    },
++}
++
++/// Final result of one `session/prompt`.
++#[derive(Debug, Clone, PartialEq)]
++pub struct AcpPromptOutcome {
++    /// Agent message text after the last tool call / thought / plan.
++    pub text: String,
++    pub stop_reason: String,
++}
++
++struct Inner {
++    writer: Mutex<BoxWriter>,
++    pending: std::sync::Mutex<PendingMap>,
++    sessions: std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<AcpInbound>>>,
++    next_id: AtomicU64,
++    closed: AtomicBool,
++}
++
++impl Inner {
++    async fn write(&self, value: &impl serde::Serialize, phase: &'static str) -> Result<(), AcpError> {
++        let mut writer = self.writer.lock().await;
++        write_line(&mut *writer, value, phase).await
++    }
++
++    fn take_pending(&self, id: u64) -> Option<oneshot::Sender<Result<Value, AcpError>>> {
++        self.pending.lock().ok()?.remove(&id)
++    }
++
++    fn subscriber(&self, session_id: &str) -> Option<mpsc::UnboundedSender<AcpInbound>> {
++        self.sessions.lock().ok()?.get(session_id).cloned()
++    }
++
++    fn close(&self) {
++        self.closed.store(true, Ordering::SeqCst);
++        if let Ok(mut pending) = self.pending.lock() {
++            for (_, sender) in pending.drain() {
++                let _ = sender.send(Err(AcpError::Closed { phase: "request" }));
++            }
++        }
++        if let Ok(mut sessions) = self.sessions.lock() {
++            sessions.clear();
++        }
++    }
++}
++
++/// Removes a session subscription when dropped.
++pub(crate) struct Subscription {
++    inner: Arc<Inner>,
++    session_id: String,
++    pub(crate) events: mpsc::UnboundedReceiver<AcpInbound>,
++}
++
++impl Drop for Subscription {
++    fn drop(&mut self) {
++        if let Ok(mut sessions) = self.inner.sessions.lock() {
++            sessions.remove(&self.session_id);
++        }
++    }
++}
++
++/// Sends `session/cancel` if a prompt is dropped before it completed.
++struct CancelOnDrop {
++    inner: Arc<Inner>,
++    session_id: String,
++    armed: bool,
++}
++
++impl Drop for CancelOnDrop {
++    fn drop(&mut self) {
++        if !self.armed || self.inner.closed.load(Ordering::SeqCst) {
++            return;
++        }
++        let inner = Arc::clone(&self.inner);
++        let notification = cancel_notification(&self.session_id);
++        if let Ok(handle) = tokio::runtime::Handle::try_current() {
++            handle.spawn(async move {
++                let _ = inner.write(&notification, "session/cancel").await;
++            });
++        }
++    }
++}
++
++fn cancel_notification(session_id: &str) -> Value {
++    json!({
++        "jsonrpc": JSONRPC_VERSION,
++        "method": "session/cancel",
++        "params": { "sessionId": session_id },
++    })
++}
++
++/// One live ACP agent connection.
++pub struct AcpClient {
++    inner: Arc<Inner>,
++    reader: JoinHandle<()>,
++    child: std::sync::Mutex<Option<PersistentAcpChild>>,
++    initialize: Value,
++}
++
++impl Drop for AcpClient {
++    fn drop(&mut self) {
++        self.reader.abort();
++    }
++}
++
++impl AcpClient {
++    /// Spawn `cmd` (program, argv, cwd and environment already set) and
++    /// initialize ACP over its stdio.
++    pub(crate) async fn spawn(cmd: tokio::process::Command) -> anyhow::Result<Self> {
++        let (child, stdin, stdout) = PersistentAcpChild::spawn(cmd).map_err(|error| match error {
++            super::process::AcpSubprocessError::Spawn(error) => {
++                anyhow::anyhow!("ACP agent could not be spawned: {error}")
++            }
++            other => anyhow::anyhow!("ACP agent could not be started: {other:?}"),
++        })?;
++        let mut client = Self::connect(stdout, stdin).await?;
++        client.child = std::sync::Mutex::new(Some(child));
++        Ok(client)
++    }
++
++    /// Initialize ACP over an existing transport.
++    pub(crate) async fn connect<R, W>(reader: R, writer: W) -> anyhow::Result<Self>
++    where
++        R: AsyncRead + Unpin + Send + 'static,
++        W: AsyncWrite + Send + 'static,
++    {
++        let inner = Arc::new(Inner {
++            writer: Mutex::new(Box::pin(writer)),
++            pending: std::sync::Mutex::new(HashMap::new()),
++            sessions: std::sync::Mutex::new(HashMap::new()),
++            next_id: AtomicU64::new(1),
++            closed: AtomicBool::new(false),
++        });
++        let reader_inner = Arc::clone(&inner);
++        let reader = ::zeroclaw_spawn::spawn!(async move {
++            read_loop(reader_inner, reader).await;
++        });
++        let mut client = Self {
++            inner,
++            reader,
++            child: std::sync::Mutex::new(None),
++            initialize: Value::Null,
++        };
++        let initialize = client
++            .request(
++                "initialize",
++                json!({
++                    "protocolVersion": ACP_PROTOCOL_VERSION,
++                    "clientCapabilities": {
++                        "fs": { "readTextFile": false, "writeTextFile": false },
++                        "terminal": false
++                    }
++                }),
++                ACP_CONTROL_TIMEOUT,
++            )
++            .await?;
++        validate_protocol_version(&initialize)?;
++        client.initialize = initialize;
++        Ok(client)
++    }
++
++    /// Whether the connection is closed (child exited or transport failed).
++    pub fn is_closed(&self) -> bool {
++        self.inner.closed.load(Ordering::SeqCst)
++    }
++
++    pub fn supports_load_session(&self) -> bool {
++        self.initialize
++            .pointer("/agentCapabilities/loadSession")
++            .and_then(Value::as_bool)
++            .unwrap_or(false)
++    }
++
++    pub fn supports_list_sessions(&self) -> bool {
++        self.initialize
++            .pointer("/agentCapabilities/sessionCapabilities/list")
++            .is_some_and(|value| !value.is_null())
++    }
++
++    fn start_request(
++        &self,
++        method: &'static str,
++        params: Value,
++    ) -> Result<(u64, oneshot::Receiver<Result<Value, AcpError>>, JsonRpcRequest), AcpError> {
++        if self.is_closed() {
++            return Err(AcpError::Closed { phase: method });
++        }
++        let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
++        let (sender, receiver) = oneshot::channel();
++        self.inner
++            .pending
++            .lock()
++            .map_err(|_| AcpError::Closed { phase: method })?
++            .insert(id, sender);
++        Ok((id, receiver, JsonRpcRequest::new(method, params, Value::from(id))))
++    }
++
++    async fn send_request(
++        &self,
++        method: &'static str,
++        params: Value,
++    ) -> Result<(u64, oneshot::Receiver<Result<Value, AcpError>>), AcpError> {
++        let (id, receiver, request) = self.start_request(method, params)?;
++        if let Err(error) = self.inner.write(&request, method).await {
++            self.inner.take_pending(id);
++            return Err(error);
++        }
++        Ok((id, receiver))
++    }
++
++    /// Send one request and await its result.
++    pub(crate) async fn request(
++        &self,
++        method: &'static str,
++        params: Value,
++        budget: Duration,
++    ) -> anyhow::Result<Value> {
++        let (id, receiver) = self.send_request(method, params).await?;
++        match tokio::time::timeout(budget, receiver).await {
++            Ok(Ok(result)) => Ok(result?),
++            Ok(Err(_)) => Err(AcpError::Closed { phase: method }.into()),
++            Err(_) => {
++                self.inner.take_pending(id);
++                anyhow::bail!("ACP {method} timed out after {}s", budget.as_secs())
++            }
++        }
++    }
++
++    pub(crate) fn subscribe(&self, session_id: &str) -> Subscription {
++        let (sender, events) = mpsc::unbounded_channel();
++        if let Ok(mut sessions) = self.inner.sessions.lock() {
++            sessions.insert(session_id.to_string(), sender);
++        }
++        Subscription {
++            inner: Arc::clone(&self.inner),
++            session_id: session_id.to_string(),
++            events,
++        }
++    }
++
++    /// Answer an agent `session/request_permission` request.
++    pub(crate) async fn respond_permission(&self, rpc_id: Value, outcome: Value) -> anyhow::Result<()> {
++        let response = JsonRpcResponse {
++            jsonrpc: JSONRPC_VERSION,
++            result: Some(json!({ "outcome": outcome })),
++            error: None,
++            id: rpc_id,
++        };
++        Ok(self.inner.write(&response, "permission response").await?)
++    }
++
++    /// `session/new`; returns the new session id. `additional_directories`
++    /// is sent only when non-empty (ACP `additionalDirectories`).
++    pub async fn new_session(
++        &self,
++        cwd: &Path,
++        additional_directories: &[std::path::PathBuf],
++    ) -> anyhow::Result<String> {
++        let mut params = json!({ "cwd": cwd, "mcpServers": [] });
++        if !additional_directories.is_empty() {
++            params["additionalDirectories"] = json!(additional_directories);
++        }
++        let result = self
++            .request("session/new", params, ACP_CONTROL_TIMEOUT)
++            .await?;
++        result
++            .get("sessionId")
++            .and_then(Value::as_str)
++            .map(str::to_string)
++            .ok_or_else(|| AcpError::Incomplete { phase: "session/new" }.into())
++    }
++
++    /// `session/set_mode`: select the agent's mode (OpenCode: the agent).
++    pub async fn set_mode(&self, session_id: &str, mode_id: &str) -> anyhow::Result<()> {
++        self.request(
++            "session/set_mode",
++            json!({ "sessionId": session_id, "modeId": mode_id }),
++            ACP_CONTROL_TIMEOUT,
++        )
++        .await?;
++        Ok(())
++    }
++
++    /// `session/list` (one page). Returns `(sessions, nextCursor)`.
++    pub async fn list_sessions(
++        &self,
++        cwd: Option<&Path>,
++        cursor: Option<&str>,
++    ) -> anyhow::Result<(Vec<Value>, Option<String>)> {
++        if !self.supports_list_sessions() {
++            anyhow::bail!("ACP agent does not advertise session/list");
++        }
++        let mut params = json!({});
++        if let Some(cwd) = cwd {
++            params["cwd"] = json!(cwd);
++        }
++        if let Some(cursor) = cursor {
++            params["cursor"] = json!(cursor);
++        }
++        let result = self
++            .request("session/list", params, ACP_CONTROL_TIMEOUT)
++            .await?;
++        let sessions = result
++            .get("sessions")
++            .and_then(Value::as_array)
++            .cloned()
++            .unwrap_or_default();
++        let next = result
++            .get("nextCursor")
++            .and_then(Value::as_str)
++            .map(str::to_string);
++        Ok((sessions, next))
++    }
++
++    /// `session/load`; returns the replayed history (bounded) and, when
++    /// `keep` is true, a subscription that keeps receiving later updates.
++    pub(crate) async fn load_session(
++        &self,
++        session_id: &str,
++        cwd: &Path,
++        keep: bool,
++    ) -> anyhow::Result<(Vec<AcpSessionEvent>, Option<Subscription>)> {
++        if !self.supports_load_session() {
++            anyhow::bail!("ACP agent does not advertise loadSession");
++        }
++        let mut subscription = self.subscribe(session_id);
++        self.request(
++            "session/load",
++            json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] }),
++            ACP_CONTROL_TIMEOUT,
++        )
++        .await?;
++        let mut replay = Vec::new();
++        while let Ok(inbound) = subscription.events.try_recv() {
++            match inbound {
++                AcpInbound::Update(event) => {
++                    if replay.len() == MAX_REPLAY_EVENTS {
++                        replay.remove(0);
++                    }
++                    replay.push(event);
++                }
++                AcpInbound::Permission { rpc_id, .. } => {
++                    // A watcher never grants permissions.
++                    self.respond_permission(rpc_id, json!({ "outcome": "cancelled" }))
++                        .await?;
++                }
++            }
++        }
++        Ok((replay, keep.then_some(subscription)))
++    }
++
++    /// Run one `session/prompt`. Every update is passed to `on_event`;
++    /// permission requests are resolved by `decide` and answered with the
++    /// matching option. Dropping the returned future sends `session/cancel`.
++    pub async fn prompt<E, D, F>(
++        &self,
++        session_id: &str,
++        prompt: Vec<Value>,
++        mut on_event: E,
++        mut decide: D,
++    ) -> anyhow::Result<AcpPromptOutcome>
++    where
++        E: FnMut(&AcpSessionEvent),
++        D: FnMut(AcpPermissionRequest) -> F,
++        F: Future<Output = AcpPermissionChoice>,
++    {
++        let mut subscription = self.subscribe(session_id);
++        let (_, mut response) = self
++            .send_request(
++                "session/prompt",
++                json!({ "sessionId": session_id, "prompt": prompt }),
++            )
++            .await?;
++        let mut cancel_guard = CancelOnDrop {
++            inner: Arc::clone(&self.inner),
++            session_id: session_id.to_string(),
++            armed: true,
++        };
++        let mut text = String::new();
++        let mut handle = |inbound: AcpInbound,
++                          text: &mut String|
++         -> Option<(Value, AcpPermissionRequest)> {
++            match inbound {
++                AcpInbound::Update(event) => {
++                    match &event {
++                        AcpSessionEvent::MessageChunk(chunk) => text.push_str(chunk),
++                        AcpSessionEvent::ToolCall { .. }
++                        | AcpSessionEvent::ToolCallUpdate { .. }
++                        | AcpSessionEvent::ThoughtChunk(_)
++                        | AcpSessionEvent::Plan(_) => text.clear(),
++                        AcpSessionEvent::UserMessageChunk(_) | AcpSessionEvent::Other(_) => {}
++                    }
++                    on_event(&event);
++                    None
++                }
++                AcpInbound::Permission { rpc_id, request } => {
++                    text.clear();
++                    Some((rpc_id, request))
++                }
++            }
++        };
++        let result = loop {
++            tokio::select! {
++                biased;
++                inbound = subscription.events.recv() => {
++                    let Some(inbound) = inbound else {
++                        break Err(anyhow::Error::from(AcpError::Closed { phase: "session/prompt" }));
++                    };
++                    if let Some((rpc_id, request)) = handle(inbound, &mut text) {
++                        let options = request.options.clone();
++                        let choice = decide(request).await;
++                        self.respond_permission(rpc_id, permission_outcome(&options, choice))
++                            .await?;
++                    }
++                }
++                result = &mut response => {
++                    break match result {
++                        Ok(Ok(value)) => Ok(value),
++                        Ok(Err(error)) => Err(error.into()),
++                        Err(_) => Err(AcpError::Closed { phase: "session/prompt" }.into()),
++                    };
++                }
++            }
++        };
++        cancel_guard.armed = false;
++        // Updates queued before the response belong to this turn.
++        while let Ok(inbound) = subscription.events.try_recv() {
++            if let Some((rpc_id, _)) = handle(inbound, &mut text) {
++                self.respond_permission(rpc_id, json!({ "outcome": "cancelled" }))
++                    .await?;
++            }
++        }
++        let result = result?;
++        reject_failed_stop_reason(&result).or_else(|error| {
++            // A user-requested cancel is a normal end of the turn.
++            if result.get("stopReason").and_then(Value::as_str) == Some("cancelled") {
++                Ok(())
++            } else {
++                Err(error)
++            }
++        })?;
++        Ok(AcpPromptOutcome {
++            text: text.trim().to_string(),
++            stop_reason: result
++                .get("stopReason")
++                .and_then(Value::as_str)
++                .unwrap_or("end_turn")
++                .to_string(),
++        })
++    }
++
++    /// Stop the agent and reap its process tree.
++    pub async fn shutdown(&self) {
++        self.inner.close();
++        let child = self.child.lock().ok().and_then(|mut child| child.take());
++        if let Some(child) = child {
++            let _ = child.shutdown().await;
++        }
++    }
++}
++
++async fn read_loop<R>(inner: Arc<Inner>, reader: R)
++where
++    R: AsyncRead + Unpin,
++{
++    // Each frame stays bounded; a long-lived connection has no aggregate cap.
++    let mut reader = AcpReader::new(reader, usize::MAX);
++    while let Ok(Some(message)) = reader.next_message("read").await {
++        if route_message(&inner, message).await.is_err() {
++            break;
++        }
++    }
++    inner.close();
++}
++
++async fn route_message(inner: &Inner, message: Value) -> Result<(), AcpError> {
++    let method = message
++        .get(field::METHOD)
++        .and_then(Value::as_str)
++        .map(str::to_string);
++    let session_id = message
++        .pointer("/params/sessionId")
++        .and_then(Value::as_str)
++        .map(str::to_string);
++    match (method, message.get(field::ID).cloned()) {
++        (Some(method), Some(rpc_id)) => {
++            let is_permission = method == "session/request_permission"
++                || method.ends_with("/session/request_permission");
++            if is_permission {
++                let subscriber = session_id.as_deref().and_then(|id| inner.subscriber(id));
++                let request = AcpPermissionRequest {
++                    tool_call: message
++                        .pointer("/params/toolCall")
++                        .cloned()
++                        .unwrap_or(Value::Null),
++                    options: message
++                        .pointer("/params/options")
++                        .and_then(Value::as_array)
++                        .cloned()
++                        .unwrap_or_default(),
++                };
++                let delivered = subscriber.is_some_and(|subscriber| {
++                    subscriber
++                        .send(AcpInbound::Permission {
++                            rpc_id: rpc_id.clone(),
++                            request,
++                        })
++                        .is_ok()
++                });
++                if !delivered {
++                    let response = JsonRpcResponse {
++                        jsonrpc: JSONRPC_VERSION,
++                        result: Some(json!({ "outcome": { "outcome": "cancelled" } })),
++                        error: None,
++                        id: rpc_id,
++                    };
++                    inner.write(&response, "permission cancel response").await?;
++                }
++                return Ok(());
++            }
++            let response = JsonRpcResponse {
++                jsonrpc: JSONRPC_VERSION,
++                result: None,
++                error: Some(JsonRpcError {
++                    code: METHOD_NOT_FOUND,
++                    message: "Method not supported by the ZeroClaw ACP client".to_string(),
++                    data: None,
++                }),
++                id: rpc_id,
++            };
++            inner.write(&response, "unsupported server request response").await
++        }
++        (Some(method), None) => {
++            if (method == "session/update" || method.ends_with("/session/update"))
++                && let Some(update) = message.pointer("/params/update")
++                && let Some(subscriber) = session_id.as_deref().and_then(|id| inner.subscriber(id))
++            {
++                let _ = subscriber.send(AcpInbound::Update(AcpSessionEvent::from_update(update)));
++            }
++            Ok(())
++        }
++        (None, id) => {
++            let Some(id) = id
++                .as_ref()
++                .and_then(Value::as_u64)
++                .or_else(|| id.as_ref().and_then(Value::as_str).and_then(|s| s.parse().ok()))
++            else {
++                return Ok(());
++            };
++            if !json_rpc_id_matches(message.get(field::ID), id) {
++                return Ok(());
++            }
++            if let Some(sender) = inner.take_pending(id) {
++                let result = if message.get(field::ERROR).is_some() {
++                    Err(remote_error("request", &message))
++                } else {
++                    Ok(message.get(field::RESULT).cloned().unwrap_or(Value::Null))
++                };
++                let _ = sender.send(result);
++            }
++            Ok(())
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn permission_outcome_maps_choices_to_offered_options() {
++        let options = vec![
++            json!({"optionId": "once", "kind": "allow_once"}),
++            json!({"optionId": "always", "kind": "allow_always"}),
++            json!({"optionId": "no", "kind": "reject_once"}),
++        ];
++        assert_eq!(
++            permission_outcome(&options, AcpPermissionChoice::AllowOnce),
++            json!({"outcome": "selected", "optionId": "once"})
++        );
++        assert_eq!(
++            permission_outcome(&options, AcpPermissionChoice::AllowAlways),
++            json!({"outcome": "selected", "optionId": "always"})
++        );
++        assert_eq!(
++            permission_outcome(&options, AcpPermissionChoice::RejectOnce),
++            json!({"outcome": "selected", "optionId": "no"})
++        );
++
++        let no_always = vec![
++            json!({"optionId": "once", "kind": "allow_once"}),
++            json!({"optionId": "no", "kind": "reject_once"}),
++        ];
++        assert_eq!(
++            permission_outcome(&no_always, AcpPermissionChoice::AllowAlways),
++            json!({"outcome": "selected", "optionId": "once"})
++        );
++
++        let only_always = vec![
++            json!({"optionId": "always", "kind": "allow_always"}),
++            json!({"optionId": "never", "kind": "reject_always"}),
++        ];
++        // An allow-once decision never widens to "always".
++        assert_eq!(
++            permission_outcome(&only_always, AcpPermissionChoice::AllowOnce),
++            json!({"outcome": "selected", "optionId": "never"})
++        );
++        assert_eq!(
++            permission_outcome(&[], AcpPermissionChoice::AllowOnce),
++            json!({"outcome": "cancelled"})
++        );
++    }
++
++    #[test]
++    fn session_updates_are_typed() {
++        assert_eq!(
++            AcpSessionEvent::from_update(&json!({
++                "sessionUpdate": "agent_message_chunk",
++                "content": {"type": "text", "text": "hi"}
++            })),
++            AcpSessionEvent::MessageChunk("hi".into())
++        );
++        assert_eq!(
++            AcpSessionEvent::from_update(&json!({
++                "sessionUpdate": "tool_call",
++                "toolCallId": "t1",
++                "title": "List files",
++                "kind": "execute"
++            })),
++            AcpSessionEvent::ToolCall {
++                id: "t1".into(),
++                title: "List files".into(),
++                kind: "execute".into(),
++                status: "pending".into()
++            }
++        );
++    }
++}
+diff --git a/crates/zeroclaw-providers/src/catalog.rs b/crates/zeroclaw-providers/src/catalog.rs
+index 1c169a6b7..c112f7879 100644
+--- a/crates/zeroclaw-providers/src/catalog.rs
++++ b/crates/zeroclaw-providers/src/catalog.rs
+@@ -27,6 +27,8 @@ pub fn catalog_source_for(family: &str) -> Option<(Option<&'static str>, Option<
+         "gemini" => (Some("google"), Some("google")),
+         "grok_cli" => (Some("xai"), Some("x-ai")),
+         "antigravity_cli" => (Some("google"), Some("google")),
++        // Local patch: OpenCode over ACP has no public model catalog.
++        "opencode_acp" => (None, None),
+         "openrouter" => (Some("openrouter"), Some("openrouter")),
+         "copilot" => (Some("github-copilot"), None),
+         "minimax" => (Some("minimax"), Some("minimax")),
+diff --git a/crates/zeroclaw-providers/src/factory.rs b/crates/zeroclaw-providers/src/factory.rs
+index 5b4b6a92a..1ff47435f 100644
+--- a/crates/zeroclaw-providers/src/factory.rs
++++ b/crates/zeroclaw-providers/src/factory.rs
+@@ -572,7 +572,7 @@ use zeroclaw_config::schema::{
+     DeepmystModelProviderConfig, DeepseekModelProviderConfig, DoubaoModelProviderConfig,
+     FeatherlessModelProviderConfig, FireworksModelProviderConfig, FriendliModelProviderConfig,
+     GeminiCliModelProviderConfig, GeminiModelProviderConfig, GithubModelsModelProviderConfig,
+-    GlmModelProviderConfig, GrokCliModelProviderConfig, GroqModelProviderConfig,
++    GlmModelProviderConfig, GrokCliModelProviderConfig, OpenCodeAcpModelProviderConfig, GroqModelProviderConfig,
+     HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
+     HuggingfaceModelProviderConfig, HunyuanModelProviderConfig, HyperbolicModelProviderConfig,
+     InceptionModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
+@@ -1856,6 +1856,41 @@ impl FamilyProviderFactory for GrokCliModelProviderConfig {
+     }
+ }
+ 
++impl FamilyProviderFactory for OpenCodeAcpModelProviderConfig {
++    const ENDPOINT: ProviderEndpoint = ProviderEndpoint::CliBacked;
++
++    fn create_provider(
++        &self,
++        alias: &str,
++        _key: Option<&str>,
++        _api_url: Option<&str>,
++        _opts: &ModelProviderRuntimeOptions,
++    ) -> Result<Box<dyn ModelProvider>> {
++        Ok(Box::new(
++            crate::opencode_acp::OpenCodeAcpModelProvider::builder(alias)
++                .binary_path(self.binary_path.as_deref())
++                .working_directory(&self.working_directory)
++                .env_passthrough(self.env_passthrough.clone())
++                .timeout_secs(self.base.timeout_secs)
++                .permission(match self.permission {
++                    zeroclaw_config::schema::OpenCodeAcpPermissionMode::Ask => {
++                        crate::opencode_acp::OpenCodeAcpPermission::Ask
++                    }
++                    zeroclaw_config::schema::OpenCodeAcpPermissionMode::Reject => {
++                        crate::opencode_acp::OpenCodeAcpPermission::Reject
++                    }
++                })
++                .permission_timeout_secs(self.permission_timeout_secs)
++                .agent(self.agent.as_deref())
++                .build()?,
++        ))
++    }
++
++    fn fallback_auth_ready(&self, _key: Option<&str>, _opts: &ModelProviderRuntimeOptions) -> bool {
++        true
++    }
++}
++
+ impl FamilyProviderFactory for AntigravityCliModelProviderConfig {
+     const ENDPOINT: ProviderEndpoint = ProviderEndpoint::CliBacked;
+ 
+diff --git a/crates/zeroclaw-providers/src/lib.rs b/crates/zeroclaw-providers/src/lib.rs
+index 454ba34e2..1f4231882 100644
+--- a/crates/zeroclaw-providers/src/lib.rs
++++ b/crates/zeroclaw-providers/src/lib.rs
+@@ -15,6 +15,7 @@ pub mod embedding;
+ pub mod factory;
+ pub mod gemini;
+ pub mod grok_cli;
++pub mod opencode_acp;
+ pub mod hailo_ollama;
+ pub mod integrations;
+ pub mod kilocli;
+@@ -1429,6 +1430,8 @@ pub fn canonicalize_v2_model_provider_name(name: &str) -> &str {
+         "grok-cli" | "grokcli" => "grok_cli",
+         // Antigravity CLI is its own typed slot (ACP subprocess runtime).
+         "antigravity-cli" | "agy" => "antigravity_cli",
++        // Local patch: OpenCode over ACP.
++        "opencode-acp" => "opencode_acp",
+         // Stepfun-intl folds with a different uri at the schema layer.
+         "stepfun-intl" | "step-intl" => "stepfun",
+         // Anthropic special folds.
+@@ -2321,6 +2324,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
+             ("copilot", "GitHub Copilot", false),
+             ("grok_cli", "Grok Build CLI", true),
+             ("antigravity_cli", "Antigravity CLI", true),
++            ("opencode_acp", "OpenCode (ACP)", true),
+             ("kilocli", "KiloCLI", true),
+             ("kilo", "Kilo", false),
+             ("zerorouter", "ZeroRouter", false),
+@@ -4644,7 +4648,10 @@ model = "{MODEL}"
+             // ACP CLI providers deliberately refuse the daemon cwd as an
+             // implicit trust boundary; a typed alias must provide
+             // working_directory.
+-            if matches!(model_provider.name, "grok_cli" | "antigravity_cli") {
++            if matches!(
++                model_provider.name,
++                "grok_cli" | "antigravity_cli" | "opencode_acp"
++            ) {
+                 continue;
+             }
+             let api_key = if model_provider.name == "hailo_ollama" {
+diff --git a/crates/zeroclaw-providers/src/opencode_acp.rs b/crates/zeroclaw-providers/src/opencode_acp.rs
+new file mode 100644
+index 000000000..20abdb41b
+--- /dev/null
++++ b/crates/zeroclaw-providers/src/opencode_acp.rs
+@@ -0,0 +1,712 @@
++//! OpenCode over ACP (local patch).
++//!
++//! [`OpenCodeAcpModelProvider`] keeps one `opencode acp` child alive per
++//! alias and maps each ZeroClaw conversation onto one OpenCode session, so an
++//! agent whose `model_provider` is `opencode_acp.<alias>` can be a delegate
++//! target. OpenCode's own `session/request_permission` requests are forwarded
++//! to the human through the turn's approval channel
++//! ([`zeroclaw_api::provider_approval`]); every missing, failed or late answer
++//! is a `reject_once`.
++//!
++//! [`OpenCodeSessionsTool`] lists, loads and follows existing OpenCode
++//! sessions read-only. It never prompts into a loaded session and never
++//! grants permissions on behalf of the user.
++
++use crate::acp_cli;
++use crate::acp_cli::env::{base_env_allowed, env_names_equal, unicode_process_env};
++use crate::acp_cli::session::{
++    AcpClient, AcpInbound, AcpPermissionChoice, AcpPermissionRequest, AcpSessionEvent,
++};
++use crate::traits::{ChatRequest, ChatResponse, ModelProvider, ProviderCapabilities};
++use async_trait::async_trait;
++use futures_util::{StreamExt, stream};
++use std::future::Future;
++use std::pin::Pin;
++use tokio::sync::mpsc;
++use zeroclaw_api::model_provider::{
++    ChatMessage, StreamChunk, StreamError, StreamEvent, StreamOptions, StreamResult,
++};
++use serde_json::{Value, json};
++use std::collections::HashMap;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::Duration;
++use tokio::process::Command;
++use tokio::sync::Mutex;
++use zeroclaw_api::channel::{ChannelApprovalRequest, ChannelApprovalResponse};
++use zeroclaw_api::tool::{Tool, ToolResult};
++
++const FAMILY: &str = "opencode_acp";
++const DEFAULT_BINARY: &str = "opencode";
++const DEFAULT_ARGS: &[&str] = &["acp"];
++/// OpenCode agent (ACP mode) used for sessions ZeroClaw creates.
++const DEFAULT_AGENT: &str = "zeroclaw";
++/// Marker sent as ACP `additionalDirectories` on `session/new`. OpenCode
++/// 2.6.6 stores it as session metadata `opencode.acp.additionalDirectories`,
++/// which lets OpenCode plugins recognize ZeroClaw-created sessions. It is a
++/// subdirectory of the session cwd (OpenCode drops the cwd itself), so the
++/// `external_directory` grant OpenCode attaches to it adds no access.
++const SESSION_MARKER_DIR: &str = ".zeroclaw-acp";
++/// Default wall-clock budget for one delegated OpenCode turn.
++const DEFAULT_TIMEOUT: Duration = Duration::from_secs(3_600);
++/// Default budget for one human permission decision (deny on expiry).
++const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
++/// Bound on the text of an approval summary shown to the human.
++const MAX_SUMMARY_CHARS: usize = 1_500;
++/// Bound on the transcript returned by the sessions tool.
++const MAX_TOOL_OUTPUT_CHARS: usize = 16_000;
++
++/// How OpenCode permission requests are answered.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum OpenCodeAcpPermission {
++    /// Ask the human through the turn's approval channel.
++    #[default]
++    Ask,
++    /// Always `reject_once`.
++    Reject,
++}
++
++/// Typed builder for [`OpenCodeAcpModelProvider`].
++#[derive(Debug, Default)]
++pub struct OpenCodeAcpBuilder {
++    alias: String,
++    binary_path: Option<String>,
++    working_directory: String,
++    env_passthrough: Vec<String>,
++    timeout_secs: Option<u64>,
++    permission: OpenCodeAcpPermission,
++    permission_timeout_secs: Option<u64>,
++    agent: Option<String>,
++}
++
++impl OpenCodeAcpBuilder {
++    /// OpenCode agent for new sessions (default `zeroclaw`).
++    pub fn agent(mut self, agent: Option<&str>) -> Self {
++        self.agent = agent.map(str::to_string);
++        self
++    }
++
++    pub fn binary_path(mut self, binary_path: Option<&str>) -> Self {
++        self.binary_path = binary_path.map(str::to_string);
++        self
++    }
++
++    pub fn working_directory(mut self, working_directory: &str) -> Self {
++        self.working_directory = working_directory.to_string();
++        self
++    }
++
++    pub fn env_passthrough(mut self, names: Vec<String>) -> Self {
++        self.env_passthrough = names;
++        self
++    }
++
++    pub fn timeout_secs(mut self, timeout_secs: Option<u64>) -> Self {
++        self.timeout_secs = timeout_secs;
++        self
++    }
++
++    pub fn permission(mut self, permission: OpenCodeAcpPermission) -> Self {
++        self.permission = permission;
++        self
++    }
++
++    pub fn permission_timeout_secs(mut self, secs: Option<u64>) -> Self {
++        self.permission_timeout_secs = secs;
++        self
++    }
++
++    pub fn build(self) -> anyhow::Result<OpenCodeAcpModelProvider> {
++        let working_directory =
++            acp_cli::validate_working_directory(FAMILY, &self.working_directory)?;
++        for name in &self.env_passthrough {
++            if !acp_cli::env::is_valid_env_var_name(name) {
++                anyhow::bail!("{FAMILY} env_passthrough contains an invalid variable name");
++            }
++        }
++        let path_env = std::env::var_os("PATH");
++        let path_ext_env = std::env::var_os("PATHEXT");
++        let binary_path = acp_cli::resolve_binary_path(
++            FAMILY,
++            DEFAULT_BINARY,
++            self.binary_path.as_deref(),
++            path_env.as_deref(),
++            path_ext_env.as_deref(),
++        )?;
++        let timeout = self
++            .timeout_secs
++            .filter(|secs| *secs > 0)
++            .map_or(DEFAULT_TIMEOUT, Duration::from_secs);
++        let permission_timeout = self
++            .permission_timeout_secs
++            .filter(|secs| *secs > 0)
++            .map_or(DEFAULT_PERMISSION_TIMEOUT, Duration::from_secs);
++        let agent = self
++            .agent
++            .as_deref()
++            .map(str::trim)
++            .filter(|agent| !agent.is_empty())
++            .unwrap_or(DEFAULT_AGENT)
++            .to_string();
++        Ok(OpenCodeAcpModelProvider {
++            inner: Arc::new(ProviderInner {
++                agent,
++                alias: self.alias,
++                binary_path,
++                working_directory,
++                env_passthrough: self.env_passthrough,
++                timeout,
++                permission: self.permission,
++                permission_timeout,
++                state: Mutex::new(None),
++            }),
++        })
++    }
++}
++
++struct ClientState {
++    client: Arc<AcpClient>,
++    /// Conversation key → OpenCode session id. The per-session mutex
++    /// serializes prompts into one OpenCode session.
++    sessions: HashMap<String, Arc<Mutex<Option<String>>>>,
++}
++
++/// Model provider that delegates turns to OpenCode over ACP.
++pub struct OpenCodeAcpModelProvider {
++    inner: Arc<ProviderInner>,
++}
++
++struct ProviderInner {
++    agent: String,
++    alias: String,
++    binary_path: PathBuf,
++    working_directory: PathBuf,
++    env_passthrough: Vec<String>,
++    timeout: Duration,
++    permission: OpenCodeAcpPermission,
++    permission_timeout: Duration,
++    state: Mutex<Option<ClientState>>,
++}
++
++impl OpenCodeAcpModelProvider {
++    pub fn builder(alias: &str) -> OpenCodeAcpBuilder {
++        OpenCodeAcpBuilder {
++            alias: alias.to_string(),
++            ..OpenCodeAcpBuilder::default()
++        }
++    }
++
++    pub fn working_directory(&self) -> &Path {
++        &self.inner.working_directory
++    }
++
++    pub(crate) async fn client(&self) -> anyhow::Result<Arc<AcpClient>> {
++        self.inner.client().await
++    }
++
++    /// Send `message` to the OpenCode session bound to `key` (or a new one).
++    pub(crate) async fn prompt_text(
++        &self,
++        key: Option<String>,
++        message: &str,
++    ) -> anyhow::Result<String> {
++        self.inner.prompt_text(key, message, |_event| {}).await
++    }
++}
++
++impl ProviderInner {
++
++    fn command(&self) -> Command {
++        let mut cmd = Command::new(&self.binary_path);
++        cmd.args(DEFAULT_ARGS);
++        cmd.current_dir(&self.working_directory);
++        cmd.env_clear();
++        for (key, value) in unicode_process_env() {
++            if base_env_allowed(&key)
++                || self
++                    .env_passthrough
++                    .iter()
++                    .any(|name| env_names_equal(name, &key))
++            {
++                cmd.env(key, value);
++            }
++        }
++        cmd
++    }
++
++    /// The live client, respawning the agent when the previous one exited.
++    async fn client(&self) -> anyhow::Result<Arc<AcpClient>> {
++        let mut state = self.state.lock().await;
++        if let Some(current) = state.as_ref()
++            && !current.client.is_closed()
++        {
++            return Ok(Arc::clone(&current.client));
++        }
++        if let Some(previous) = state.take() {
++            previous.client.shutdown().await;
++        }
++        let client = Arc::new(AcpClient::spawn(self.command()).await?);
++        *state = Some(ClientState {
++            client: Arc::clone(&client),
++            sessions: HashMap::new(),
++        });
++        Ok(client)
++    }
++
++    async fn session_slot(&self, key: Option<String>) -> Arc<Mutex<Option<String>>> {
++        let Some(key) = key else {
++            return Arc::new(Mutex::new(None));
++        };
++        let mut state = self.state.lock().await;
++        match state.as_mut() {
++            Some(state) => Arc::clone(state.sessions.entry(key).or_default()),
++            None => Arc::new(Mutex::new(None)),
++        }
++    }
++
++    /// Ask the human about one OpenCode permission request.
++    async fn decide(&self, request: AcpPermissionRequest) -> AcpPermissionChoice {
++        if self.permission == OpenCodeAcpPermission::Reject {
++            return AcpPermissionChoice::RejectOnce;
++        }
++        let tool_call = &request.tool_call;
++        let kind = tool_call
++            .get("kind")
++            .and_then(Value::as_str)
++            .unwrap_or("other");
++        let title = tool_call
++            .get("title")
++            .and_then(Value::as_str)
++            .unwrap_or("tool call");
++        let raw_input = tool_call.get("rawInput").cloned();
++        let mut summary = format!("OpenCode ({}) asks to run: {title}", self.alias);
++        if let Some(raw_input) = raw_input.as_ref() {
++            summary.push('\n');
++            summary.push_str(&raw_input.to_string());
++        }
++        let answer = zeroclaw_api::provider_approval::request_provider_approval(
++            ChannelApprovalRequest {
++                tool_name: format!("opencode:{kind}"),
++                arguments_summary: truncate_chars(&summary, MAX_SUMMARY_CHARS),
++                raw_arguments: raw_input,
++                position: None,
++            },
++            self.permission_timeout,
++        )
++        .await;
++        let choice = match answer.response {
++            ChannelApprovalResponse::Approve => AcpPermissionChoice::AllowOnce,
++            ChannelApprovalResponse::AlwaysApprove => AcpPermissionChoice::AllowAlways,
++            ChannelApprovalResponse::Deny | ChannelApprovalResponse::DenyWithEdit { .. } => {
++                AcpPermissionChoice::RejectOnce
++            }
++        };
++        ::zeroclaw_log::record!(
++            INFO,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Complete)
++                .with_attrs(json!({
++                    "alias": self.alias,
++                    "tool_kind": kind,
++                    "decision": format!("{choice:?}"),
++                    "runtime_fail_closed": answer.source.is_runtime_fail_closed(),
++                })),
++            "opencode_acp: permission request answered"
++        );
++        choice
++    }
++
++    async fn prompt_text(
++        &self,
++        key: Option<String>,
++        message: &str,
++        on_event: impl FnMut(&AcpSessionEvent),
++    ) -> anyhow::Result<String> {
++        let client = self.client().await?;
++        let slot = self.session_slot(key).await;
++        let mut session = slot.lock().await;
++        let session_id = match session.as_ref() {
++            Some(id) => id.clone(),
++            None => {
++                let marker = self.working_directory.join(SESSION_MARKER_DIR);
++                let id = client
++                    .new_session(&self.working_directory, std::slice::from_ref(&marker))
++                    .await?;
++                // Fail closed: without the configured agent (whose writes
++                // are on `ask`) approvals would not reach ZeroClaw.
++                client.set_mode(&id, &self.agent).await?;
++                *session = Some(id.clone());
++                id
++            }
++        };
++        let prompt = vec![json!({ "type": "text", "text": message })];
++        let run = client.prompt(
++            &session_id,
++            prompt,
++            on_event,
++            |request| self.decide(request),
++        );
++        let outcome = match tokio::time::timeout(self.timeout, run).await {
++            Ok(outcome) => outcome?,
++            Err(_) => anyhow::bail!(
++                "OpenCode ACP turn timed out after {}s",
++                self.timeout.as_secs()
++            ),
++        };
++        if outcome.text.is_empty() {
++            return Ok(format!(
++                "OpenCode finished (stop reason: {}) without a final message.",
++                outcome.stop_reason
++            ));
++        }
++        Ok(outcome.text)
++    }
++}
++
++fn truncate_chars(text: &str, max: usize) -> String {
++    match text.char_indices().nth(max) {
++        Some((index, _)) => format!("{}…", &text[..index]),
++        None => text.to_string(),
++    }
++}
++
++fn conversation_key() -> Option<String> {
++    zeroclaw_api::TOOL_LOOP_SESSION_KEY
++        .try_with(Clone::clone)
++        .ok()
++        .flatten()
++}
++
++/// The newest user message: the OpenCode session keeps its own history, so
++/// ZeroClaw's system prompt, tool catalogue and transcript are never sent.
++fn last_user_message(messages: &[ChatMessage]) -> anyhow::Result<&str> {
++    messages
++        .iter()
++        .rev()
++        .find(|message| message.role == "user")
++        .map(|message| message.content.as_str())
++        .ok_or_else(|| anyhow::anyhow!("OpenCode ACP request has no user message"))
++}
++
++/// OpenCode may already have run tools for a failed turn: a retry or a
++/// fallback re-prompt would repeat their side effects.
++fn non_retryable(error: &anyhow::Error) -> anyhow::Error {
++    anyhow::Error::new(crate::traits::NonRetryableProviderError::new(format!(
++        "{error:#}"
++    )))
++}
++
++fn stream_event(event: &AcpSessionEvent) -> Option<StreamEvent> {
++    match event {
++        AcpSessionEvent::MessageChunk(text) if !text.is_empty() => {
++            Some(StreamEvent::TextDelta(StreamChunk::delta(text.clone())))
++        }
++        AcpSessionEvent::ThoughtChunk(text) if !text.is_empty() => {
++            Some(StreamEvent::ThinkingDelta(text.clone()))
++        }
++        AcpSessionEvent::ToolCall { title, kind, .. } => Some(StreamEvent::ThinkingDelta(
++            format!("OpenCode {kind}: {title}\n"),
++        )),
++        _ => None,
++    }
++}
++
++type Driver = Pin<Box<dyn Future<Output = anyhow::Result<String>> + Send>>;
++
++struct StreamState {
++    driver: Option<Driver>,
++    events: mpsc::UnboundedReceiver<StreamEvent>,
++    outcome: Option<anyhow::Result<String>>,
++    finished: bool,
++}
++
++async fn next_stream_item(mut state: StreamState) -> Option<(StreamResult<StreamEvent>, StreamState)> {
++    if state.finished {
++        return None;
++    }
++    if let Some(mut driver) = state.driver.take() {
++        let step = tokio::select! {
++            biased;
++            Some(event) = state.events.recv() => Err(event),
++            outcome = &mut driver => Ok(outcome),
++        };
++        match step {
++            Err(event) => {
++                state.driver = Some(driver);
++                return Some((Ok(event), state));
++            }
++            Ok(outcome) => state.outcome = Some(outcome),
++        }
++    }
++    if let Ok(event) = state.events.try_recv() {
++        return Some((Ok(event), state));
++    }
++    state.finished = true;
++    let item = match state.outcome.take() {
++        Some(Err(error)) => Err(StreamError::Terminal(Box::new(
++            crate::traits::NonRetryableProviderError::new(format!("{error:#}")),
++        ))),
++        _ => Ok(StreamEvent::Final),
++    };
++    Some((item, state))
++}
++
++#[async_trait]
++impl ModelProvider for OpenCodeAcpModelProvider {
++    fn capabilities(&self) -> ProviderCapabilities {
++        ProviderCapabilities::default()
++    }
++
++    fn supports_streaming(&self) -> bool {
++        true
++    }
++
++    /// Never emits tool calls for ZeroClaw to run; claiming support only
++    /// lets the runtime stream text while tools are registered.
++    fn supports_streaming_tool_events(&self) -> bool {
++        true
++    }
++
++    /// OpenCode runs its own system prompt; only `message` is sent.
++    async fn chat_with_system(
++        &self,
++        _system_prompt: Option<&str>,
++        message: &str,
++        _model: &str,
++        _temperature: Option<f64>,
++    ) -> anyhow::Result<String> {
++        self.prompt_text(conversation_key(), message)
++            .await
++            .map_err(|error| non_retryable(&error))
++    }
++
++    async fn chat(
++        &self,
++        request: ChatRequest<'_>,
++        _model: &str,
++        _temperature: Option<f64>,
++    ) -> anyhow::Result<ChatResponse> {
++        let message = last_user_message(request.messages)?;
++        let text = self
++            .prompt_text(conversation_key(), message)
++            .await
++            .map_err(|error| non_retryable(&error))?;
++        Ok(ChatResponse {
++            text: Some(text),
++            tool_calls: Vec::new(),
++            usage: None,
++            reasoning_content: None,
++        })
++    }
++
++    fn stream_chat(
++        &self,
++        request: ChatRequest<'_>,
++        _model: &str,
++        _temperature: Option<f64>,
++        _options: StreamOptions,
++    ) -> stream::BoxStream<'static, StreamResult<StreamEvent>> {
++        let message = last_user_message(request.messages).map(str::to_string);
++        let key = conversation_key();
++        let inner = Arc::clone(&self.inner);
++        let (sender, events) = mpsc::unbounded_channel();
++        let driver: Driver = Box::pin(async move {
++            let message = message?;
++            inner
++                .prompt_text(key, &message, move |event| {
++                    if let Some(item) = stream_event(event) {
++                        let _ = sender.send(item);
++                    }
++                })
++                .await
++        });
++        stream::unfold(
++            StreamState {
++                driver: Some(driver),
++                events,
++                outcome: None,
++                finished: false,
++            },
++            next_stream_item,
++        )
++        .boxed()
++    }
++}
++
++impl ::zeroclaw_api::attribution::Attributable for OpenCodeAcpModelProvider {
++    fn role(&self) -> ::zeroclaw_api::attribution::Role {
++        ::zeroclaw_api::attribution::Role::Provider(
++            ::zeroclaw_api::attribution::ProviderKind::Model(
++                ::zeroclaw_api::attribution::ModelProviderKind::OpenCodeAcp,
++            ),
++        )
++    }
++
++    fn alias(&self) -> &str {
++        &self.inner.alias
++    }
++}
++
++// ── Read-only session watcher tool ──────────────────────────────
++
++/// `opencode_sessions`: list, load and follow existing OpenCode sessions.
++pub struct OpenCodeSessionsTool {
++    provider: Result<Arc<OpenCodeAcpModelProvider>, String>,
++}
++
++impl OpenCodeSessionsTool {
++    pub const NAME: &'static str = "opencode_sessions";
++
++    pub fn new(provider: anyhow::Result<OpenCodeAcpModelProvider>) -> Self {
++        Self {
++            provider: provider.map(Arc::new).map_err(|error| format!("{error:#}")),
++        }
++    }
++
++    async fn run(&self, args: &Value) -> anyhow::Result<String> {
++        let provider = self
++            .provider
++            .as_ref()
++            .map_err(|error| anyhow::anyhow!("opencode_sessions is unavailable: {error}"))?;
++        let client = provider.client().await?;
++        let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
++        let cwd = args
++            .get("cwd")
++            .and_then(Value::as_str)
++            .map(PathBuf::from)
++            .unwrap_or_else(|| provider.working_directory().to_path_buf());
++        match action {
++            "list" => {
++                let cursor = args.get("cursor").and_then(Value::as_str);
++                let filter = args.get("cwd").and_then(Value::as_str).map(Path::new);
++                let (sessions, next) = client.list_sessions(filter, cursor).await?;
++                Ok(serde_json::to_string_pretty(&json!({
++                    "sessions": sessions,
++                    "nextCursor": next,
++                }))?)
++            }
++            "load" | "follow" => {
++                let session_id = args
++                    .get("session_id")
++                    .and_then(Value::as_str)
++                    .filter(|id| !id.trim().is_empty())
++                    .ok_or_else(|| anyhow::anyhow!("session_id is required"))?;
++                let last = args
++                    .get("last")
++                    .and_then(Value::as_u64)
++                    .map_or(40, |last| last.clamp(1, 500)) as usize;
++                let follow_secs = if action == "follow" {
++                    args.get("seconds")
++                        .and_then(Value::as_u64)
++                        .map_or(30, |secs| secs.clamp(1, 600))
++                } else {
++                    0
++                };
++                let (replay, subscription) = client
++                    .load_session(session_id, &cwd, follow_secs > 0)
++                    .await?;
++                let mut transcript = render_events(&replay, last);
++                if let Some(mut subscription) = subscription {
++                    let mut followed = Vec::new();
++                    let deadline = tokio::time::Instant::now() + Duration::from_secs(follow_secs);
++                    while let Ok(Some(inbound)) =
++                        tokio::time::timeout_at(deadline, subscription.events.recv()).await
++                    {
++                        match inbound {
++                            AcpInbound::Update(event) => followed.push(event),
++                            AcpInbound::Permission { rpc_id, .. } => {
++                                // The watcher never answers for the user's
++                                // own client; withdraw its claim instead.
++                                client
++                                    .respond_permission(rpc_id, json!({ "outcome": "cancelled" }))
++                                    .await?;
++                            }
++                        }
++                    }
++                    transcript.push_str("\n--- new activity ---\n");
++                    transcript.push_str(&render_events(&followed, usize::MAX));
++                }
++                Ok(truncate_chars(&transcript, MAX_TOOL_OUTPUT_CHARS))
++            }
++            other => anyhow::bail!("unknown action {other:?}; use list, load or follow"),
++        }
++    }
++}
++
++/// Render the last `last` events as a compact transcript, merging chunks.
++fn render_events(events: &[AcpSessionEvent], last: usize) -> String {
++    let mut lines: Vec<String> = Vec::new();
++    let mut previous: Option<&'static str> = None;
++    for event in events {
++        let (tag, text) = match event {
++            AcpSessionEvent::UserMessageChunk(text) => ("user", text.clone()),
++            AcpSessionEvent::MessageChunk(text) => ("assistant", text.clone()),
++            AcpSessionEvent::ThoughtChunk(_) => ("thinking", String::new()),
++            AcpSessionEvent::ToolCall {
++                title, kind, status, ..
++            } => ("tool", format!("{kind}: {title} [{status}]")),
++            AcpSessionEvent::ToolCallUpdate { title, status, .. } => (
++                "tool",
++                format!(
++                    "{} [{}]",
++                    title.as_deref().unwrap_or("update"),
++                    status.as_deref().unwrap_or("?")
++                ),
++            ),
++            AcpSessionEvent::Plan(_) => ("plan", String::new()),
++            AcpSessionEvent::Other(_) => continue,
++        };
++        let merge = matches!(tag, "user" | "assistant" | "thinking") && previous == Some(tag);
++        if merge && let Some(line) = lines.last_mut() {
++            line.push_str(&text);
++        } else {
++            lines.push(format!("[{tag}] {text}"));
++        }
++        previous = Some(tag);
++    }
++    let skip = lines.len().saturating_sub(last);
++    lines[skip..].join("\n")
++}
++
++::zeroclaw_api::tool_attribution!(
++    OpenCodeSessionsTool,
++    ::zeroclaw_api::attribution::ToolKind::Plugin
++);
++
++#[async_trait]
++impl Tool for OpenCodeSessionsTool {
++    fn name(&self) -> &str {
++        Self::NAME
++    }
++
++    fn description(&self) -> &str {
++        "Read the user's existing OpenCode sessions over ACP (read-only). \
++         action=list pages sessions; action=load returns the last messages and \
++         tool calls of session_id; action=follow additionally waits `seconds` \
++         for new activity. Never sends prompts into those sessions."
++    }
++
++    fn parameters_schema(&self) -> Value {
++        json!({
++            "type": "object",
++            "properties": {
++                "action": { "type": "string", "enum": ["list", "load", "follow"] },
++                "session_id": { "type": "string" },
++                "cwd": { "type": "string", "description": "Absolute project directory (optional)" },
++                "cursor": { "type": "string" },
++                "last": { "type": "integer", "minimum": 1, "maximum": 500 },
++                "seconds": { "type": "integer", "minimum": 1, "maximum": 600 }
++            },
++            "required": ["action"]
++        })
++    }
++
++    async fn execute(&self, args: Value) -> anyhow::Result<ToolResult> {
++        Ok(match self.run(&args).await {
++            Ok(output) => ToolResult::ok(output),
++            Err(error) => ToolResult::err(format!("{error:#}")),
++        })
++    }
++}
++
++#[cfg(all(test, unix))]
++mod tests;
+diff --git a/crates/zeroclaw-providers/src/opencode_acp/tests.rs b/crates/zeroclaw-providers/src/opencode_acp/tests.rs
+new file mode 100644
+index 000000000..0b2254f7a
+--- /dev/null
++++ b/crates/zeroclaw-providers/src/opencode_acp/tests.rs
+@@ -0,0 +1,531 @@
++//! Tests for the OpenCode ACP provider and session client against a fake
++//! `opencode acp` subprocess (a POSIX shell script speaking NDJSON JSON-RPC).
++
++use super::*;
++use crate::acp_cli::session::AcpSessionEvent;
++use std::os::unix::fs::PermissionsExt;
++use std::sync::Mutex as StdMutex;
++use tempfile::TempDir;
++use zeroclaw_api::channel::{Channel, ChannelMessage, SendMessage};
++use zeroclaw_api::provider_approval::serve_provider_approvals;
++
++/// Fake ACP agent. Prompts starting with `PERM` ask for permission (with an
++/// `allow_always` option), `PERMNA` without it, `SLOW` waits for
++/// `session/cancel`; other prompts stream two chunks. Every inbound line is
++/// appended to `requests.ndjson` in the working directory.
++pub(crate) const FAKE_OPENCODE: &str = r#"#!/bin/sh
++set -eu
++if [ "${1-}" = --warm-up ]; then exit 0; fi
++[ "${1-}" = acp ] || exit 9
++out() { printf '%s\n' "$1"; }
++field() { printf '%s' "$2" | sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
++upd() { out "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"$1\",\"update\":$2}}"; }
++chunk() { upd "$1" "{\"sessionUpdate\":\"$2\",\"content\":{\"type\":\"text\",\"text\":\"$3\"}}"; }
++n=0
++pending=
++while IFS= read -r line; do
++  printf '%s\n' "$line" >> requests.ndjson
++  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
++  case "$line" in
++  *'"method":"initialize"'*)
++    out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"sessionCapabilities\":{\"list\":{}}}}}" ;;
++  *'"method":"session/new"'*)
++    case "$line" in
++    *'"additionalDirectories":["'*'/.zeroclaw-acp"]'*) ;;
++    *) out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32602,\"message\":\"missing marker\"}}"; continue ;;
++    esac
++    n=$((n+1))
++    out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"s$n\"}}" ;;
++  *'"method":"session/set_mode"'*)
++    out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
++  *'"method":"session/list"'*)
++    out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessions\":[{\"sessionId\":\"old-1\",\"cwd\":\"/project\",\"title\":\"Refactor\"}],\"nextCursor\":null}}" ;;
++  *'"method":"session/load"'*)
++    chunk old-1 user_message_chunk "fix the bug"
++    chunk old-1 agent_message_chunk "on it"
++    upd old-1 '{"sessionUpdate":"tool_call","toolCallId":"t0","title":"edit main.rs","kind":"edit","status":"completed"}'
++    chunk old-1 agent_message_chunk "done"
++    out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
++  *'"method":"session/cancel"'*)
++    if [ -n "$pending" ]; then
++      out "{\"jsonrpc\":\"2.0\",\"id\":$pending,\"result\":{\"stopReason\":\"cancelled\"}}"
++      pending=
++    fi ;;
++  *'"method":"session/prompt"'*)
++    sid=$(field sessionId "$line")
++    text=$(field text "$line")
++    case "$text" in
++    PERM*)
++      chunk "$sid" agent_message_chunk "checking"
++      if [ "${text#PERMNA}" != "$text" ]; then
++        opts='[{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]'
++      else
++        opts='[{"optionId":"once","name":"Allow","kind":"allow_once"},{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"no","name":"Reject","kind":"reject_once"}]'
++      fi
++      out "{\"jsonrpc\":\"2.0\",\"id\":900,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$sid\",\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"rm -rf build\",\"kind\":\"execute\",\"status\":\"pending\",\"rawInput\":{\"command\":\"rm -rf build\"}},\"options\":$opts}}"
++      IFS= read -r answer
++      printf '%s\n' "$answer" >> requests.ndjson
++      opt=$(field optionId "$answer")
++      [ -n "$opt" ] || opt=cancelled
++      upd "$sid" '{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}'
++      chunk "$sid" agent_message_chunk "perm=$opt"
++      out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
++    SLOW*)
++      chunk "$sid" agent_message_chunk "working"
++      pending=$id ;;
++    *)
++      chunk "$sid" agent_message_chunk "hello "
++      chunk "$sid" agent_message_chunk "from $sid: $text"
++      out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
++    esac ;;
++  esac
++done
++"#;
++
++pub(crate) fn write_fake(dir: &Path) -> PathBuf {
++    let path = dir.join("fake-opencode");
++    // Write from a child process so no sibling test thread inherits an open
++    // write descriptor (ETXTBSY on exec); same approach as the Grok tests.
++    let written = std::process::Command::new("/bin/sh")
++        .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
++        .arg(FAKE_OPENCODE)
++        .arg(&path)
++        .status()
++        .expect("write fake opencode");
++    assert!(written.success());
++    let mut permissions = std::fs::metadata(&path)
++        .expect("fake metadata")
++        .permissions();
++    permissions.set_mode(0o700);
++    std::fs::set_permissions(&path, permissions).expect("chmod fake");
++    let warm_up = std::process::Command::new(&path)
++        .arg("--warm-up")
++        .status()
++        .expect("warm up fake");
++    assert!(warm_up.success());
++    path
++}
++
++fn provider_with(
++    temp: &TempDir,
++    permission: OpenCodeAcpPermission,
++    permission_timeout_secs: Option<u64>,
++    timeout_secs: Option<u64>,
++) -> OpenCodeAcpModelProvider {
++    let binary = write_fake(temp.path());
++    OpenCodeAcpModelProvider::builder("test")
++        .binary_path(Some(binary.to_str().expect("UTF-8 path")))
++        .working_directory(temp.path().to_str().expect("UTF-8 path"))
++        .permission(permission)
++        .permission_timeout_secs(permission_timeout_secs)
++        .timeout_secs(timeout_secs)
++        .build()
++        .expect("provider")
++}
++
++fn requests(temp: &TempDir) -> String {
++    std::fs::read_to_string(temp.path().join("requests.ndjson")).unwrap_or_default()
++}
++
++struct ScriptedChannel {
++    answer: Option<ChannelApprovalResponse>,
++    hang: bool,
++    asked: StdMutex<Vec<ChannelApprovalRequest>>,
++}
++
++impl ScriptedChannel {
++    fn new(answer: Option<ChannelApprovalResponse>, hang: bool) -> Self {
++        Self {
++            answer,
++            hang,
++            asked: StdMutex::new(Vec::new()),
++        }
++    }
++
++    fn asked(&self) -> Vec<ChannelApprovalRequest> {
++        self.asked.lock().map(|asked| asked.clone()).unwrap_or_default()
++    }
++}
++
++impl ::zeroclaw_api::attribution::Attributable for ScriptedChannel {
++    fn role(&self) -> ::zeroclaw_api::attribution::Role {
++        ::zeroclaw_api::attribution::Role::Channel(
++            ::zeroclaw_api::attribution::ChannelKind::Webhook,
++        )
++    }
++    fn alias(&self) -> &str {
++        "scripted"
++    }
++}
++
++#[async_trait]
++impl Channel for ScriptedChannel {
++    fn name(&self) -> &str {
++        "scripted"
++    }
++    async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
++        Ok(())
++    }
++    async fn listen(&self, _: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
++        Ok(())
++    }
++    async fn request_approval(
++        &self,
++        _recipient: &str,
++        request: &ChannelApprovalRequest,
++    ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
++        if let Ok(mut asked) = self.asked.lock() {
++            asked.push(request.clone());
++        }
++        if self.hang {
++            std::future::pending::<()>().await;
++        }
++        Ok(self.answer.clone())
++    }
++}
++
++async fn prompt_with_channel(
++    provider: &OpenCodeAcpModelProvider,
++    channel: Option<&ScriptedChannel>,
++    text: &str,
++) -> String {
++    serve_provider_approvals(
++        channel.map(|channel| channel as &dyn Channel),
++        "operator",
++        provider.prompt_text(None, text),
++    )
++    .await
++    .expect("prompt")
++}
++
++#[tokio::test]
++async fn prompt_streams_updates_in_order() {
++    let temp = TempDir::new().expect("temp");
++    let binary = write_fake(temp.path());
++    let mut cmd = Command::new(&binary);
++    cmd.arg("acp").current_dir(temp.path());
++    let client = AcpClient::spawn(cmd).await.expect("client");
++    assert!(client.supports_load_session());
++    assert!(client.supports_list_sessions());
++    let session = client
++        .new_session(temp.path(), &[temp.path().join(".zeroclaw-acp")])
++        .await
++        .expect("session");
++    assert_eq!(session, "s1");
++    let mut events = Vec::new();
++    let outcome = client
++        .prompt(
++            &session,
++            vec![json!({"type": "text", "text": "hi"})],
++            |event| events.push(event.clone()),
++            |_request| async { AcpPermissionChoice::RejectOnce },
++        )
++        .await
++        .expect("prompt");
++    assert_eq!(
++        events,
++        vec![
++            AcpSessionEvent::MessageChunk("hello ".into()),
++            AcpSessionEvent::MessageChunk("from s1: hi".into()),
++        ]
++    );
++    assert_eq!(outcome.text, "hello from s1: hi");
++    assert_eq!(outcome.stop_reason, "end_turn");
++    client.shutdown().await;
++}
++
++#[tokio::test]
++async fn permission_approved_selects_allow_once() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Ask, None, None);
++    let channel = ScriptedChannel::new(Some(ChannelApprovalResponse::Approve), false);
++    let text = prompt_with_channel(&provider, Some(&channel), "PERM").await;
++    assert_eq!(text, "perm=once");
++    let asked = channel.asked();
++    assert_eq!(asked.len(), 1);
++    assert_eq!(asked[0].tool_name, "opencode:execute");
++    assert!(asked[0].arguments_summary.contains("rm -rf build"));
++    assert_eq!(
++        asked[0].raw_arguments,
++        Some(json!({"command": "rm -rf build"}))
++    );
++}
++
++#[tokio::test]
++async fn permission_denied_selects_reject_once() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Ask, None, None);
++    let channel = ScriptedChannel::new(Some(ChannelApprovalResponse::Deny), false);
++    assert_eq!(
++        prompt_with_channel(&provider, Some(&channel), "PERM").await,
++        "perm=no"
++    );
++}
++
++#[tokio::test]
++async fn permission_timeout_selects_reject_once() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Ask, Some(1), None);
++    let channel = ScriptedChannel::new(None, true);
++    assert_eq!(
++        prompt_with_channel(&provider, Some(&channel), "PERM").await,
++        "perm=no"
++    );
++    assert_eq!(channel.asked().len(), 1);
++}
++
++#[tokio::test]
++async fn permission_without_approval_scope_selects_reject_once() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Ask, None, None);
++    assert_eq!(prompt_with_channel(&provider, None, "PERM").await, "perm=no");
++}
++
++#[tokio::test]
++async fn always_approve_uses_allow_always_only_when_offered() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Ask, None, None);
++    let channel = ScriptedChannel::new(Some(ChannelApprovalResponse::AlwaysApprove), false);
++    assert_eq!(
++        prompt_with_channel(&provider, Some(&channel), "PERM").await,
++        "perm=always"
++    );
++    assert_eq!(
++        prompt_with_channel(&provider, Some(&channel), "PERMNA").await,
++        "perm=once"
++    );
++}
++
++#[tokio::test]
++async fn reject_mode_never_asks_the_channel() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Reject, None, None);
++    let channel = ScriptedChannel::new(Some(ChannelApprovalResponse::Approve), false);
++    assert_eq!(
++        prompt_with_channel(&provider, Some(&channel), "PERM").await,
++        "perm=no"
++    );
++    assert!(channel.asked().is_empty());
++}
++
++#[tokio::test]
++async fn conversation_key_reuses_one_opencode_session() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Reject, None, None);
++    let first = provider
++        .prompt_text(Some("conv-a".into()), "one")
++        .await
++        .expect("first");
++    let second = provider
++        .prompt_text(Some("conv-a".into()), "two")
++        .await
++        .expect("second");
++    let other = provider
++        .prompt_text(Some("conv-b".into()), "three")
++        .await
++        .expect("other");
++    assert_eq!(first, "hello from s1: one");
++    assert_eq!(second, "hello from s1: two");
++    assert_eq!(other, "hello from s2: three");
++}
++
++#[tokio::test]
++async fn timed_out_turn_sends_session_cancel() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Reject, None, Some(1));
++    let error = provider
++        .prompt_text(None, "SLOW")
++        .await
++        .expect_err("slow turn must time out");
++    assert!(error.to_string().contains("timed out"), "{error}");
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
++    while !requests(&temp).contains("\"method\":\"session/cancel\"") {
++        assert!(
++            tokio::time::Instant::now() < deadline,
++            "session/cancel was not sent"
++        );
++        tokio::time::sleep(Duration::from_millis(50)).await;
++    }
++    // The connection stays usable after a cancelled turn.
++    assert_eq!(
++        provider.prompt_text(None, "again").await.expect("again"),
++        "hello from s2: again"
++    );
++}
++
++#[tokio::test]
++async fn sessions_tool_lists_and_loads_without_prompting() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Reject, None, None);
++    let tool = OpenCodeSessionsTool::new(Ok(provider));
++
++    let listed = tool.execute(json!({"action": "list"})).await.expect("list");
++    assert!(listed.success, "{:?}", listed.error);
++    let listed: Value = serde_json::from_str(&listed.output).expect("json");
++    assert_eq!(listed["sessions"][0]["sessionId"], "old-1");
++
++    let loaded = tool
++        .execute(json!({"action": "load", "session_id": "old-1"}))
++        .await
++        .expect("load");
++    assert!(loaded.success, "{:?}", loaded.error);
++    assert_eq!(
++        &*loaded.output,
++        "[user] fix the bug\n[assistant] on it\n[tool] edit: edit main.rs [completed]\n[assistant] done"
++    );
++    let sent = requests(&temp);
++    assert!(sent.contains("\"method\":\"session/load\""));
++    assert!(!sent.contains("\"method\":\"session/prompt\""));
++
++    let missing = tool.execute(json!({"action": "load"})).await.expect("load");
++    assert!(!missing.success);
++}
++
++#[tokio::test]
++async fn unavailable_sessions_tool_reports_error() {
++    let tool = OpenCodeSessionsTool::new(Err(anyhow::anyhow!("not configured")));
++    let result = tool.execute(json!({"action": "list"})).await.expect("run");
++    assert!(!result.success);
++    assert!(
++        result
++            .error
++            .as_deref()
++            .is_some_and(|error| error.contains("not configured"))
++    );
++}
++
++#[test]
++fn builder_requires_absolute_working_directory() {
++    let error = OpenCodeAcpModelProvider::builder("test")
++        .working_directory("relative")
++        .build()
++        .err()
++        .expect("relative cwd must fail");
++    assert!(error.to_string().contains("absolute"));
++}
++
++async fn collect_stream(
++    provider: &OpenCodeAcpModelProvider,
++    channel: Option<&ScriptedChannel>,
++    text: &str,
++) -> Vec<String> {
++    let messages = [ChatMessage::user(text)];
++    let stream = provider.stream_chat(
++        ChatRequest {
++            messages: &messages,
++            tools: None,
++            thinking: None,
++        },
++        "default",
++        None,
++        StreamOptions::new(true),
++    );
++    let items: Vec<StreamResult<StreamEvent>> = serve_provider_approvals(
++        channel.map(|channel| channel as &dyn Channel),
++        "operator",
++        stream.collect(),
++    )
++    .await;
++    items
++        .into_iter()
++        .map(|item| match item {
++            Ok(StreamEvent::TextDelta(chunk)) => format!("text:{}", chunk.delta),
++            Ok(StreamEvent::ThinkingDelta(text)) => format!("thinking:{text}"),
++            Ok(StreamEvent::Final) => "final".to_string(),
++            Ok(other) => format!("other:{other:?}"),
++            Err(error) => format!("error:{error}"),
++        })
++        .collect()
++}
++
++#[tokio::test]
++async fn stream_chat_streams_text_and_ends_with_final() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Ask, None, None);
++    assert!(provider.supports_streaming());
++    assert_eq!(
++        collect_stream(&provider, None, "hi").await,
++        vec!["text:hello ", "text:from s1: hi", "final"]
++    );
++}
++
++#[tokio::test]
++async fn stream_chat_forwards_permission_to_the_turn_channel() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Ask, None, None);
++    let channel = ScriptedChannel::new(Some(ChannelApprovalResponse::Approve), false);
++    assert_eq!(
++        collect_stream(&provider, Some(&channel), "PERM").await,
++        vec!["text:checking", "text:perm=once", "final"]
++    );
++    assert_eq!(channel.asked().len(), 1);
++}
++
++#[tokio::test]
++async fn stream_chat_failure_is_terminal_and_not_retryable() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Reject, None, Some(1));
++    let items = collect_stream(&provider, None, "SLOW").await;
++    assert_eq!(items.first().map(String::as_str), Some("text:working"));
++    assert!(
++        items.last().is_some_and(|item| item.starts_with("error:")),
++        "{items:?}"
++    );
++    let error = provider
++        .chat(
++            ChatRequest {
++                messages: &[ChatMessage::user("SLOW")],
++                tools: None,
++                thinking: None,
++            },
++            "default",
++            None,
++        )
++        .await
++        .expect_err("slow turn must time out");
++    assert!(crate::reliable::is_non_retryable(&error), "{error:#}");
++}
++
++#[tokio::test]
++async fn new_sessions_carry_marker_and_select_the_agent() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Reject, None, None);
++    provider.prompt_text(None, "one").await.expect("default agent");
++    let sent = requests(&temp);
++    let marker = temp.path().join(".zeroclaw-acp");
++    assert!(
++        sent.contains(&format!(
++            "\"additionalDirectories\":[{}]",
++            serde_json::to_string(&marker).expect("json")
++        )),
++        "{sent}"
++    );
++    assert!(
++        sent.contains("\"method\":\"session/set_mode\"") && sent.contains("\"modeId\":\"zeroclaw\""),
++        "{sent}"
++    );
++
++    let custom_temp = TempDir::new().expect("temp");
++    let binary = write_fake(custom_temp.path());
++    let custom = OpenCodeAcpModelProvider::builder("test")
++        .binary_path(Some(binary.to_str().expect("UTF-8 path")))
++        .working_directory(custom_temp.path().to_str().expect("UTF-8 path"))
++        .agent(Some("reviewer"))
++        .build()
++        .expect("provider");
++    custom.prompt_text(None, "two").await.expect("custom agent");
++    assert!(requests(&custom_temp).contains("\"modeId\":\"reviewer\""));
++}
++
++#[tokio::test]
++async fn watching_a_session_never_switches_its_agent() {
++    let temp = TempDir::new().expect("temp");
++    let provider = provider_with(&temp, OpenCodeAcpPermission::Reject, None, None);
++    let tool = OpenCodeSessionsTool::new(Ok(provider));
++    let loaded = tool
++        .execute(json!({"action": "load", "session_id": "old-1"}))
++        .await
++        .expect("load");
++    assert!(loaded.success);
++    assert!(!requests(&temp).contains("session/set_mode"));
++}
+diff --git a/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs b/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs
+index df0bf370c..40273e017 100644
+--- a/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs
++++ b/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs
+@@ -298,6 +298,9 @@ pub(crate) fn announce_budget_warning(
+ /// with non-streaming fallback, or plain non-streaming chat with optional
+ /// per-step timeout and cancel select. See [`ProviderCallOutcome`] for the
+ /// cancel asymmetry this function must preserve.
++/// Run [`call_provider_unbridged`] with the turn's approval channel serving
++/// permission requests raised by providers that drive an external agent
++/// (local patch: OpenCode ACP). Without a channel, such requests fail closed.
+ #[allow(clippy::too_many_arguments)]
+ pub(crate) async fn call_provider(
+     ctx: &TurnCtx<'_>,
+@@ -311,6 +314,40 @@ pub(crate) async fn call_provider(
+     policy: zeroclaw_api::model_provider::ToolRoundPolicy,
+     iteration: usize,
+     guard_tools: Option<&[ToolSpec]>,
++) -> Result<ProviderCallOutcome> {
++    zeroclaw_api::provider_approval::serve_provider_approvals(
++        ctx.channel,
++        ctx.channel_reply_target.unwrap_or_default(),
++        call_provider_unbridged(
++            ctx,
++            active_model_provider,
++            active_model_provider_name,
++            active_model,
++            active_dispatch_model,
++            original_request,
++            image_recovery_messages,
++            should_consume_provider_stream,
++            policy,
++            iteration,
++            guard_tools,
++        ),
++    )
++    .await
++}
++
++#[allow(clippy::too_many_arguments)]
++async fn call_provider_unbridged(
++    ctx: &TurnCtx<'_>,
++    active_model_provider: &dyn ModelProvider,
++    active_model_provider_name: &str,
++    active_model: &str,
++    active_dispatch_model: &str,
++    original_request: ChatRequest<'_>,
++    image_recovery_messages: Option<&[ChatMessage]>,
++    should_consume_provider_stream: bool,
++    policy: zeroclaw_api::model_provider::ToolRoundPolicy,
++    iteration: usize,
++    guard_tools: Option<&[ToolSpec]>,
+ ) -> Result<ProviderCallOutcome> {
+     let mut streamed_live_deltas = false;
+     let mut streamed_protocol_suppressed = false;
+@@ -4219,3 +4256,199 @@ mod tests {
+         assert!(enforce_tool_loop_budget().is_ok());
+     }
+ }
++
++/// Local patch: `opencode_acp` as the default agent's model provider. A
++/// channel-originated turn must stream OpenCode's reply to the channel draft
++/// and route OpenCode permission requests to that channel's approval prompt.
++#[cfg(all(test, unix))]
++mod opencode_acp_default_agent_tests {
++    use super::super::context::TurnCtx;
++    use super::super::events::StreamDelta;
++    use super::*;
++    use crate::observability::NoopObserver;
++    use std::os::unix::fs::PermissionsExt;
++    use std::sync::Mutex;
++    use zeroclaw_api::channel::{
++        Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
++    };
++    use zeroclaw_config::schema::PacingConfig;
++
++    const FAKE_OPENCODE: &str = r#"#!/bin/sh
++set -eu
++[ "${1-}" = acp ] || exit 9
++out() { printf '%s\n' "$1"; }
++chunk() { out "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"oc-1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$1\"}}}}"; }
++while IFS= read -r line; do
++  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
++  case "$line" in
++  *'"method":"initialize"'*) out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":1}}" ;;
++  *'"method":"session/new"'*) out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"sessionId\":\"oc-1\"}}" ;;
++  *'"method":"session/set_mode"'*) out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}" ;;
++  *'"method":"session/prompt"'*)
++    chunk "Running the tests. "
++    out '{"jsonrpc":"2.0","id":900,"method":"session/request_permission","params":{"sessionId":"oc-1","toolCall":{"toolCallId":"t1","title":"cargo test","kind":"execute","status":"pending","rawInput":{"command":"cargo test"}},"options":[{"optionId":"yes","name":"Allow","kind":"allow_once"},{"optionId":"no","name":"Reject","kind":"reject_once"}]}}'
++    IFS= read -r answer
++    opt=$(printf '%s' "$answer" | sed -n 's/.*"optionId":"\([^"]*\)".*/\1/p')
++    chunk "permission=${opt:-cancelled}"
++    out "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"stopReason\":\"end_turn\"}}" ;;
++  esac
++done
++"#;
++
++    /// Stand-in for the Discord channel of the originating conversation.
++    struct ButtonChannel {
++        answer: ChannelApprovalResponse,
++        asked: Mutex<Vec<(String, String)>>,
++    }
++
++    impl zeroclaw_api::attribution::Attributable for ButtonChannel {
++        fn role(&self) -> zeroclaw_api::attribution::Role {
++            zeroclaw_api::attribution::Role::Channel(
++                zeroclaw_api::attribution::ChannelKind::Webhook,
++            )
++        }
++        fn alias(&self) -> &str {
++            "buttons"
++        }
++    }
++
++    #[async_trait::async_trait]
++    impl Channel for ButtonChannel {
++        fn name(&self) -> &str {
++            "discord"
++        }
++        async fn send(&self, _: &SendMessage) -> anyhow::Result<()> {
++            Ok(())
++        }
++        async fn listen(&self, _: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
++            Ok(())
++        }
++        async fn request_approval(
++            &self,
++            recipient: &str,
++            request: &ChannelApprovalRequest,
++        ) -> anyhow::Result<Option<ChannelApprovalResponse>> {
++            if let Ok(mut asked) = self.asked.lock() {
++                asked.push((recipient.to_string(), request.tool_name.clone()));
++            }
++            Ok(Some(self.answer.clone()))
++        }
++    }
++
++    fn fake_provider(dir: &std::path::Path) -> zeroclaw_providers::opencode_acp::OpenCodeAcpModelProvider {
++        let path = dir.join("fake-opencode");
++        let written = std::process::Command::new("/bin/sh")
++            .args(["-c", r#"printf '%s' "$1" > "$2""#, "sh"])
++            .arg(FAKE_OPENCODE)
++            .arg(&path)
++            .status()
++            .expect("write fake");
++        assert!(written.success());
++        let mut permissions = std::fs::metadata(&path).expect("meta").permissions();
++        permissions.set_mode(0o700);
++        std::fs::set_permissions(&path, permissions).expect("chmod");
++        zeroclaw_providers::opencode_acp::OpenCodeAcpModelProvider::builder("default")
++            .binary_path(path.to_str())
++            .working_directory(dir.to_str().expect("utf-8"))
++            .build()
++            .expect("provider")
++    }
++
++    async fn run_turn(answer: ChannelApprovalResponse) -> (ProviderCallOutcome, Vec<(String, String)>, String) {
++        let temp = tempfile::TempDir::new().expect("temp");
++        let provider = fake_provider(temp.path());
++        let channel = ButtonChannel {
++            answer,
++            asked: Mutex::new(Vec::new()),
++        };
++        let observer = NoopObserver;
++        let pacing = PacingConfig::default();
++        let (draft_tx, mut draft_rx) = tokio::sync::mpsc::channel(64);
++        let ctx = TurnCtx {
++            observer: &observer,
++            provider_name: "opencode_acp.default",
++            model: "default",
++            context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
++            temperature: None,
++            approval: None,
++            channel_name: "discord",
++            channel_reply_target: Some("discord-conversation-1"),
++            cancellation_token: None,
++            on_delta: Some(&draft_tx),
++            event_tx: None,
++            hooks: None,
++            dedup_exempt_tools: &[],
++            pacing: &pacing,
++            strict_tool_parsing: false,
++            channel: Some(&channel),
++            draft_reasoning: StreamReasoningMode::Status,
++            turn_id: "turn-1",
++            agent_alias: Some("default"),
++            parent_agent_alias: None,
++            serving_provider_name: None,
++            serving_model: None,
++        };
++        let messages = [
++            ChatMessage::system("ZeroClaw system prompt (not sent to OpenCode)"),
++            ChatMessage::user("please run the tests"),
++        ];
++        let outcome = call_provider(
++            &ctx,
++            &provider,
++            "opencode_acp.default",
++            "default",
++            "default",
++            ChatRequest {
++                messages: &messages,
++                tools: None,
++                thinking: None,
++            },
++            None,
++            true,
++            zeroclaw_api::model_provider::ToolRoundPolicy::Batch,
++            0,
++            None,
++        )
++        .await
++        .expect("provider call");
++        drop(draft_tx);
++        let mut drafted = String::new();
++        while let Some(delta) = draft_rx.recv().await {
++            if let StreamDelta::Text(text) = delta {
++                drafted.push_str(&text);
++            }
++        }
++        let asked = channel.asked.lock().map(|asked| asked.clone()).unwrap_or_default();
++        (outcome, asked, drafted)
++    }
++
++    #[tokio::test]
++    async fn channel_turn_streams_reply_and_asks_that_channel() {
++        let (outcome, asked, drafted) = run_turn(ChannelApprovalResponse::Approve).await;
++        let response = outcome.chat_result.expect("reply");
++        assert_eq!(
++            response.text.as_deref(),
++            Some("Running the tests. permission=yes")
++        );
++        assert!(outcome.streamed_live_deltas);
++        assert!(drafted.contains("permission=yes"), "{drafted:?}");
++        assert_eq!(
++            asked,
++            vec![(
++                "discord-conversation-1".to_string(),
++                "opencode:execute".to_string()
++            )]
++        );
++    }
++
++    #[tokio::test]
++    async fn channel_turn_denial_rejects_in_opencode() {
++        let (outcome, asked, _) = run_turn(ChannelApprovalResponse::Deny).await;
++        let response = outcome.chat_result.expect("reply");
++        assert_eq!(
++            response.text.as_deref(),
++            Some("Running the tests. permission=no")
++        );
++        assert_eq!(asked.len(), 1);
++    }
++}
+diff --git a/crates/zeroclaw-runtime/src/tools/mod.rs b/crates/zeroclaw-runtime/src/tools/mod.rs
+index 408b36b43..5d9565874 100644
+--- a/crates/zeroclaw-runtime/src/tools/mod.rs
++++ b/crates/zeroclaw-runtime/src/tools/mod.rs
+@@ -3049,6 +3049,30 @@ fn all_tools_with_runtime_on_thread(
+         );
+     }
+ 
++    // Local patch: read-only OpenCode session watcher, opted in per
++    // `opencode_acp` alias with `sessions_tool = true` (first alias wins).
++    if let Some((alias, alias_config)) = root_config
++        .providers
++        .models
++        .opencode_acp
++        .iter()
++        .filter(|(_, alias_config)| alias_config.sessions_tool)
++        .min_by(|(left, _), (right, _)| left.cmp(right))
++    {
++        register_tool!(
++            zeroclaw_providers::opencode_acp::OpenCodeSessionsTool::NAME,
++            Arc::new(zeroclaw_providers::opencode_acp::OpenCodeSessionsTool::new(
++                zeroclaw_providers::opencode_acp::OpenCodeAcpModelProvider::builder(alias)
++                    .binary_path(alias_config.binary_path.as_deref())
++                    .working_directory(&alias_config.working_directory)
++                    .env_passthrough(alias_config.env_passthrough.clone())
++                    .permission(zeroclaw_providers::opencode_acp::OpenCodeAcpPermission::Reject)
++                    .agent(alias_config.agent.as_deref())
++                    .build(),
++            ))
++        );
++    }
++
+     // Vision adapters require explicit selection
+     #[cfg(feature = "tools-external")]
+     register_tool!(
+diff --git a/docs/book/feature-matrix-parity.toml b/docs/book/feature-matrix-parity.toml
+index bf06848c8..4eeccd1c1 100644
+--- a/docs/book/feature-matrix-parity.toml
++++ b/docs/book/feature-matrix-parity.toml
+@@ -266,6 +266,10 @@ hermes = "none"
+ openclaw = "none"
+ hermes = "none"
+ 
++[providers.opencode_acp]
++openclaw = "none"
++hermes = "none"
++
+ [providers.bedrock]
+ openclaw = "supported"
+ hermes = "supported"

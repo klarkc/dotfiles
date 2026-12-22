@@ -21,6 +21,14 @@
     }
   },
   "plugins": [
-    "../../.local/lib/optmem-bridge/opencode-wake-plugin"
+    "../../.local/lib/optmem-bridge/opencode-wake-plugin",
+    {
+      "package": "../../.local/lib/opencode-intervention-alerts",
+      "options": {
+        "webhook": "http://127.0.0.1:42617/api/notify",
+        "format": "zeroclaw-notify",
+        "tokenEnv": "ZEROCLAW_NOTIFY_TOKEN"
+      }
+    }
   ]
 }
