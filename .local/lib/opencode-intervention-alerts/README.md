@@ -37,22 +37,26 @@ It is **not enabled** by default.
   pattern (or resources), with URL credentials/queries, `key=value` secrets,
   bearer tokens and long opaque strings redacted; `question|form pending (N
 fields)`; or `stopped with <error type> (HTTP <status>)`.
-- Never sent: message or question text, tool input, error messages, the
-  permission `metadata`/`message`, credentials.
+- Never sent in the `json` format: message or question text, tool input,
+  error messages, the permission `metadata`/`message`, credentials. The
+  `zeroclaw-notify` format adds sanitized excerpts with `details` (below);
+  it never sends tool input, reasoning, error messages or credentials.
 
 ## Options
 
-| option              | default                                  | meaning                                                                                                                 |
-| ------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `webhook`           | required                                 | absolute `http(s)` URL without userinfo                                                                                 |
-| `tokenEnv`          | none                                     | env var whose value is sent as `Bearer` (never logged)                                                                  |
-| `timeoutMs`         | `5000`                                   | per attempt, 100–5000                                                                                                   |
-| `delaySeconds`      | `60`                                     | permission/question alerts wait this long (0–3600) and are dropped if answered or cancelled first; errors are immediate |
-| `format`            | `json`                                   | `json` posts the payload above; `zeroclaw-notify` posts `{text, idempotencyKey}` for ZeroClaw's `/api/notify`           |
-| `kinds`             | `["permission","question","error"]`      | which alerts to send                                                                                                    |
-| `skipClients`       | `["acp"]`                                | skip the whole server process when `OPENCODE_CLIENT` matches                                                            |
-| `skipTitlePrefixes` | `[]`                                     | skip sessions whose top-level title starts with one, e.g. `"ZeroClaw ·"`                                                |
-| `skipMetadataKeys`  | `["opencode.acp.additionalDirectories"]` | skip sessions whose top-level metadata has the key                                                                      |
+| option              | default                                  | meaning                                                                                                                    |
+| ------------------- | ---------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `webhook`           | required                                 | absolute `http(s)` URL without userinfo                                                                                    |
+| `tokenEnv`          | none                                     | env var whose value is sent as `Bearer` (never logged)                                                                     |
+| `timeoutMs`         | `5000`                                   | per attempt, 100–5000                                                                                                      |
+| `delaySeconds`      | `60`                                     | permission/question alerts wait this long (0–3600) and are dropped if answered or cancelled first; errors are immediate    |
+| `details`           | `true` with `zeroclaw-notify`            | add the question text and sanitized excerpts of the last request (150 chars) and reply (300 chars); `zeroclaw-notify` only |
+| `actions`           | `true` with `zeroclaw-notify`            | add buttons that answer the request through the plugin's loopback callback; `zeroclaw-notify` only                         |
+| `format`            | `json`                                   | `json` posts the payload above; `zeroclaw-notify` posts `{text, idempotencyKey}` for ZeroClaw's `/api/notify`              |
+| `kinds`             | `["permission","question","error"]`      | which alerts to send                                                                                                       |
+| `skipClients`       | `["acp"]`                                | skip the whole server process when `OPENCODE_CLIENT` matches                                                               |
+| `skipTitlePrefixes` | `[]`                                     | skip sessions whose top-level title starts with one, e.g. `"ZeroClaw ·"`                                                   |
+| `skipMetadataKeys`  | `["opencode.acp.additionalDirectories"]` | skip sessions whose top-level metadata has the key                                                                         |
 
 ### Exclusion rule (sessions driven by the assistant itself)
 
@@ -64,6 +68,29 @@ sessions created with extra directories carry the metadata key
 background service's HTTP API instead, give those sessions a fixed title prefix
 and list it in `skipTitlePrefixes`. Rules are evaluated on the top-level
 session, so subagents inherit the exclusion. Set any list to `[]` to disable it.
+
+## ZeroClaw format: context and buttons
+
+With `format: "zeroclaw-notify"` the alert is a short Portuguese message for
+the user's own Discord DM: headline, session title and ID, directory, the
+request (permission pattern or question text), and with `details` the last
+user request and the tail of the last assistant reply (reasoning is never
+sent; everything goes through the same sanitizer and is clipped).
+
+With `actions`, the body also carries `actions` (permission: `once`,
+`always`, `reject`; a question: one button per option of a single choice
+field with 1–5 options, or Sim/Não for a single boolean; other forms get no
+buttons and a "responda no OpenCode" note) and `callback: {url, token}`. The
+plugin serves that callback on `127.0.0.1` (random port, one listener per
+server process, started on the first answerable alert). Each alert gets its
+own random 256-bit token, valid 24 h and single use. ZeroClaw POSTs
+`{actionId}` with `Authorization: Bearer <token>` when the allowlisted user
+clicks; the plugin answers through `ctx.permission.reply` or
+`ctx.session.form.reply` and returns 200 (`respondido pelo Discord`), 409
+(already answered in OpenCode), 410 (expired or unknown, e.g. after an
+OpenCode restart), 400 (bad action) or 500 (OpenCode refused; the buttons
+stay usable). The wire contract on the ZeroClaw side is documented in the
+header of `.nix/zeroclaw-opencode-acp.patch`.
 
 ## Failure behaviour
 

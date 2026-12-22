@@ -78,6 +78,21 @@ class AlertModel(AgentMock):
         self.wfile.write(b"data: [DONE]\n\n")
 
 
+def probe_callback(callback):
+    """POST an unknown token to the plugin's callback listener; return the status."""
+    import urllib.error
+    import urllib.request
+    request = urllib.request.Request(
+        callback["url"], data=b'{"actionId":"once"}', method="POST",
+        headers={"authorization": "Bearer not-a-real-token", "content-type": "application/json"})
+    try:
+        return urllib.request.urlopen(request, timeout=5).status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except OSError:
+        return None
+
+
 class Webhook(BaseHTTPRequestHandler):
     alerts: list = []
 
@@ -87,7 +102,10 @@ class Webhook(BaseHTTPRequestHandler):
     def do_POST(self):
         n = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(n).decode()
-        Webhook.alerts.append({"raw": raw, "body": json.loads(raw),
+        body = json.loads(raw)
+        # The listener lives in the OpenCode process: probe it while the run is alive.
+        status = probe_callback(body["callback"]) if isinstance(body.get("callback"), dict) else None
+        Webhook.alerts.append({"raw": raw, "body": body, "callback_status": status,
                                "authorized": self.headers.get("Authorization") == "Bearer " + TOKEN})
         self.send_response(204)
         self.end_headers()
@@ -266,6 +284,36 @@ def main():
                               "summary": body.get("summary"), "checks": checks}), flush=True)
             if not all(checks.values()):
                 failures.append("error")
+
+            # 4. Rich ZeroClaw format: context and buttons from the real host APIs,
+            # and the plugin's loopback callback listener answers. Headless `run`
+            # rejects the permission at once, so the click itself is not proven here.
+            options = config["plugins"][0]["options"]
+            options["format"] = "zeroclaw-notify"
+            result = run("Synthetic alert rich proof", f"{PROMPT_TEXT}: fetch the probe page.", logs=True)
+            options["format"] = "json"
+            rich = [a for a in Webhook.alerts if "text" in a["body"]]
+            body = rich[0]["body"] if rich else {}
+            text = body.get("text", "")
+            callback = body.get("callback") or {}
+            status = rich[0]["callback_status"] if rich else None
+            plugin_lines = [line for line in result.stderr.splitlines() if "opencode-intervention-alerts:" in line]
+            checks = {
+                "exactly_one_alert": len(Webhook.alerts) == 1 and len(rich) == 1,
+                "headline": text.startswith("🔐 OpenCode precisa de permissão"),
+                "session_line": "Sessão: \"Synthetic alert rich proof\" (ses" in text,
+                "request_line": "\nPedido: webfetch" in text,
+                "context_from_host": "\nÚltimo pedido: " in text and PROMPT_TEXT in text,
+                "buttons": [a.get("id") for a in body.get("actions", [])] == ["once", "always", "reject"],
+                "callback_loopback": str(callback.get("url", "")).startswith("http://127.0.0.1:")
+                                     and len(callback.get("token", "")) >= 32,
+                "callback_listener_answers": status == 410,
+                "host_apis_present": not any("unavailable" in line for line in plugin_lines),
+                "no_secret_leaks": SECRET not in text and TOKEN not in json.dumps(body),
+            }
+            print(json.dumps({"case": "rich", "exit": result.returncode, "checks": checks}), flush=True)
+            if not all(checks.values()):
+                failures.append("rich")
 
             if failures:
                 print("Fixture diagnostic:", result.stderr[-1500:].replace(str(temp), "[fixture]"))
