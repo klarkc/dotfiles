@@ -151,6 +151,13 @@
 !/.local/lib/web-search-router/README.md
 !/.local/lib/web-search-router/searxng-settings.yml
 /.local/lib/web-search-router/__pycache__/
+# OpenCode intervention-alerts server plugin (disabled by default) and its tests.
+!/.local/lib/opencode-intervention-alerts
+/.local/lib/opencode-intervention-alerts/*
+!/.local/lib/opencode-intervention-alerts/index.js
+!/.local/lib/opencode-intervention-alerts/README.md
+!/.local/lib/opencode-intervention-alerts/test_unit.mjs
+!/.local/lib/opencode-intervention-alerts/test_opencode_v2_e2e.py
 
 # Generated, original ChatQueue Local LAB userscript. Build explicitly via Make.
 /.nix/firefox/chatqueue-local.user.js
