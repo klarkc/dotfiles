@@ -1,4 +1,4 @@
-schema_version = 3
+schema_version = 4
 
 [providers]
 
@@ -8,9 +8,9 @@ merge_system_into_user = false
 model = "default"
 requires_openai_auth = false
 temperature = 0.7
-# Patched ZeroClaw: 0 disables provider request and SSE idle timeouts.
-# Connection establishment still has a 10s deadline.
-timeout_secs = 0
+# Upstream ignores 0 (keeps its 120s default), so use a 24h provider request
+# deadline for long local vLLM turns; it matches channels.message_timeout_secs.
+timeout_secs = 86400
 uri = "http://localhost:8000/v1"
 
 [providers.transcription.groq.default]
@@ -206,16 +206,6 @@ enabled = false
 state_file = "~/.zeroclaw/estop-state.json"
 require_otp_to_resume = true
 
-[security.nevis]
-enabled = false
-instance_url = ""
-realm = "master"
-client_id = ""
-token_validation = "local"
-role_mapping = []
-require_mfa = false
-session_timeout_secs = 3600
-
 [security.webauthn]
 enabled = false
 rp_id = "localhost"
@@ -395,9 +385,7 @@ session_persistence = true
 session_ttl_hours = 0
 
 [gateway.pairing_dashboard]
-code_length = 8
-code_ttl_secs = 3600
-max_pending_codes = 3
+code_ttl_secs = 600
 max_failed_attempts = 5
 lockout_secs = 300
 
@@ -685,12 +673,6 @@ timeout_secs = 600
 max_output_bytes = 2097152
 env_passthrough = []
 
-[gemini_cli]
-enabled = false
-timeout_secs = 600
-max_output_bytes = 2097152
-env_passthrough = []
-
 [opencode_cli]
 enabled = false
 timeout_secs = 600
@@ -702,6 +684,11 @@ default_execution_mode = "supervised"
 max_concurrent_total = 4
 approval_timeout_secs = 300
 max_finished_runs = 100
+
+# Added by `zeroclaw config migrate` (v3 -> v4): keep every optional
+# built-in visible, matching the pre-v4 behavior.
+[tools]
+optional = ["*"]
 
 [shell_tool]
 timeout_secs = 60

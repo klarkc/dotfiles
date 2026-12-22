@@ -489,16 +489,16 @@
     "zeroclaw-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1788585106,
-        "narHash": "sha256-X+2hSmbGibS0LJDew+CnXpJFW2k7w3fj/D54XHqLLzI=",
+        "lastModified": 1797136573,
+        "narHash": "sha256-TlCqEdMa4Kkkha207Lsdi6UhvNXegHKvKmNEy4WnpC0=",
         "owner": "zeroclaw-labs",
         "repo": "zeroclaw",
-        "rev": "cb2b20a9fe59004b7ef03e123942d31f29236d15",
+        "rev": "3dfe4a2932fcca1ba14b29137ecfdab5639ba048",
         "type": "github"
       },
       "original": {
         "owner": "zeroclaw-labs",
-        "ref": "v0.8.5",
+        "ref": "v0.9.1",
         "repo": "zeroclaw",
         "type": "github"
       }

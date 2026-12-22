@@ -42,10 +42,23 @@
     herdr.url = "github:ogulcancelik/herdr";
     herdr.inputs.nixpkgs.follows = "nixpkgs";
     # ZeroClaw is pinned upstream because nixpkgs can lag behind releases.
-    # v0.8.5's upstream Nix package pins an older Rust than the crate requires,
-    # so build the pinned source with this flake's current rustPlatform.
+    # Build the pinned source with this flake's current rustPlatform rather
+    # than upstream's own Nix package, so the toolchain follows our nixpkgs.
+    # Bump note: ZeroClaw release tag. When bumping, also update
+    # `version`/`ZEROCLAW_BUILD_ID` in `zeroclawWithLandlock`, run
+    # `nix flake update zeroclaw-src`, and rebase every `.nix/zeroclaw-*.patch`
+    # (re-check that `allowed_roots_read_only` still reaches the policy and
+    # that non-test `RiskProfileConfig` literals carry the field). If the
+    # config `schema_version` moves, migrate `.zeroclaw/config.toml` with the
+    # PATCHED binary (`zeroclaw config migrate` on a scratch copy), keep
+    # `allowed_roots_read_only` and the keys rewritten by
+    # `.nix/zeroclaw-private-config.py`, and rerun
+    # `.nix/tests/zeroclaw-private-config.py` and
+    # `.nix/tests/public-config-contract.py`. Re-check that the provider
+    # `timeout_secs` in the template is still honored (0 is ignored upstream).
+    # Verify with `nix build .#zeroclaw -L` and the patch-local cargo tests.
     zeroclaw-src = {
-      url = "github:zeroclaw-labs/zeroclaw/v0.8.5";
+      url = "github:zeroclaw-labs/zeroclaw/v0.9.1";
       flake = false;
     };
     # Bump note: Ledgeur source. When bumping, refresh both the Cargo and pnpm
@@ -252,14 +265,14 @@
               { };
           zeroclawWithLandlock = pkgs.rustPlatform.buildRustPackage {
             pname = "zeroclaw";
-            version = "0.8.5";
+            version = "0.9.1";
             src = inputs.zeroclaw-src;
-            # Rebase the local Landlock, typed context-overflow, and provider
-            # timeout patches whenever the pinned upstream version changes.
+            # Rebase the local Landlock read-only roots, typed context-overflow,
+            # Nix approval and Discord dedupe patches whenever the pinned
+            # upstream version changes (see the zeroclaw-src bump note).
             patches = [
               ./.nix/zeroclaw-readonly-roots.patch
               ./.nix/zeroclaw-context-overflow.patch
-              ./.nix/zeroclaw-provider-timeout.patch
               # Keep safe Nix builds automatic, but elevate Nix/Git effects.
               ./.nix/zeroclaw-nix-approvals.patch
               # At-most-once Discord MESSAGE_CREATE handling across Gateway replays.
@@ -276,6 +289,8 @@
               "agent-runtime,channel-discord,channel-webhook,gateway,sandbox-landlock"
             ];
             buildInputs = [ pkgs.stdenv.cc.cc ];
+            # Reported by `zeroclaw --version`; keep in sync with the tag.
+            ZEROCLAW_BUILD_ID = "v0.9.1";
             doCheck = false;
           };
           backupTools = pkgs.callPackage ./.nix/backup-tools.nix { };

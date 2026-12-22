@@ -1,35 +1,43 @@
 diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/policy.rs
 --- a/crates/zeroclaw-config/src/policy.rs
 +++ b/crates/zeroclaw-config/src/policy.rs
-@@ -2041,6 +2041,27 @@
+@@ -4336,6 +4336,35 @@
      None
  }
  
-+/// Resolve the Git verb after global options, particularly -C.
-+fn git_action_after_global_options(args: &[String]) -> Option<&str> {
-+    let mut i = 0;
-+    while i < args.len() {
-+        match args[i].as_str() {
-+            "-c" | "-C" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
-+            arg if arg.starts_with("--git-dir=")
-+                || arg.starts_with("--work-tree=")
-+                || arg.starts_with("--namespace=")
-+                || (arg.starts_with("-C") && arg.len() > 2)
-+                || (arg.starts_with("-c") && arg.len() > 2) =>
-+            {
-+                i += 1;
-+            }
-+            arg if arg.starts_with('-') => i += 1,
-+            verb => return Some(verb),
-+        }
-+    }
-+    None
++/// Local auto-approval policy: only an explicit read-only Git verb allowlist
++/// may be auto-approved. Upstream's enforcement classification (above) keeps
++/// verbs such as fetch/clone/gc/remote/init/submodule Low; this stricter view
++/// is applied only where a tool-wide auto-approval would otherwise skip the
++/// human prompt, so it never weakens upstream's enforcement boundary.
++fn local_git_is_auto_approvable(args: &[String]) -> bool {
++    !git_command_is_write(args)
++        && git_effective_subcommand_index(args).is_some_and(|idx| {
++            matches!(
++                args[idx].to_ascii_lowercase().as_str(),
++                "status"
++                    | "diff"
++                    | "log"
++                    | "show"
++                    | "grep"
++                    | "ls-files"
++                    | "rev-parse"
++                    | "rev-list"
++                    | "ls-tree"
++                    | "cat-file"
++                    | "merge-base"
++                    | "describe"
++                    | "shortlog"
++                    | "blame"
++                    | "version"
++            )
++        })
 +}
 +
  fn generic_segment_risk(
      base: &str,
      args: &[String],
-@@ -2106,27 +2127,51 @@
+@@ -4401,6 +4430,41 @@
      }
  
      match base {
@@ -40,14 +48,15 @@ diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/p
 +        // invoke privileged Nix daemon operations.
 +        "nix" => Some(match args.first().map(String::as_str) {
 +            None
-+            | Some("--version" | "--help" | "-h" | "build" | "run" | "develop"
-+                | "shell" | "eval" | "log" | "path-info") => CommandRiskLevel::Low,
++            | Some(
++                "--version" | "--help" | "-h" | "build" | "run" | "develop" | "shell" | "eval"
++                | "log" | "path-info",
++            ) => CommandRiskLevel::Low,
 +            Some("flake") => {
 +                if args.get(1).is_some_and(|sub| {
 +                    matches!(
 +                        sub.as_str(),
-+                        "show" | "metadata" | "check" | "init" | "new"
-+                            | "lock" | "update" | "archive"
++                        "show" | "metadata" | "check" | "init" | "new" | "lock" | "update" | "archive"
 +                    )
 +                }) {
 +                    CommandRiskLevel::Low
@@ -58,46 +67,54 @@ diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/p
 +            // Store and profile changes can have out-of-sandbox effects.
 +            // Inspecting paths is fine; garbage collection or global
 +            // installations still need an approval.
-+            Some("store") if args.get(1).is_some_and(|sub| {
-+                matches!(sub.as_str(), "ls" | "cat" | "path-info" | "verify")
-+            }) => CommandRiskLevel::Low,
++            Some("store")
++                if args.get(1).is_some_and(|sub| {
++                    matches!(sub.as_str(), "ls" | "cat" | "path-info" | "verify")
++                }) =>
++            {
++                CommandRiskLevel::Low
++            }
 +            _ => CommandRiskLevel::Medium,
 +        }),
-         "git" => Some(
--            if args.first().is_some_and(|verb| {
-+            if git_action_after_global_options(args).is_some_and(|verb| {
-                 matches!(
--                    verb.as_str(),
--                    "commit"
--                        | "push"
--                        | "reset"
--                        | "clean"
--                        | "rebase"
--                        | "merge"
--                        | "cherry-pick"
--                        | "revert"
--                        | "branch"
--                        | "checkout"
--                        | "switch"
--                        | "tag"
-+                    verb,
-+                    "status" | "diff" | "log" | "show" | "grep" | "ls-files"
-+                        | "rev-parse" | "rev-list" | "ls-tree" | "cat-file"
-+                        | "merge-base" | "describe" | "shortlog" | "blame"
-+                        | "version" | "--version"
-                 )
-             }) {
--                CommandRiskLevel::Medium
--            } else {
-                 CommandRiskLevel::Low
-+            } else {
-+                // Unknown verbs, Git options that can change behavior and
-+                // commands such as add/fetch/push/checkout are not read-only.
-+                CommandRiskLevel::Medium
-             },
-         ),
-         "npm" | "pnpm" | "yarn" => Some(
-@@ -2622,9 +2667,70 @@
+         "git" => Some(if git_command_is_write(args) {
+             CommandRiskLevel::Medium
+         } else {
+@@ -4452,6 +4516,34 @@
+         )
+     }
+ 
++    /// Risk used to decide whether a tool-wide shell auto-approval may skip
++    /// the human prompt (local policy). It is never lower than
++    /// `command_risk_level`; Git segments outside the read-only allowlist are
++    /// raised to Medium.
++    pub fn auto_approval_risk_level(&self, command: &str) -> CommandRiskLevel {
++        let risk = self.command_risk_level(command);
++        if risk != CommandRiskLevel::Low {
++            return risk;
++        }
++        let dialect = ShellDialect::Posix;
++        let Ok(segments) = split_unquoted_segments_checked(command, ShellGrammar::from(dialect))
++        else {
++            return CommandRiskLevel::High;
++        };
++        for segment in segments {
++            let words = normalized_shell_command(&segment, dialect).words;
++            let Some(base_raw) = words.first() else {
++                continue;
++            };
++            let base_owned = command_basename_for_shell(base_raw, dialect).to_ascii_lowercase();
++            let base = strip_windows_exe_suffix_for_shell(&base_owned, dialect);
++            if base == "git" && !local_git_is_auto_approvable(&words[1..]) {
++                return CommandRiskLevel::Medium;
++            }
++        }
++        CommandRiskLevel::Low
++    }
++
+     fn command_risk_level_for_posix_like_shell(
+         &self,
+         command: &str,
+@@ -5065,9 +5157,70 @@
          })
      }
  
@@ -166,9 +183,9 @@ diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/p
          match base.as_str() {
 +            "nix" => self.nix_output_target_is_authorized(args_cased),
              "find" => {
-                 // find -exec and find -ok allow arbitrary command execution
-                 !args.iter().any(|arg| arg == "-exec" || arg == "-ok")
-@@ -7308,6 +7414,54 @@
+                 // GNU/BSD find execution predicates allow arbitrary child commands.
+                 !args
+@@ -13020,6 +13173,96 @@
  
      // ── SubAgent escalation validator ──────────────────────────────
  
@@ -180,14 +197,17 @@ diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/p
 +            ..SecurityPolicy::default()
 +        };
 +        assert!(policy.is_command_allowed("nix --version"));
-+        assert!(policy.is_command_allowed("nix build .#default"));
-+        assert!(policy.is_command_allowed("nix build .#default -o result-test"));
++        // Upstream rejects unquoted `#` (zsh EXTENDED_GLOB); installables
++        // must be quoted.
++        assert!(!policy.is_command_allowed("nix build .#default"));
++        assert!(policy.is_command_allowed("nix build '.#default'"));
++        assert!(policy.is_command_allowed("nix build '.#default' -o result-test"));
 +        assert!(policy.is_command_allowed(
-+            "nix build .#default --out-link /home/user/agent/workspace/test-result"
++            "nix build '.#default' --out-link /home/user/agent/workspace/test-result"
 +        ));
-+        assert!(policy.is_command_allowed("nix build .#default --no-link"));
++        assert!(policy.is_command_allowed("nix build '.#default' --no-link"));
 +        assert!(!policy.is_command_allowed(
-+            "nix build .#default --out-link /home/user/Sources/unwanted"
++            "nix build '.#default' --out-link /home/user/Sources/unwanted"
 +        ));
 +        assert!(!policy.is_command_allowed("nix build -o ../escape"));
 +        assert!(!policy.is_command_allowed("nix build --out-link /tmp/result"));
@@ -217,7 +237,46 @@ diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/p
 +            p.command_risk_level("git -C /home/user/Sources/foo add ."),
 +            CommandRiskLevel::Medium
 +        );
-+        assert_eq!(p.command_risk_level("git fetch"), CommandRiskLevel::Medium);
++        // Upstream's enforcement boundary keeps fetch Low; the local
++        // auto-approval view is stricter and never lower.
++        assert_eq!(p.command_risk_level("git fetch"), CommandRiskLevel::Low);
++        for command in [
++            "git fetch",
++            "git clone https://example.invalid/repo ./dst",
++            "git gc",
++            "git remote add origin https://example.invalid/repo",
++            "git submodule update --init",
++            "git worktree list",
++            "git status && git fetch",
++            "git --version",
++        ] {
++            assert_eq!(
++                p.auto_approval_risk_level(command),
++                CommandRiskLevel::Medium,
++                "{command}"
++            );
++        }
++        for command in [
++            "git status",
++            "git -C /home/user/Sources/foo log --oneline -1",
++            "git diff --stat && git show HEAD",
++            "ls",
++            "nix develop",
++        ] {
++            assert_eq!(
++                p.auto_approval_risk_level(command),
++                CommandRiskLevel::Low,
++                "{command}"
++            );
++        }
++        assert_eq!(
++            p.auto_approval_risk_level("git commit -m test"),
++            CommandRiskLevel::Medium
++        );
++        assert_eq!(
++            p.auto_approval_risk_level("nix store gc"),
++            CommandRiskLevel::Medium
++        );
 +    }
 +
      fn parent_policy_for_escalation_tests() -> SecurityPolicy {
@@ -226,7 +285,7 @@ diff --git a/crates/zeroclaw-config/src/policy.rs b/crates/zeroclaw-config/src/p
 diff --git a/crates/zeroclaw-runtime/src/agent/turn/approval_gate.rs b/crates/zeroclaw-runtime/src/agent/turn/approval_gate.rs
 --- a/crates/zeroclaw-runtime/src/agent/turn/approval_gate.rs
 +++ b/crates/zeroclaw-runtime/src/agent/turn/approval_gate.rs
-@@ -8,6 +8,62 @@
+@@ -8,6 +8,64 @@
  use crate::approval::{ApprovalRequest, ApprovalRequirement, ApprovalResponse};
  use std::time::Duration;
  
@@ -243,7 +302,8 @@ diff --git a/crates/zeroclaw-runtime/src/agent/turn/approval_gate.rs b/crates/ze
 +            .get("command")
 +            .and_then(serde_json::Value::as_str)
 +            .is_none_or(|command| {
-+                zeroclaw_config::policy::SecurityPolicy::default().command_risk_level(command)
++                zeroclaw_config::policy::SecurityPolicy::default()
++                    .auto_approval_risk_level(command)
 +                    != zeroclaw_config::policy::CommandRiskLevel::Low
 +            })
 +    {
@@ -260,7 +320,8 @@ diff --git a/crates/zeroclaw-runtime/src/agent/turn/approval_gate.rs b/crates/ze
 +    #[test]
 +    fn elevated_shell_actions_prompt_even_after_tool_auto_approval() {
 +        for command in ["nix profile upgrade klarkc", "nix store gc",
-+                        "git -C /home/user/Sources/project commit -m test"] {
++                        "git -C /home/user/Sources/project commit -m test",
++                        "git -C /home/user/Sources/project fetch"] {
 +            assert_eq!(
 +                shell_approval_requirement(
 +                    "shell",
@@ -289,7 +350,7 @@ diff --git a/crates/zeroclaw-runtime/src/agent/turn/approval_gate.rs b/crates/ze
  pub(crate) enum ApprovalGateOutcome {
      Proceed { approved: bool },
      Deny(ToolExecutionOutcome),
-@@ -28,6 +84,8 @@
+@@ -30,6 +88,8 @@
          .approval
          .map(|mgr| mgr.approval_requirement(tool_name))
          .unwrap_or(ApprovalRequirement::NotRequired);
