@@ -42,16 +42,17 @@ fields)`; or `stopped with <error type> (HTTP <status>)`.
 
 ## Options
 
-| option              | default                                  | meaning                                                                                                       |
-| ------------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `webhook`           | required                                 | absolute `http(s)` URL without userinfo                                                                       |
-| `tokenEnv`          | none                                     | env var whose value is sent as `Bearer` (never logged)                                                        |
-| `timeoutMs`         | `5000`                                   | per attempt, 100–5000                                                                                         |
-| `format`            | `json`                                   | `json` posts the payload above; `zeroclaw-notify` posts `{text, idempotencyKey}` for ZeroClaw's `/api/notify` |
-| `kinds`             | `["permission","question","error"]`      | which alerts to send                                                                                          |
-| `skipClients`       | `["acp"]`                                | skip the whole server process when `OPENCODE_CLIENT` matches                                                  |
-| `skipTitlePrefixes` | `[]`                                     | skip sessions whose top-level title starts with one, e.g. `"ZeroClaw ·"`                                      |
-| `skipMetadataKeys`  | `["opencode.acp.additionalDirectories"]` | skip sessions whose top-level metadata has the key                                                            |
+| option              | default                                  | meaning                                                                                                                 |
+| ------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `webhook`           | required                                 | absolute `http(s)` URL without userinfo                                                                                 |
+| `tokenEnv`          | none                                     | env var whose value is sent as `Bearer` (never logged)                                                                  |
+| `timeoutMs`         | `5000`                                   | per attempt, 100–5000                                                                                                   |
+| `delaySeconds`      | `60`                                     | permission/question alerts wait this long (0–3600) and are dropped if answered or cancelled first; errors are immediate |
+| `format`            | `json`                                   | `json` posts the payload above; `zeroclaw-notify` posts `{text, idempotencyKey}` for ZeroClaw's `/api/notify`           |
+| `kinds`             | `["permission","question","error"]`      | which alerts to send                                                                                                    |
+| `skipClients`       | `["acp"]`                                | skip the whole server process when `OPENCODE_CLIENT` matches                                                            |
+| `skipTitlePrefixes` | `[]`                                     | skip sessions whose top-level title starts with one, e.g. `"ZeroClaw ·"`                                                |
+| `skipMetadataKeys`  | `["opencode.acp.additionalDirectories"]` | skip sessions whose top-level metadata has the key                                                                      |
 
 ### Exclusion rule (sessions driven by the assistant itself)
 

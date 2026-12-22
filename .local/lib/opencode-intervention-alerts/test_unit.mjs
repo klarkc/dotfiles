@@ -84,7 +84,7 @@ async function deliveries(options, env) {
 			return new Response(null, { status: 204 });
 		});
 		await plugin.setup({
-			options: { webhook: "http://127.0.0.1:9/", ...options },
+			options: { webhook: "http://127.0.0.1:9/", delaySeconds: 0, ...options },
 			location: undefined,
 			session: { get: async ({ sessionID }) => sessions[sessionID] },
 			event: {
@@ -116,6 +116,97 @@ sent = await deliveries({}, "acp");
 assert.equal(sent.length, 0, "an ACP server process is skipped entirely");
 sent = await deliveries({ skipMetadataKeys: [] });
 assert.equal(sent.length, 3, "exclusion rule is configurable");
+assert.throws(
+	() => parseOptions({ webhook: "http://127.0.0.1/", delaySeconds: -1 }),
+	/delaySeconds/,
+);
+assert.equal(parseOptions({ webhook: "http://127.0.0.1/" }).delaySeconds, 60);
+
+// Delay: a request answered or cancelled before the delay never alerts; one
+// still pending when the timer fires does; errors skip the delay.
+{
+	const sent = [];
+	const timers = new Map();
+	let next = 0;
+	const fake = {
+		set: (fn, ms) => {
+			assert.equal(ms, 30_000);
+			timers.set(++next, fn);
+			return next;
+		},
+		clear: (id) => timers.delete(id),
+	};
+	const session = {
+		id: "ses_h",
+		title: "Human",
+		location: { directory: "/w" },
+	};
+	const ev = (type, data) => ({
+		id: "e" + Math.random(),
+		created: 0,
+		type,
+		data,
+	});
+	const events = [
+		ev("permission.asked", {
+			id: "per_done",
+			sessionID: "ses_h",
+			action: "shell",
+			resources: ["a"],
+		}),
+		ev("permission.asked", {
+			id: "per_open",
+			sessionID: "ses_h",
+			action: "shell",
+			resources: ["b"],
+		}),
+		ev("form.created", {
+			form: { id: "frm_gone", sessionID: "ses_h", fields: [{}] },
+		}),
+		ev("permission.replied", {
+			sessionID: "ses_h",
+			requestID: "per_done",
+			reply: "once",
+		}),
+		ev("form.cancelled", { id: "frm_gone", sessionID: "ses_h" }),
+		ev("session.execution.failed", {
+			sessionID: "ses_h",
+			error: { type: "api" },
+		}),
+	];
+	globalThis.__opencodeInterventionAlerts.seen.clear();
+	const plugin = createPlugin(async (url, init) => {
+		sent.push(JSON.parse(init.body));
+		return new Response(null, { status: 204 });
+	}, fake);
+	await plugin.setup({
+		options: { webhook: "http://127.0.0.1:9/", delaySeconds: 30 },
+		session: { get: async () => session },
+		event: {
+			subscribe: async function* () {
+				yield* events;
+			},
+		},
+	});
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.deepEqual(
+		sent.map((a) => a.kind),
+		["error"],
+		"errors are immediate",
+	);
+	assert.equal(
+		timers.size,
+		1,
+		"answered and cancelled requests drop their timer",
+	);
+	for (const fn of timers.values()) fn();
+	await new Promise((resolve) => setTimeout(resolve, 50));
+	assert.deepEqual(
+		sent.map((a) => a.requestID),
+		[null, "per_open"],
+		"only the request still pending is alerted",
+	);
+}
 console.log("intervention-alerts unit: ok");
 
 // zeroclaw-notify format: bounded text, stable idempotency key, no extra fields.

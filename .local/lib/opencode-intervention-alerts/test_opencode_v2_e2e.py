@@ -177,6 +177,9 @@ def main():
                 "plugins": [{"package": str(HERE), "options": {
                     "webhook": f"http://127.0.0.1:{webhook_server.server_address[1]}/alerts",
                     "tokenEnv": "ALERT_FIXTURE_TOKEN",
+                    # Headless `run` rejects the permission at once, which a
+                    # delay would treat as handled; the delay has unit tests.
+                    "delaySeconds": 0,
                 }}],
             }
 

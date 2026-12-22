@@ -6,6 +6,13 @@
 // - form.created              (form.ts)          data: {form: {id, sessionID, title, fields, metadata?}};
 //                                                the question tool asks through it (metadata.kind "question")
 // - session.execution.failed  (session-event.ts) data: {sessionID, error: {type, message, status?}}
+// - permission.replied        (permission.ts)    data: {sessionID, requestID, reply}
+// - form.replied / form.cancelled (form.ts)      data: {id, sessionID, ...}
+//
+// Permission and question alerts wait `delaySeconds` (default 60) and are
+// dropped when the request is answered or cancelled first, so a request the
+// human already handled in the TUI never reaches the channel. Errors are sent
+// immediately: there is nothing to resolve.
 //
 // Privacy: the payload never carries message text, question text, tool input,
 // error messages or credentials; only a short sanitized summary.
@@ -35,6 +42,7 @@ export function notifyBody(body) {
 }
 const maxSummary = 200;
 const maxTimeoutMs = 5_000;
+const maxDelaySeconds = 3_600;
 // One process-wide registry, so several location instances of this plugin never
 // alert the same request twice.
 const registry = (globalThis.__opencodeInterventionAlerts ??= {
@@ -138,9 +146,20 @@ export function parseOptions(options = {}) {
 		throw new Error(
 			"opencode-intervention-alerts format must be json or zeroclaw-notify",
 		);
+	const delaySeconds = options.delaySeconds ?? 60;
+	if (
+		!Number.isInteger(delaySeconds) ||
+		delaySeconds < 0 ||
+		delaySeconds > maxDelaySeconds
+	) {
+		throw new Error(
+			"opencode-intervention-alerts delaySeconds must be an integer between 0 and 3600",
+		);
+	}
 	return {
 		webhook: url.href,
 		format,
+		delaySeconds,
 		tokenEnv: options.tokenEnv,
 		timeoutMs,
 		kinds: new Set(enabled),
@@ -153,7 +172,10 @@ export function parseOptions(options = {}) {
 	};
 }
 
-export function createPlugin(deliver = globalThis.fetch) {
+export function createPlugin(
+	deliver = globalThis.fetch,
+	timers = { set: globalThis.setTimeout, clear: globalThis.clearTimeout },
+) {
 	return {
 		id: "opencode-intervention-alerts",
 		async setup(ctx) {
@@ -259,6 +281,29 @@ export function createPlugin(deliver = globalThis.fetch) {
 				}
 			}
 
+			// requestID -> timer of an alert waiting for its delay to pass.
+			const pending = new Map();
+
+			function later(requestID, send) {
+				if (config.delaySeconds === 0 || !requestID) return send();
+				if (pending.has(requestID)) return;
+				const timer = timers.set(() => {
+					pending.delete(requestID);
+					Promise.resolve(send()).catch(() =>
+						logOnce("handler", "an event could not be processed"),
+					);
+				}, config.delaySeconds * 1000);
+				timer?.unref?.();
+				pending.set(requestID, timer);
+			}
+
+			function resolved(requestID) {
+				const timer = pending.get(requestID);
+				if (timer === undefined) return;
+				timers.clear(timer);
+				pending.delete(requestID);
+			}
+
 			function handle(event) {
 				if (
 					event.location &&
@@ -268,25 +313,33 @@ export function createPlugin(deliver = globalThis.fetch) {
 				)
 					return;
 				const data = event.data ?? {};
+				if (event.type === "permission.replied")
+					return resolved(data.requestID);
+				if (event.type === "form.replied" || event.type === "form.cancelled")
+					return resolved(data.id);
 				if (event.type === "permission.asked") {
-					return alert(
-						"permission",
-						event,
-						data.sessionID,
-						data.id,
-						permissionSummary(data),
+					return later(data.id, () =>
+						alert(
+							"permission",
+							event,
+							data.sessionID,
+							data.id,
+							permissionSummary(data),
+						),
 					);
 				}
 				if (event.type === "form.created" && data.form) {
 					const form = data.form;
 					const fields = Array.isArray(form.fields) ? form.fields.length : 0;
 					const what = form.metadata?.kind === "question" ? "question" : "form";
-					return alert(
-						"question",
-						event,
-						form.sessionID,
-						form.id,
-						`${what} pending (${fields} field${fields === 1 ? "" : "s"})`,
+					return later(form.id, () =>
+						alert(
+							"question",
+							event,
+							form.sessionID,
+							form.id,
+							`${what} pending (${fields} field${fields === 1 ? "" : "s"})`,
+						),
 					);
 				}
 				if (event.type === "session.execution.failed") {
@@ -306,7 +359,10 @@ export function createPlugin(deliver = globalThis.fetch) {
 				for await (const event of ctx.event.subscribe({
 					types: [
 						"permission.asked",
+						"permission.replied",
 						"form.created",
+						"form.replied",
+						"form.cancelled",
 						"session.execution.failed",
 					],
 					signal: controller.signal,
