@@ -11,6 +11,9 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
+# The ZeroClaw config renderer writes its private TOML here (mode 0700/0600).
+# ProtectSystem=strict would make it read-only; '-' tolerates a missing dir.
+ReadWritePaths=-%t/zeroclaw-config
 
 [Install]
 WantedBy=default.target
