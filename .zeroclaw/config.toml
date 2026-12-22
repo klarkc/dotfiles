@@ -42,6 +42,12 @@ interrupt_on_new_message = false
 listen_to_bots = false
 mention_only = false
 multi_message_delay_ms = 800
+# Approval prompts use buttons (Allow once / Session / Always / Deny) only
+# with slash commands on; otherwise they fall back to a plain "yes" reply.
+# This also registers ZeroClaw's `/ask` command; `guild` scope registers it
+# in guild_ids instantly instead of the ~1h global propagation.
+slash_commands = true
+slash_command_scope = "guild"
 stall_timeout_secs = 0
 stream_mode = "off"
 

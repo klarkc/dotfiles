@@ -121,6 +121,9 @@ assert not template["channels"]["discord"]["default"]["enabled"]
 assert template["channels"]["discord"]["default"]["guild_ids"] == []
 assert template["peer_groups"]["discord_default"]["external_peers"] == []
 assert str(Path.home()) not in template_text
+# Discord approvals use buttons only when slash commands are on.
+assert template["channels"]["discord"]["default"]["slash_commands"] is True
+assert template["channels"]["discord"]["default"]["slash_command_scope"] == "guild"
 # The agent loop refuses a provider without a model, even one it ignores.
 assert template["providers"]["models"]["opencode_acp"]["local"]["model"]
 check(False)
