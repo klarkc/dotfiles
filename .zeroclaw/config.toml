@@ -403,7 +403,9 @@ session_ttl_hours = 0
 # Deterministic loopback alerts (local patch .nix/zeroclaw-opencode-acp.patch):
 # POST /api/notify with a paired bearer delivers text to this channel and
 # recipient without a model turn. Rendered from ~/.profile_override by
-# .nix/zeroclaw-private-config.py; empty here disables the route.
+# .nix/zeroclaw-private-config.py; empty here disables the route. The recipient
+# is ZEROCLAW_NOTIFY_CHANNEL_ID, the bot's DM channel with the user: Discord
+# posts to channels, so a user (peer) ID fails with "delivery failed".
 [gateway.notify]
 channel = ""
 recipient = ""

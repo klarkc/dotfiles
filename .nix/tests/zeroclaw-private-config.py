@@ -26,7 +26,7 @@ def write_profile(home, values):
     return path
 
 
-def check(enabled, notify=False):
+def check(enabled, notify=False, channel=True):
     with tempfile.TemporaryDirectory(prefix="zeroclaw-private-config-") as temporary:
         base = Path(temporary)
         home = base / "synthetic-home"
@@ -42,6 +42,8 @@ def check(enabled, notify=False):
             )
         if notify:
             values["ZEROCLAW_NOTIFY_TOKEN"] = "synthetic-notify-token-not-a-credential-0123"
+            if channel:
+                values["ZEROCLAW_NOTIFY_CHANNEL_ID"] = "345678901234567890"
         write_profile(home, values)
         original_home = os.environ.get("HOME")
         os.environ["HOME"] = str(home)
@@ -82,7 +84,7 @@ def check(enabled, notify=False):
         if enabled and notify:
             import hashlib
             assert gateway["paired_tokens"] == [hashlib.sha256(values["ZEROCLAW_NOTIFY_TOKEN"].encode()).hexdigest()]
-            assert gateway["notify"] == {"channel": "discord.default", "recipient": "234567890123456789"}
+            assert gateway["notify"] == {"channel": "discord.default", "recipient": "345678901234567890"}
             assert values["ZEROCLAW_NOTIFY_TOKEN"] not in config_text
         else:
             assert gateway["paired_tokens"] == [] and gateway["notify"] == {"channel": "", "recipient": ""}
@@ -124,4 +126,10 @@ check(True)
 check(True, notify=True)
 check(False, notify=True)
 check_invalid_ids()
+try:
+    check(True, notify=True, channel=False)
+except ValueError as exc:
+    assert "ZEROCLAW_NOTIFY_CHANNEL_ID" in str(exc)
+else:
+    raise AssertionError("notify token without a DM channel ID was accepted")
 print("zeroclaw-private-config: passed")

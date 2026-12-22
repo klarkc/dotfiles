@@ -86,6 +86,13 @@ def render(template_path=TEMPLATE, runtime_base=None):
     notify_token = values.get("ZEROCLAW_NOTIFY_TOKEN", "")
     if notify_token and (len(notify_token) < 32 or any(c.isspace() for c in notify_token)):
         raise ValueError("ZEROCLAW_NOTIFY_TOKEN must be at least 32 non-space characters")
+    # Discord delivers to channels, not users: the recipient is the DM
+    # channel between the bot and the user, never a peer (user) ID.
+    notify_channel = values.get("ZEROCLAW_NOTIFY_CHANNEL_ID", "")
+    if notify_channel and not ID_RE.fullmatch(notify_channel):
+        raise ValueError("ZEROCLAW_NOTIFY_CHANNEL_ID must be a Discord channel ID (digit string)")
+    if discord_enabled and notify_token and not notify_channel:
+        raise ValueError("ZEROCLAW_NOTIFY_TOKEN requires ZEROCLAW_NOTIFY_CHANNEL_ID (the bot's DM channel ID)")
     notify_enabled = bool(discord_enabled and notify_token)
     read_only_roots = _json_env(
         values, "ZEROCLAW_READ_ONLY_ROOTS_JSON", DEFAULT_READ_ONLY_ROOTS
@@ -103,7 +110,7 @@ def render(template_path=TEMPLATE, runtime_base=None):
         "allowed_roots_read_only": read_only_roots,
         "paired_tokens": [hashlib.sha256(notify_token.encode()).hexdigest()] if notify_enabled else [],
         "channel": "discord.default" if notify_enabled else "",
-        "recipient": peers[0] if notify_enabled else "",
+        "recipient": notify_channel if notify_enabled else "",
     }
     sections = {
         "[channels.discord.default]": {"enabled", "guild_ids"},
