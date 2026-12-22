@@ -121,6 +121,8 @@ assert not template["channels"]["discord"]["default"]["enabled"]
 assert template["channels"]["discord"]["default"]["guild_ids"] == []
 assert template["peer_groups"]["discord_default"]["external_peers"] == []
 assert str(Path.home()) not in template_text
+# The agent loop refuses a provider without a model, even one it ignores.
+assert template["providers"]["models"]["opencode_acp"]["local"]["model"]
 check(False)
 check(True)
 check(True, notify=True)

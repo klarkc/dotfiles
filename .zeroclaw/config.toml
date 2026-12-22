@@ -14,6 +14,10 @@ timeout_secs = 86400
 uri = "http://localhost:8000/v1"
 
 [providers.models.opencode_acp.local]
+# The agent loop requires a model name; the provider ignores it, because the
+# OpenCode `zeroclaw` agent picks the model. Without it every turn fails with
+# "model is unset" ("LLM request failed" on /webhook and Discord).
+model = "default"
 # Bare name: resolved from the service PATH (~/.nix-profile/bin first).
 binary_path = "opencode"
 working_directory = "${OPTMEM_HOME}"
