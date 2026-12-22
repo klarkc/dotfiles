@@ -23,11 +23,12 @@ Headless `opencode run` rejects every `ask`. Never work around an `ask` or a ref
 
 ## Identity and scopes
 
-The `atlassian` MCP uses the existing API-token identity: Basic authentication is derived at runtime in the tracked `.profile` from `ATLASSIAN_USER_EMAIL` and `ATLASSIAN_MCP_TOKEN`; the private `.profile_override` holds values only. The token belongs to the **Atlassian MCP** app and needs the `agent-interface` scopes of each app used, for example `read:confluence:agent-interface`, `write:confluence:agent-interface` and `search:confluence:agent-interface`. Bitbucket scopes stay out of this token: pull requests go through the Bitbucket MCP. A tool appearing in `tools/list` does not prove authorization; an HTTP 401/403 or a scope error means stop and report the missing scope or admin permission, without revealing identifiers or tokens.
+The `atlassian` MCP uses the existing API-token identity: Basic authentication is derived at runtime in the tracked `.profile` from `ATLASSIAN_USER_EMAIL` and `ATLASSIAN_MCP_TOKEN`; the private `.profile_override` holds values only. The token belongs to the **Atlassian MCP** app and needs the `agent-interface` scopes of each app used, for example `read:confluence:agent-interface`, `write:confluence:agent-interface` and `search:confluence:agent-interface`. Bitbucket scopes stay out of this token: pull requests go through the Bitbucket MCP. A tool appearing in `tools/list` does not prove authorization; an HTTP 401/403 or a scope error means stop and report the missing scope or admin permission, without revealing identifiers or tokens. The token is scoped to the MCP's `agent-interface` APIs, so a site REST call with it (for example `/wiki/api/v2/...` with Basic auth) returns HTTP 401 by design; that is expected, not a fault to work around.
 
 ## Confluence update procedure
 
-- Use only the official `atlassian` MCP. Identify the `cloudId`, space and target URL from authorized reads; never choose a target from its title alone.
+- No disposable-page proof is required: the procedure below is the safeguard. The first real write reveals a missing scope as HTTP 403, which changes nothing; then use the manual fallback.
+- Use only the official `atlassian` MCP, for reads as well as writes: never call the REST API, scripts, a browser or another connector, even to read. Identify the `cloudId`, space and target URL from authorized reads; never choose a target from its title alone.
 - Inspect space instructions and call `getContentFormatGuide` before authoring. For existing pages, read `getConfluenceContent` with `detail=full` and `content_format=html`; preserve macros, links and surrounding HTML.
 - Capture the returned `snapshotToken`, version and body. Make the smallest necessary change with a version message; preview with `dryRun=true` when supported.
 - For an update, pass the current `snapshotToken`; never fabricate versions.
