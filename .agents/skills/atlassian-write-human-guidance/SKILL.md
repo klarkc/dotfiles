@@ -35,6 +35,10 @@ The `atlassian` MCP uses the existing API-token identity: Basic authentication i
 - Re-read with `getConfluenceContent` and confirm the content persisted and the version advanced. On a stale snapshot, HTTP 409 or another concurrency rejection, stop and fetch the latest revision; never blind-retry, force or overwrite.
 - Do not delete, archive, move or change permissions of pages unless that was requested.
 
+## Current state: Confluence writes go through the manual fallback
+
+The organization that owns the Atlassian site has not authorized the `write_confluence` toolset for the Atlassian MCP connector, and the user decided to keep it that way. Every `createConfluenceContent` or `updateConfluenceContent` call, even with `dryRun=true`, fails with `Access denied: Your organization admin has not authorized the write_confluence permission.` This is an organization setting, not the token, the space or the OpenCode configuration: rotating the token or restarting OpenCode does not change it. Do not attempt Confluence writes; read the page through the MCP and go straight to the manual fallback below. Jira writes are not affected. Remove this section only after a real `dryRun` succeeds.
+
 ## Manual fallback
 
 When a write is refused, a scope is missing or an `ask` is declined, produce a draft instead: the target, a paste-ready body, the UI or CLI steps for the human, the expected effects and the missing permission. Do not claim the write succeeded. Do not use REST, scripts, web browsers, another connector, another identity or another MCP as a substitute.
