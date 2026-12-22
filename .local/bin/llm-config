@@ -67,8 +67,10 @@ created before this policy was installed, a validated isolated sidecar is
 used as a fallback; new TUIs compact natively without reopening.
 --handoff SESSION_ID creates a private offline recovery prompt for a new local
 session. It is lossy, costs no GPT quota, and preserves the original history.
---restore-environment imports the minimal LLM/ZeroClaw environment for the
-single enabled vLLM target into the systemd user manager.
+--restore-environment imports the minimal LLM/ZeroClaw environment into the
+systemd user manager: the ZeroClaw config, the Discord token and, when exactly
+one vLLM target is enabled, its model variables. With no vLLM target (ZeroClaw
+runs on OpenCode over ACP) the vLLM variables are cleared instead.
 EOF
 }
 
@@ -82,6 +84,9 @@ enabled_model() {
       enabled+=("$key")
     fi
   done
+  if [ "${#enabled[@]}" -eq 0 ] && [ "${1:-}" = "--allow-none" ]; then
+    return 0
+  fi
   if [ "${#enabled[@]}" -ne 1 ]; then
     printf 'Expected exactly one enabled vLLM target, found %s: %s\n' \
       "${#enabled[@]}" "${enabled[*]:-none}" >&2
@@ -101,62 +106,74 @@ import_systemd_environment() {
     printf 'Missing readable secret source: %s\n' "$profile_override" >&2
     return 1
   }
-  [ -r "$model_env" ] || {
+  if [ -n "$model_key" ] && [ ! -r "$model_env" ]; then
     printf 'Missing model environment: %s\n' "$model_env" >&2
     return 1
-  }
+  fi
 
   set +u
   # shellcheck disable=SC1090
   . "$profile_override"
   set -u
-  : "${VLLM_API_KEY:?VLLM_API_KEY is required in ~/.profile_override}"
+  if [ -n "$model_key" ]; then
+    : "${VLLM_API_KEY:?VLLM_API_KEY is required in ~/.profile_override}"
+  fi
   DESKTOP_COMMANDER_STATE_FILE="${DESKTOP_COMMANDER_STATE_FILE:-$HOME/.profile_override.desktop-commander.json}"
   export DESKTOP_COMMANDER_STATE_FILE
   systemctl --user import-environment DESKTOP_COMMANDER_STATE_FILE
 
-  read_model_env() {
-    local key="$1"
-    awk -v key="$key" '
-      index($0, key "=") == 1 {
-        sub(/^[^=]*=/, "")
-        print
-        found = 1
-        exit
-      }
-      END { if (!found) exit 1 }
-    ' "$model_env"
-  }
+  if [ -n "$model_key" ]; then
+    read_model_env() {
+      local key="$1"
+      awk -v key="$key" '
+        index($0, key "=") == 1 {
+          sub(/^[^=]*=/, "")
+          print
+          found = 1
+          exit
+        }
+        END { if (!found) exit 1 }
+      ' "$model_env"
+    }
 
-  SERVED_MODEL_NAME="$(read_model_env SERVED_MODEL_NAME)" || {
-    printf 'SERVED_MODEL_NAME is required in %s\n' "$model_env" >&2
-    return 1
-  }
-  PORT="$(read_model_env PORT)" || {
-    printf 'PORT is required in %s\n' "$model_env" >&2
-    return 1
-  }
-  HOST="$(read_model_env HOST 2>/dev/null || true)"
+    SERVED_MODEL_NAME="$(read_model_env SERVED_MODEL_NAME)" || {
+      printf 'SERVED_MODEL_NAME is required in %s\n' "$model_env" >&2
+      return 1
+    }
+    PORT="$(read_model_env PORT)" || {
+      printf 'PORT is required in %s\n' "$model_env" >&2
+      return 1
+    }
+    HOST="$(read_model_env HOST 2>/dev/null || true)"
 
-  uri_host="${HOST:-127.0.0.1}"
-  case "$uri_host" in
-    0.0.0.0|::|"[::]") uri_host=127.0.0.1 ;;
-  esac
+    uri_host="${HOST:-127.0.0.1}"
+    case "$uri_host" in
+      0.0.0.0|::|"[::]") uri_host=127.0.0.1 ;;
+    esac
 
-  export VLLM_API_KEY
-  export ZEROCLAW_providers__models__vllm__default__api_key="$VLLM_API_KEY"
-  export ZEROCLAW_providers__models__vllm__default__model="$SERVED_MODEL_NAME"
-  export ZEROCLAW_providers__models__vllm__default__uri="http://${uri_host}:${PORT}/v1"
+    export VLLM_API_KEY
+    export ZEROCLAW_providers__models__vllm__default__api_key="$VLLM_API_KEY"
+    export ZEROCLAW_providers__models__vllm__default__model="$SERVED_MODEL_NAME"
+    export ZEROCLAW_providers__models__vllm__default__uri="http://${uri_host}:${PORT}/v1"
+  fi
 
   ZEROCLAW_CONFIG_DIR="$(XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is required}" python3 "$private_config_helper")"
   export ZEROCLAW_CONFIG_DIR
 
-  systemctl --user import-environment \
-    ZEROCLAW_CONFIG_DIR \
-    VLLM_API_KEY \
-    ZEROCLAW_providers__models__vllm__default__api_key \
-    ZEROCLAW_providers__models__vllm__default__model \
-    ZEROCLAW_providers__models__vllm__default__uri
+  systemctl --user import-environment ZEROCLAW_CONFIG_DIR
+  if [ -n "$model_key" ]; then
+    systemctl --user import-environment \
+      VLLM_API_KEY \
+      ZEROCLAW_providers__models__vllm__default__api_key \
+      ZEROCLAW_providers__models__vllm__default__model \
+      ZEROCLAW_providers__models__vllm__default__uri
+  else
+    systemctl --user unset-environment \
+      VLLM_API_KEY \
+      ZEROCLAW_providers__models__vllm__default__api_key \
+      ZEROCLAW_providers__models__vllm__default__model \
+      ZEROCLAW_providers__models__vllm__default__uri
+  fi
 
   if [ -n "${DISCORD_BOT:-}" ]; then
     export ZEROCLAW_channels__discord__default__bot_token="$DISCORD_BOT"
@@ -172,7 +189,11 @@ import_systemd_environment() {
   unset ZEROCLAW_providers__models__vllm__default__uri
   unset ZEROCLAW_CONFIG_DIR
 
-  printf 'Imported private systemd environment for %s (%s)\n' "$model_key" "$SERVED_MODEL_NAME"
+  if [ -n "$model_key" ]; then
+    printf 'Imported private systemd environment for %s (%s)\n' "$model_key" "$SERVED_MODEL_NAME"
+  else
+    printf 'Imported private systemd environment without a vLLM target\n'
+  fi
 }
 
 pick="${1:-}"
@@ -197,7 +218,7 @@ if [ "$pick" = "--handoff" ]; then
   exec "$HOME/.local/bin/opencode-session-handoff" "$2"
 fi
 if [ "${pick:-}" = "--restore-environment" ]; then
-  pick="$(enabled_model)"
+  pick="$(enabled_model --allow-none)"
   import_systemd_environment "$pick"
   exit 0
 fi
