@@ -486,6 +486,18 @@
                   python3 -B ${./.}/.nix/tests/public-config-contract.py
                   touch $out
                 '';
+            # ZeroClaw MCP servers: auto_approve matches the real tools, and the
+            # read-only OpenCode sessions MCP works against a fake CLI.
+            zeroclaw-mcp =
+              pkgs.runCommand "zeroclaw-mcp"
+                {
+                  nativeBuildInputs = [ pkgs.python3 ];
+                }
+                ''
+                  python3 -B ${./.}/.nix/tests/zeroclaw-mcp-contract.py
+                  python3 -B ${./.}/.local/lib/opencode-sessions-mcp/test_server.py
+                  touch $out
+                '';
             solo098-preflight-contract =
               pkgs.runCommand "solo098-preflight-contract"
                 {

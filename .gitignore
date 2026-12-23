@@ -151,6 +151,11 @@
 !/.local/lib/web-search-router/README.md
 !/.local/lib/web-search-router/searxng-settings.yml
 /.local/lib/web-search-router/__pycache__/
+# Read-only OpenCode sessions MCP for ZeroClaw and its test.
+!/.local/lib/opencode-sessions-mcp
+/.local/lib/opencode-sessions-mcp/*
+!/.local/lib/opencode-sessions-mcp/server.py
+!/.local/lib/opencode-sessions-mcp/test_server.py
 # OpenCode intervention-alerts server plugin (disabled by default) and its tests.
 !/.local/lib/opencode-intervention-alerts
 /.local/lib/opencode-intervention-alerts/*

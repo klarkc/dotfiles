@@ -55,7 +55,7 @@ stream_mode = "off"
 collection = "zeroclaw_memories"
 
 [agents.default]
-mcp_bundles = ["optmem"]
+mcp_bundles = ["optmem", "opencode_sessions"]
 # The brain is OpenCode over ACP (local patch .nix/zeroclaw-opencode-acp.patch):
 # it follows OpenCode's default model (llm-config), uses OpenCode's MCPs, and
 # its permission requests become ZeroClaw approvals (Discord buttons).
@@ -108,6 +108,9 @@ auto_approve = [
   "optmem__optmem_recall",
   "optmem__optmem_wake",
   "optmem__optmem_zoom",
+  "optmem__optmem_nap",
+  "opencode-sessions__opencode_sessions_list",
+  "opencode-sessions__opencode_session_read",
   "web_search_tool",
   "web_fetch",
   "calculator",
@@ -576,8 +579,15 @@ max_text_length = 4096
 enabled = true
 deferred_loading = false
 
+# With the OpenCode brain (opencode_acp) the model cannot call ZeroClaw's own
+# tools, so the local patch forwards these servers to OpenCode over ACP as
+# "<name>-zeroclaw" (OpenCode keeps its own `optmem`, harness opencode). With a
+# native brain ZeroClaw runs them directly. Same servers, same harness, both modes.
 [mcp_bundles.optmem]
 servers = ["optmem"]
+
+[mcp_bundles.opencode_sessions]
+servers = ["opencode-sessions"]
 
 [[mcp.servers]]
 name = "optmem"
@@ -595,6 +605,14 @@ args = [
   "${OPTMEM_HOME}/.local/state/optmem-production/sidecar",
 ]
 tool_timeout_secs = 25
+
+# Read-only list/read of the user's OpenCode sessions through the OpenCode CLI.
+[[mcp.servers]]
+name = "opencode-sessions"
+transport = "stdio"
+command = "/usr/bin/python3"
+args = ["-I", "${OPTMEM_HOME}/.local/lib/opencode-sessions-mcp/server.py"]
+tool_timeout_secs = 90
 
 [nodes]
 enabled = false
