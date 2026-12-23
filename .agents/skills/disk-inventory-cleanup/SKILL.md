@@ -66,7 +66,84 @@ and its SHA-256. **Stop here and request explicit authorization for this plan.**
 A general request to free space, an inventory, a previous approval, or a
 scheduled invocation is not authorization for a new deletion plan.
 
+Also measure every earlier recovery tree under the private state directory with
+btrfs filesystem du -s (exclusive bytes) and classify its entries with the
+reproducibility rules below. Relocated data still occupies the disk; report
+the purgeable and the preserved bytes of these trees in the plan.
+
+## Reproducible versus unique data
+
+Delete reproducible data; never relocate it. Prove reproducibility from
+tracked source of the owning repository, not from a Git-ignore rule or a fixed
+directory layout (for example, do not require a top-level scripts/):
+
+- .android-home: reproducible when tracked source materializes it, for
+  example a devenv task or script that copies the SDK into ANDROID_HOME_PATH
+  and contents limited to the generated android-sdk tree.
+- .android: reproducible when tracked source creates the AVD (for example an
+  avdmanager create avd task); emulator user data is disposable dev state.
+- .devenv: generated roots, caches, gc, profile, logs, process files and
+  state entries generated on shell entry (git-hooks, a runtime.env carrying a
+  generated header). Database or service data directories under state are
+  unique unless tracked seeds/migrations recreate them and the operator
+  approved their loss.
+- Dependencies, build outputs and caches: node_modules, coverage,
+  `__pycache__`, target, dist, .cache, generated config such as
+  .devenv.flake.nix or .pre-commit-config.yaml.
+- Earlier per-run cleanup notes found in recovery: merged into the
+  repository's cumulative note, then deleted.
+
+Unique (relocate, never delete): .env.local and other environment files,
+local overrides such as devenv.local.nix, storage with non-seed data,
+credentials, test/CI evidence that is not regenerated, and anything not
+positively classified.
+
+## Work in progress
+
+Skip a repository when any of these holds; process visibility is incomplete,
+so time-based evidence is mandatory and survives reboots:
+
+- a process has its working directory, an open file or its command line in it;
+- a merge, rebase, cherry-pick, revert, bisect or sequencer is in progress;
+- logs/HEAD, HEAD or index of its Git directory changed within 24 hours;
+- a modified tracked file or a non-ignored untracked file (other than the
+  cleanup evidence note) changed within 24 hours;
+- a recorded devenv process ID is still alive.
+
+Inspect with GIT_OPTIONAL_LOCKS=0 so the inspection never refreshes an index
+and fakes activity. Report skipped repositories; do not retry them in the
+same run.
+
+## Evidence and retention
+
+Each touched repository keeps one cumulative note, `.<hostname>-cleanup.md`.
+Every run prepends a section with the date, result, stash hash/ref and
+restore command, what was deleted as reproducible, what was relocated, the
+recovery directory and its expiry date. Notes from earlier runs, including
+the legacy per-run notes, are read before the clean and rewritten after it,
+never stashed or relocated. Only the agent owning the repository deletes the
+note; the tooling never does.
+
+Recovery data expires 15 days after its run. Stash recovery refs and run
+reports are kept indefinitely.
+
 ## 2. Execute only the approved plan
+
+Use the bundled executor; do not write ad-hoc cleanup scripts:
+
+```bash
+python3 "$SKILL_DIR/scripts/clean.py" --manifest "$run/inventory.json" \
+  --manifest-sha256 "$sha" --label "<host>-cleanup-YYYYMMDD" \
+  --expect-hostname "<host>" --gc-project "<verified devenv project>"
+```
+
+It first purges earlier recovery trees under --state-dir: reproducible
+entries always, every entry after the retention period (adding an expiry line
+to the affected notes); unique entries younger than the retention period stay.
+Then it processes the approved repositories as described below. Pass
+--exclude for the active agent worktree and any coordinated exception, and
+--purge-only to run only the purge. Its tests (tests/test_clean.py) must pass
+after any change to the rules.
 
 Revalidate the machine, manifest, repo roots, scope and current candidates.
 Require operator approval covering unrestricted Git clean, the preservation
@@ -91,17 +168,14 @@ separately approved.
   the new object and anchor it with a unique recovery ref. Stashes do not
   include ignored files. Do not stash or reset a conflicted or unborn index;
   preserve tracked/index state and relocate unique untracked files instead.
-- Before deletion, classify **every** fresh dry-run candidate. Relocate
-  non-reproducible or uncertain data into a private, ignored, same-filesystem
-  recovery tree outside all cleanup targets, preserving repo-relative paths
-  and ownership; verify it exists there and journal each move. Never overwrite
-  backups. For mixed directories such as .devenv, preserve runtime state,
-  logs and unknown entries separately from generated roots and caches.
-  For Android, verify the SDK is generated by the tracked setup script,
-  including any SDK-source marker and version-specific additions. Preserve AVD
-  data and local configuration unless their regeneration is proven or their
-  deletion separately approved. Do not relocate an entire nested repository
-  or leave a second large copy of a proven reproducible SDK in recovery.
+- Before deletion, classify **every** fresh dry-run candidate with the rules
+  above. Leave reproducible data for git clean to delete; relocating it only
+  moves the bytes and defeats the cleanup. Relocate only unique or
+  unclassified data into a private, ignored, same-filesystem recovery tree
+  outside all cleanup targets, preserving repo-relative paths and ownership;
+  verify it exists there and journal each move. Never overwrite backups. For
+  mixed directories such as .devenv, relocate only the unique entries. Do not
+  relocate an entire nested repository.
 - Re-run git clean -ndx and verify that all remaining removable candidates
   are approved/reproducible and all preserved data has a recovery record.
   Stop on a new candidate, ambiguous/quoted path, failed backup, or changed
@@ -119,10 +193,9 @@ separately approved.
   embedded repository must have its own result or explicit exception.
   Preserve the existing recovery refs.
 
-- Write a small recovery note in each affected worktree after verification;
-  list the recovery manifest, stash hash/ref and restoration method. Store
-  older notes in recovery rather than accidentally stashing or deleting them.
-  The note itself is the expected new untracked file. Do not commit any
+- Rewrite the cumulative evidence note (see Evidence and retention) in each
+  affected worktree after verification. The note itself is the expected new
+  untracked file. Do not commit any
   recovery data or private configuration. Process bounded batches, log
   terminal outcomes and reconcile partial results before retrying. Measure
   aggregate free-space deltas rather than summing overlapping concurrent
@@ -157,4 +230,5 @@ For restoration, use the recovery manifest to move individual entries back to
 their original paths after checking for conflicts. Apply a saved stash with
 git stash apply --index and its hash only with separate approval. Regenerate SDKs
 and other dependencies using the project's documented environment setup.
-Never automatically delete recovery data.
+Recovery data is deleted only by the executor's purge: reproducible entries
+at any time, unique entries after the retention period.
