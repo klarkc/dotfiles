@@ -11,9 +11,13 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=read-only
-# The ZeroClaw config renderer writes its private TOML here (mode 0700/0600).
-# ProtectSystem=strict would make it read-only; '-' tolerates a missing dir.
-ReadWritePaths=-%t/zeroclaw-config
+# The ZeroClaw config renderer writes its private TOML in %t/zeroclaw-config.
+# /run/user is empty after a reboot and ProtectSystem=strict forbids creating
+# it, so systemd creates it (writable in the sandbox, mode 0700) and keeps it
+# when this oneshot stops: the ZeroClaw daemon reads and writes it.
+RuntimeDirectory=zeroclaw-config
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 
 [Install]
 WantedBy=default.target

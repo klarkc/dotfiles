@@ -52,6 +52,10 @@ class PublicConfiguration(unittest.TestCase):
         zero = (ROOT / ".config/systemd/user/zeroclaw.service").read_text()
         self.assertIn("Requires=llm-environment.service zeroclaw-private-config.service\n", zero)
         self.assertIn("BindReadOnlyPaths=%t/zeroclaw-config/config.toml:%h/.zeroclaw/config.toml\n", zero)
+        # After a reboot /run/user is empty; the strict sandbox cannot create it.
+        llm_env = (ROOT / ".config/systemd/user/llm-environment.service").read_text()
+        self.assertIn("RuntimeDirectory=zeroclaw-config\n", llm_env)
+        self.assertIn("RuntimeDirectoryPreserve=yes\n", llm_env)
         self.assertIn("ExecStart=%h/.nix-profile/bin/zeroclaw daemon\n", zero)
         self.assertNotIn("--config-dir", zero)  # Keep existing workspace and state directories.
         setup = (ROOT / ".config/systemd/user/zeroclaw-private-config.service").read_text()
