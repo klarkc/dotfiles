@@ -40,6 +40,11 @@ assert approved == expected, (
     f"stale auto_approve: {sorted(approved - expected)}; missing auto_approve: {sorted(expected - approved)}")
 assert "optmem__optmem_nap" in approved
 
+wake = config["mcp"]["session_context"]
+assert wake["enabled"] is True and wake["required"] is True
+assert (wake["server"], wake["tool"]) == ("optmem", "optmem_wake") and wake["tool"] in TOOLS["optmem"]
+assert wake["max_bytes"] >= 20000, "the wake is ~15 kB and must arrive whole"
+
 for server in servers.values():
     assert server["transport"] == "stdio"
     assert all(str(Path.home()) not in arg for arg in server["args"]), "template stays home-independent"

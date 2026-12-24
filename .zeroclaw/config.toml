@@ -583,6 +583,18 @@ deferred_loading = false
 # tools, so the local patch forwards these servers to OpenCode over ACP as
 # "<name>-zeroclaw" (OpenCode keeps its own `optmem`, harness opencode). With a
 # native brain ZeroClaw runs them directly. Same servers, same harness, both modes.
+# Native brains get the OptMem wake from the harness at the start of each
+# conversation, like OpenCode's wake plugin (local patch; skipped for
+# opencode_acp, where OpenCode's own plugin applies). Not subject to the
+# compact_context per-file caps; an oversized wake is refused, not truncated.
+[mcp.session_context]
+enabled = true
+server = "optmem"
+tool = "optmem_wake"
+arguments = { part = 1 }
+max_bytes = 20000
+required = true
+
 [mcp_bundles.optmem]
 servers = ["optmem"]
 

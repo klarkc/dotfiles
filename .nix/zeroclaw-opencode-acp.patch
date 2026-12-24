@@ -1,4 +1,6 @@
-# Local ZeroClaw patch: OpenCode over ACP + provider approval bridge + /api/notify.
+# Local ZeroClaw patch: OpenCode over ACP + provider approval bridge + /api/notify
+# (with optional actionable buttons forwarded to a loopback callback) + MCP
+# server forwarding to OpenCode + the [mcp.session_context] prompt hook.
 #
 # Bump note: local only. Drop this patch once upstream ZeroClaw ships an
 # OpenCode/generic ACP model provider that forwards session/request_permission
@@ -8,16 +10,58 @@
 # acp_cli/{protocol,process}.rs (shared reader/writer/process helpers),
 # runtime agent/turn/provider_call.rs (call_provider wrapper), the
 # for_each_model_provider_slot!/list_model_providers() tables, gateway
-# webhook auth/idempotency helpers, and run
+# webhook auth/idempotency helpers, the Discord component plumbing
+# (discord/{pending,components,custom_id}.rs, the type-3 interaction arm and
+# take_authorized_component in discord/mod.rs) and orchestrator
+# deliver_announcement/CRON_CHANNEL_REGISTRY, Config::mcp_servers_for_agent,
+# the Agent prompt/turn entry points (agent.rs build_system_prompt_*,
+# turn, turn_streamed_with_steering_body, clear_history) and the channel turn
+# in orchestrator process_channel_message_body, and run
 #   cargo test -p zeroclaw-api -p zeroclaw-config -p zeroclaw-providers --lib
 #   cargo test -p zeroclaw-runtime -p zeroclaw-gateway -p zeroclaw-channels --lib -- \
-#     approval_gate opencode api_notify provider_approval
+#     approval_gate opencode api_notify provider_approval notify discord \
+#     mcp_grant mcp_forwarding session_context
 # OpenCode coupling (checked against 2.6.6): sessions ZeroClaw creates send
 # session/new.additionalDirectories = ["<working_directory>/.zeroclaw-acp"],
 # which OpenCode stores as session metadata `opencode.acp.additionalDirectories`
 # (packages/cli/src/acp/directories.ts; the cwd itself is dropped), and select
 # the OpenCode agent with session/set_mode {modeId = <agent>} (default
-# "zeroclaw"). Recheck both when bumping OpenCode.
+# "zeroclaw"). Recheck both when bumping OpenCode. ZeroClaw also sends ACP
+# `mcpServers` on session/new and session/load: the stdio [[mcp.servers]]
+# granted (mcp_bundles) to the agents using the alias, only while
+# [mcp] enabled = true and the alias keeps forward_mcp_servers = true
+# (default), shaped {name, command, args, env: [{name, value}]} with only the
+# server's configured env; other transports are skipped with a one-time warn.
+# OpenCode registers client MCP servers on the shared per-directory instance
+# via experimental.mcp.add(name), so names get the suffix `-zeroclaw` to
+# avoid replacing the user's own OpenCode servers; recheck on OpenCode bumps.
+#
+# Actionable /api/notify wire contract (callers depend on it): the body may add
+# `actions` (1..5 of {id: 1..64 chars [A-Za-z0-9_.:-] unique, label: 1..80
+# chars trimmed, style?: primary|secondary|success|danger}) together with
+# `callback` {url: http on 127.0.0.1, [::1] or localhost, no userinfo;
+# token: 32..256 visible ASCII}; either without the other is a 400. The reply
+# is {"status":"sent","actions":true|false} (false = text only: channel without
+# native buttons, no live channel instance, or Discord slash_commands off);
+# plain bodies still get {"status":"sent"}. Buttons live in the live Discord
+# channel's in-memory component registry (ComponentIntent::NotifyAction) for
+# 24 h; a click by an allowlisted human in the destination channel is
+# deferred, then POSTed to the callback (Bearer token, {"actionId",
+# "idempotencyKey"}, 5 s, no proxy, no redirects). The message gets one
+# outcome line: 2xx "✅ <label>[ — <message>]" or 409/410 "⚠️ <message>"
+# remove the buttons (single use); other failures "❌ falhou (HTTP n|timeout|
+# unreachable)" keep them for a retry. Expired/unknown clicks (also after a
+# restart) get the ephemeral expired notice.
+#
+# [mcp.session_context] (enabled, server, tool, arguments, max_bytes,
+# required; default off): when a conversation starts (channel conversation
+# key without prior turns, or an Agent session/clear_history) the harness
+# calls `<server>__<tool>` through the agent's connected MCP tools, caches
+# the text for that conversation and appends it as its own system-prompt
+# section ("## Shared memory (session context)"), outside the bootstrap file
+# caps; text over max_bytes is refused. required = true fails the turn with a
+# clear error, false logs and continues. Skipped for exclude_memory sessions
+# and opencode_acp agents. The text is never logged.
 #
 diff --git a/crates/zeroclaw-api/src/attribution.rs b/crates/zeroclaw-api/src/attribution.rs
 index 6bc0f6798..870aa441c 100644
@@ -33,18 +77,163 @@ index 6bc0f6798..870aa441c 100644
      GoogleAi,
      Mistral,
      Groq,
+diff --git a/crates/zeroclaw-api/src/channel.rs b/crates/zeroclaw-api/src/channel.rs
+index 7e71e9bb3..1cfdb1fba 100644
+--- a/crates/zeroclaw-api/src/channel.rs
++++ b/crates/zeroclaw-api/src/channel.rs
+@@ -1494,6 +1494,21 @@ pub trait Channel: Send + Sync + crate::attribution::Attributable {
+         Ok(false)
+     }
+ 
++    /// Local patch: send `text` to `recipient` with caller-defined buttons
++    /// whose clicks are forwarded to the loopback callback in `actions`
++    /// (`POST /api/notify` with `actions`).
++    ///
++    /// Default `Ok(false)` = "no native buttons on this channel" and nothing
++    /// was sent; the caller then delivers `text` as a plain message.
++    async fn send_notify_actions(
++        &self,
++        _recipient: &str,
++        _text: &str,
++        _actions: &crate::notify_actions::NotifyActions,
++    ) -> anyhow::Result<bool> {
++        Ok(false)
++    }
++
+     /// Ask the user a multiple-choice question and return the chosen option's text.
+     ///
+     /// Returns `Ok(Some(answer))` if the channel handled the question natively
 diff --git a/crates/zeroclaw-api/src/lib.rs b/crates/zeroclaw-api/src/lib.rs
-index fb7e9db54..dfe73a6d3 100644
+index fb7e9db54..3a7bb0081 100644
 --- a/crates/zeroclaw-api/src/lib.rs
 +++ b/crates/zeroclaw-api/src/lib.rs
-@@ -24,6 +24,7 @@ pub mod platform;
+@@ -24,6 +24,8 @@ pub mod platform;
  pub mod plugin;
  pub mod plugin_egress;
  pub mod plugin_key;
++pub mod notify_actions;
 +pub mod provider_approval;
  pub mod principal;
  pub mod runtime_status;
  pub mod runtime_traits;
+diff --git a/crates/zeroclaw-api/src/notify_actions.rs b/crates/zeroclaw-api/src/notify_actions.rs
+new file mode 100644
+index 000000000..3dbb82acb
+--- /dev/null
++++ b/crates/zeroclaw-api/src/notify_actions.rs
+@@ -0,0 +1,112 @@
++//! Actionable notifications (local patch).
++//!
++//! `POST /api/notify` may attach up to five buttons to a notification. A click
++//! by an authorized human is forwarded to a loopback callback chosen by the
++//! caller. The gateway validates the request; these types carry the already
++//! validated values to a channel that can render buttons
++//! ([`crate::channel::Channel::send_notify_actions`]).
++
++use std::fmt;
++
++/// Maximum number of buttons on one notification (one Discord action row).
++pub const MAX_NOTIFY_ACTIONS: usize = 5;
++
++/// Visual style of a notification button.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub enum NotifyActionStyle {
++    Primary,
++    #[default]
++    Secondary,
++    Success,
++    Danger,
++}
++
++impl NotifyActionStyle {
++    /// Parse the wire name (`primary|secondary|success|danger`).
++    pub fn parse(raw: &str) -> Option<Self> {
++        match raw {
++            "primary" => Some(Self::Primary),
++            "secondary" => Some(Self::Secondary),
++            "success" => Some(Self::Success),
++            "danger" => Some(Self::Danger),
++            _ => None,
++        }
++    }
++}
++
++/// One validated button: a caller-chosen id echoed to the callback, and the
++/// face text shown to the human.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct NotifyAction {
++    pub id: String,
++    pub label: String,
++    pub style: NotifyActionStyle,
++}
++
++/// Loopback callback receiving clicks. The bearer token is a per-alert secret:
++/// it is never logged, and `Debug` redacts it.
++#[derive(Clone, PartialEq, Eq)]
++pub struct NotifyCallback {
++    url: String,
++    token: String,
++}
++
++impl NotifyCallback {
++    /// Build from values the caller has already validated (loopback `http`
++    /// URL, token without whitespace).
++    pub fn new(url: impl Into<String>, token: impl Into<String>) -> Self {
++        Self {
++            url: url.into(),
++            token: token.into(),
++        }
++    }
++
++    pub fn url(&self) -> &str {
++        &self.url
++    }
++
++    pub fn token(&self) -> &str {
++        &self.token
++    }
++}
++
++impl fmt::Debug for NotifyCallback {
++    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
++        f.debug_struct("NotifyCallback")
++            .field("url", &self.url)
++            .field("token", &"<redacted>")
++            .finish()
++    }
++}
++
++/// The buttons of one notification and where their clicks go.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct NotifyActions {
++    pub actions: Vec<NotifyAction>,
++    pub callback: NotifyCallback,
++    /// The request's `idempotencyKey`, echoed in every callback body.
++    pub idempotency_key: Option<String>,
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn notify_callback_debug_redacts_token() {
++        let callback = NotifyCallback::new("http://127.0.0.1:9/x", "s".repeat(40));
++        let shown = format!("{callback:?}");
++        assert!(shown.contains("127.0.0.1"));
++        assert!(!shown.contains(&"s".repeat(40)));
++    }
++
++    #[test]
++    fn notify_action_style_parses_wire_names_only() {
++        assert_eq!(
++            NotifyActionStyle::parse("success"),
++            Some(NotifyActionStyle::Success)
++        );
++        assert_eq!(NotifyActionStyle::parse("Success"), None);
++        assert_eq!(NotifyActionStyle::default(), NotifyActionStyle::Secondary);
++    }
++}
 diff --git a/crates/zeroclaw-api/src/provider_approval.rs b/crates/zeroclaw-api/src/provider_approval.rs
 new file mode 100644
 index 000000000..26d02731b
@@ -428,6 +617,1065 @@ index 1503ce3b9..996b4ac3f 100644
 +        assert_eq!(text, "perm=no");
 +    }
  }
+diff --git a/crates/zeroclaw-channels/src/discord/mod.rs b/crates/zeroclaw-channels/src/discord/mod.rs
+index df21435fc..05b679b5e 100644
+--- a/crates/zeroclaw-channels/src/discord/mod.rs
++++ b/crates/zeroclaw-channels/src/discord/mod.rs
+@@ -44,6 +44,8 @@ mod pending;
+ // Buttoned tool-approval surface (Allow-once / Session / Always / Deny) +
+ // the server-side decision enum a click resolves the approval `oneshot` with.
+ mod approval;
++// Local patch: `POST /api/notify` action buttons forwarded to a loopback callback.
++mod notify_actions;
+ // Imported bare so the type-3 arm (where a local `pending` var shadows the
+ // module) can still name it.
+ use pending::ComponentIntent;
+@@ -891,6 +893,9 @@ impl DiscordChannel {
+             ComponentIntent::Approval { token, .. } => approvals.get(token).is_none_or(|pending| {
+                 !destination.is_empty() && pending.destination == destination
+             }),
++            ComponentIntent::NotifyAction(action) => {
++                !destination.is_empty() && action.destination == destination
++            }
+             _ => true,
+         })
+     }
+@@ -3076,6 +3081,23 @@ impl Channel for DiscordChannel {
+                                                 }
+                                                 return;
+                                             }
++                                            Some(ComponentIntent::NotifyAction(action)) => {
++                                                notify_actions::handle_notify_action_click(
++                                                    &client,
++                                                    &notify_actions::NotifyClick {
++                                                        api_base: DISCORD_API_BASE,
++                                                        app_id: &app_id,
++                                                        interaction_id: &interaction_id,
++                                                        interaction_token: &interaction_token,
++                                                    },
++                                                    &pending_components,
++                                                    &custom_id_raw,
++                                                    *action,
++                                                    notify_actions::NOTIFY_CALLBACK_TIMEOUT,
++                                                )
++                                                .await;
++                                                return;
++                                            }
+                                             Some(ComponentIntent::ResolveIntoTurn { prompt }) => prompt,
+                                             // Absent / expired / replayed / forged.
+                                             None => {
+@@ -4283,6 +4305,49 @@ impl Channel for DiscordChannel {
+         Ok(true)
+     }
+ 
++    async fn send_notify_actions(
++        &self,
++        recipient: &str,
++        text: &str,
++        actions: &zeroclaw_api::notify_actions::NotifyActions,
++    ) -> anyhow::Result<bool> {
++        // Buttons are only answerable while the interaction pipe is live, and
++        // an interaction reply target is not a channel to post a message in.
++        if !self.slash_commands
++            || parse_discord_interaction_target(recipient).is_some()
++            || text.chars().count() > 2_000
++        {
++            return Ok(false);
++        }
++        let channel_id = Self::canonical_approval_destination(recipient);
++        let Some((row, bindings)) =
++            notify_actions::build_notify_action_row(actions, &channel_id, text)
++        else {
++            return Ok(false);
++        };
++        let group = bindings.iter().find_map(|(_, intent)| match intent {
++            ComponentIntent::NotifyAction(action) => Some(action.group.clone()),
++            _ => None,
++        });
++        {
++            let mut reg = self.pending_components.lock();
++            for (wire, intent) in bindings {
++                reg.register(wire, intent);
++            }
++        }
++        let outgoing = DiscordOutgoing::with_components(text, vec![row]);
++        let sent =
++            send_discord_outgoing(&self.http_client(), &self.bot_token, &channel_id, &outgoing)
++                .await;
++        if let Err(error) = sent {
++            if let Some(group) = group {
++                self.pending_components.lock().remove_notify_group(&group);
++            }
++            return Err(error);
++        }
++        Ok(true)
++    }
++
+     async fn finalize_gate_prompt(&self, reference: &str, outcome: &str) -> anyhow::Result<bool> {
+         // Process-wide registry (see `gate_prompts`): the instance that sent the
+         // prompt and the one finalizing it are usually DIFFERENT instances of
+diff --git a/crates/zeroclaw-channels/src/discord/notify_actions.rs b/crates/zeroclaw-channels/src/discord/notify_actions.rs
+new file mode 100644
+index 000000000..eb785aa34
+--- /dev/null
++++ b/crates/zeroclaw-channels/src/discord/notify_actions.rs
+@@ -0,0 +1,658 @@
++//! Actionable `POST /api/notify` messages on Discord (local patch).
++//!
++//! The gateway hands a validated [`NotifyActions`] to the live channel, which
++//! sends the text with one action row and registers each button in the
++//! channel's [`PendingComponents`] registry as a
++//! [`ComponentIntent::NotifyAction`]. A click that passes the same human
++//! allowlist, guild/channel and destination gates as an approval button is
++//! acknowledged with a deferred update, forwarded to the caller's loopback
++//! callback, and the original message is edited with the outcome:
++//!
++//! - 2xx: `✅ <label>[ — <message>]`, buttons removed;
++//! - 409/410: `⚠️ <message or "já resolvido ou expirado">`, buttons removed;
++//! - anything else: `❌ falhou (HTTP n|timeout|unreachable)`, buttons kept and
++//!   usable so the human can retry.
++//!
++//! The outcome lines are part of this local patch's wire contract with the
++//! (Portuguese-speaking) caller, so they are fixed strings rather than Fluent
++//! keys. The callback bearer token is never logged.
++
++use std::time::{Duration, Instant};
++
++use serde_json::json;
++use uuid::Uuid;
++use zeroclaw_api::notify_actions::{NotifyActionStyle, NotifyActions, NotifyCallback};
++
++use super::components::{ButtonStyle, DiscordActionRow, action_row, button};
++use super::custom_id::CustomId;
++use super::pending::{ComponentIntent, PendingComponents};
++
++/// `custom_id` kind of a notify-action button; the arg is `<group>.<index>`.
++pub(crate) const NOTIFY_ACTION_KIND: &str = "nfy";
++
++/// How long a notify-action button stays clickable. In memory only: after a
++/// restart every click resolves as expired.
++pub(crate) const NOTIFY_ACTION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
++
++/// Callback request timeout.
++pub(crate) const NOTIFY_CALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
++
++/// Discord's message content limit.
++const MAX_CONTENT_CHARS: usize = 2_000;
++
++/// Maximum callback `message` shown in the outcome line.
++const MAX_CALLBACK_MESSAGE_CHARS: usize = 200;
++
++/// Maximum callback response body read (bytes); a larger body is ignored.
++const MAX_CALLBACK_BODY_BYTES: usize = 64 * 1024;
++
++/// Everything a click needs, held server-side; the `custom_id` only carries
++/// the routing key.
++#[derive(Debug, Clone, PartialEq)]
++pub(crate) struct NotifyActionIntent {
++    /// Shared by the buttons of one message.
++    pub(crate) group: String,
++    pub(crate) action_id: String,
++    pub(crate) label: String,
++    pub(crate) callback: NotifyCallback,
++    pub(crate) idempotency_key: Option<String>,
++    /// Canonical Discord channel id the message was sent to; a click from any
++    /// other channel is refused like a wrong-destination approval.
++    pub(crate) destination: String,
++    /// The message text as sent, so every outcome edit appends exactly one
++    /// line to it (a retry replaces the previous failure line).
++    pub(crate) text: String,
++    pub(crate) expires_at: Instant,
++}
++
++fn button_style(style: NotifyActionStyle) -> ButtonStyle {
++    match style {
++        NotifyActionStyle::Primary => ButtonStyle::Primary,
++        NotifyActionStyle::Secondary => ButtonStyle::Secondary,
++        NotifyActionStyle::Success => ButtonStyle::Success,
++        NotifyActionStyle::Danger => ButtonStyle::Danger,
++    }
++}
++
++/// Build the action row for `actions` plus the `(custom_id, intent)` pairs the
++/// caller registers before sending. `None` when a `custom_id` can't be encoded.
++pub(crate) fn build_notify_action_row(
++    actions: &NotifyActions,
++    destination: &str,
++    text: &str,
++) -> Option<(DiscordActionRow, Vec<(String, ComponentIntent)>)> {
++    let group = Uuid::new_v4().simple().to_string()[..12].to_string();
++    let expires_at = Instant::now() + NOTIFY_ACTION_TTL;
++    let mut buttons = Vec::with_capacity(actions.actions.len());
++    let mut bindings = Vec::with_capacity(actions.actions.len());
++    for (index, action) in actions.actions.iter().enumerate() {
++        let cid = CustomId::new(NOTIFY_ACTION_KIND, format!("{group}.{index}"));
++        let wire = cid.encode()?;
++        buttons.push(button(button_style(action.style), &action.label, cid));
++        bindings.push((
++            wire,
++            ComponentIntent::NotifyAction(Box::new(NotifyActionIntent {
++                group: group.clone(),
++                action_id: action.id.clone(),
++                label: action.label.clone(),
++                callback: actions.callback.clone(),
++                idempotency_key: actions.idempotency_key.clone(),
++                destination: destination.to_string(),
++                text: text.to_string(),
++                expires_at,
++            })),
++        ));
++    }
++    Some((action_row(buttons), bindings))
++}
++
++/// Result of forwarding one click to the callback.
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub(crate) enum CallbackOutcome {
++    /// 2xx, with the response's optional `message`.
++    Done(Option<String>),
++    /// 409 or 410: the alert was already resolved or has expired.
++    Gone(Option<String>),
++    /// Any other status, a timeout, or an unreachable callback. Retryable.
++    Failed(String),
++}
++
++impl CallbackOutcome {
++    /// Whether the message is resolved (buttons removed, single use).
++    pub(crate) fn is_terminal(&self) -> bool {
++        !matches!(self, CallbackOutcome::Failed(_))
++    }
++
++    /// The single line appended to the message text.
++    pub(crate) fn line(&self, label: &str) -> String {
++        match self {
++            CallbackOutcome::Done(Some(message)) => format!("✅ {label} — {message}"),
++            CallbackOutcome::Done(None) => format!("✅ {label}"),
++            CallbackOutcome::Gone(Some(message)) => format!("⚠️ {message}"),
++            CallbackOutcome::Gone(None) => "⚠️ já resolvido ou expirado".to_string(),
++            CallbackOutcome::Failed(reason) => format!("❌ falhou ({reason})"),
++        }
++    }
++}
++
++/// Strip control characters and clip a callback-provided message.
++fn clean_message(raw: &str) -> Option<String> {
++    let cleaned: String = raw
++        .chars()
++        .filter(|c| !c.is_control())
++        .collect::<String>()
++        .trim()
++        .chars()
++        .take(MAX_CALLBACK_MESSAGE_CHARS)
++        .collect();
++    (!cleaned.trim().is_empty()).then(|| cleaned.trim_end().to_string())
++}
++
++async fn read_callback_message(mut resp: reqwest::Response) -> Option<String> {
++    let mut body = Vec::new();
++    while let Ok(Some(chunk)) = resp.chunk().await {
++        body.extend_from_slice(&chunk);
++        if body.len() > MAX_CALLBACK_BODY_BYTES {
++            return None;
++        }
++    }
++    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
++    value
++        .get("message")
++        .and_then(serde_json::Value::as_str)
++        .and_then(clean_message)
++}
++
++/// POST the click to the loopback callback: bearer token, JSON body
++/// `{"actionId", "idempotencyKey"}`, no proxy, no redirects.
++pub(crate) async fn post_callback(
++    intent: &NotifyActionIntent,
++    timeout: Duration,
++) -> CallbackOutcome {
++    let client = match reqwest::Client::builder()
++        .no_proxy()
++        .redirect(reqwest::redirect::Policy::none())
++        .timeout(timeout)
++        .build()
++    {
++        Ok(client) => client,
++        Err(_) => return CallbackOutcome::Failed("unreachable".to_string()),
++    };
++    let body = json!({
++        "actionId": intent.action_id,
++        "idempotencyKey": intent.idempotency_key,
++    });
++    let sent = client
++        .post(intent.callback.url())
++        .bearer_auth(intent.callback.token())
++        .json(&body)
++        .send()
++        .await;
++    match sent {
++        Ok(resp) => {
++            let status = resp.status();
++            if status.is_success() {
++                CallbackOutcome::Done(read_callback_message(resp).await)
++            } else if status == reqwest::StatusCode::CONFLICT || status == reqwest::StatusCode::GONE
++            {
++                CallbackOutcome::Gone(read_callback_message(resp).await)
++            } else {
++                CallbackOutcome::Failed(format!("HTTP {}", status.as_u16()))
++            }
++        }
++        Err(error) if error.is_timeout() => CallbackOutcome::Failed("timeout".to_string()),
++        Err(_) => CallbackOutcome::Failed("unreachable".to_string()),
++    }
++}
++
++/// `text` plus one outcome line, clipping `text` to stay within Discord's
++/// content limit.
++fn outcome_content(text: &str, line: &str) -> String {
++    let budget = MAX_CONTENT_CHARS.saturating_sub(line.chars().count() + 1);
++    let mut base: String = text.chars().take(budget).collect();
++    if base.chars().count() < text.chars().count() {
++        base.pop();
++        base.push('…');
++    }
++    format!("{base}\n{line}")
++}
++
++/// Acknowledge a component click without changing the message yet
++/// (callback type 6, DEFERRED_UPDATE_MESSAGE).
++async fn defer_update(
++    client: &reqwest::Client,
++    api_base: &str,
++    interaction_id: &str,
++    interaction_token: &str,
++) -> anyhow::Result<()> {
++    let url = format!("{api_base}/interactions/{interaction_id}/{interaction_token}/callback");
++    // without_url: transport errors embed the token-bearing URL.
++    let resp = client
++        .post(&url)
++        .json(&json!({ "type": 6 }))
++        .send()
++        .await
++        .map_err(reqwest::Error::without_url)?;
++    crate::util::ensure_success(resp, "notify action defer").await?;
++    Ok(())
++}
++
++/// Edit the message carrying the clicked component. `remove_buttons` sends an
++/// explicit empty `components` array; otherwise the key is omitted so the
++/// buttons stay usable. Mentions are never parsed from callback text.
++async fn edit_original(
++    client: &reqwest::Client,
++    api_base: &str,
++    app_id: &str,
++    interaction_token: &str,
++    content: &str,
++    remove_buttons: bool,
++) -> anyhow::Result<()> {
++    let url = format!("{api_base}/webhooks/{app_id}/{interaction_token}/messages/@original");
++    let mut body = json!({
++        "content": content,
++        "allowed_mentions": { "parse": [] },
++    });
++    if remove_buttons {
++        body["components"] = json!([]);
++    }
++    let resp = client
++        .patch(&url)
++        .json(&body)
++        .send()
++        .await
++        .map_err(reqwest::Error::without_url)?;
++    crate::util::ensure_success(resp, "notify action message edit").await?;
++    Ok(())
++}
++
++/// Interaction identity needed to answer one click.
++pub(crate) struct NotifyClick<'a> {
++    pub(crate) api_base: &'a str,
++    pub(crate) app_id: &'a str,
++    pub(crate) interaction_id: &'a str,
++    pub(crate) interaction_token: &'a str,
++}
++
++/// Handle an authorized click whose intent was already taken from the
++/// registry. Siblings are taken too, so a message has one click in flight;
++/// a retryable failure puts every button back with its original deadline.
++pub(crate) async fn handle_notify_action_click(
++    discord: &reqwest::Client,
++    click: &NotifyClick<'_>,
++    pending: &parking_lot::Mutex<PendingComponents>,
++    custom_id: &str,
++    intent: NotifyActionIntent,
++    callback_timeout: Duration,
++) -> Option<CallbackOutcome> {
++    if let Err(e) = defer_update(
++        discord,
++        click.api_base,
++        click.interaction_id,
++        click.interaction_token,
++    )
++    .await
++    {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
++                .with_attrs(::serde_json::json!({"error": e.to_string()})),
++            "discord notify action defer failed"
++        );
++        pending.lock().register(
++            custom_id.to_string(),
++            ComponentIntent::NotifyAction(Box::new(intent)),
++        );
++        return None;
++    }
++    let siblings = pending.lock().take_notify_group(&intent.group);
++
++    let outcome = post_callback(&intent, callback_timeout).await;
++    let terminal = outcome.is_terminal();
++    ::zeroclaw_log::record!(
++        INFO,
++        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++            .with_outcome(if terminal {
++                ::zeroclaw_log::EventOutcome::Success
++            } else {
++                ::zeroclaw_log::EventOutcome::Failure
++            })
++            .with_attrs(::serde_json::json!({
++                "action_id": intent.action_id,
++                "terminal": terminal,
++            })),
++        "discord notify action forwarded"
++    );
++    let content = outcome_content(&intent.text, &outcome.line(&intent.label));
++    if !terminal {
++        let mut reg = pending.lock();
++        for (id, sibling) in siblings {
++            reg.register(id, sibling);
++        }
++        reg.register(
++            custom_id.to_string(),
++            ComponentIntent::NotifyAction(Box::new(intent)),
++        );
++    }
++    if let Err(e) = edit_original(
++        discord,
++        click.api_base,
++        click.app_id,
++        click.interaction_token,
++        &content,
++        terminal,
++    )
++    .await
++    {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
++                .with_attrs(::serde_json::json!({"error": e.to_string()})),
++            "discord notify action message edit failed"
++        );
++    }
++    Some(outcome)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use wiremock::matchers::{body_json, body_partial_json, header, method, path};
++    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
++    use zeroclaw_api::notify_actions::NotifyAction;
++
++    const CALLBACK_TOKEN: &str = "cb-token-0123456789abcdef0123456789abcdef";
++
++    fn actions(callback_url: &str) -> NotifyActions {
++        NotifyActions {
++            actions: vec![
++                NotifyAction {
++                    id: "once".into(),
++                    label: "Permitir uma vez".into(),
++                    style: NotifyActionStyle::Success,
++                },
++                NotifyAction {
++                    id: "deny".into(),
++                    label: "Negar".into(),
++                    style: NotifyActionStyle::Danger,
++                },
++            ],
++            callback: NotifyCallback::new(callback_url, CALLBACK_TOKEN),
++            idempotency_key: Some("alert-7".into()),
++        }
++    }
++
++    fn register(
++        reg: &parking_lot::Mutex<PendingComponents>,
++        actions: &NotifyActions,
++    ) -> Vec<(String, NotifyActionIntent)> {
++        let (_, bindings) = build_notify_action_row(actions, "chan-1", "Pedido de acesso").unwrap();
++        let mut out = Vec::new();
++        let mut guard = reg.lock();
++        for (wire, intent) in bindings {
++            if let ComponentIntent::NotifyAction(action) = &intent {
++                out.push((wire.clone(), (**action).clone()));
++            }
++            guard.register(wire, intent);
++        }
++        out
++    }
++
++    async fn discord_mock() -> MockServer {
++        let server = MockServer::start().await;
++        Mock::given(method("POST"))
++            .and(path("/interactions/i1/itok/callback"))
++            .and(body_json(json!({ "type": 6 })))
++            .respond_with(ResponseTemplate::new(204))
++            .mount(&server)
++            .await;
++        server
++    }
++
++    async fn click(
++        discord: &MockServer,
++        reg: &parking_lot::Mutex<PendingComponents>,
++        wire: &str,
++        timeout: Duration,
++    ) -> Option<CallbackOutcome> {
++        let intent = match reg.lock().take(wire) {
++            Some(ComponentIntent::NotifyAction(intent)) => *intent,
++            other => panic!("expected a live notify action, got {other:?}"),
++        };
++        let base = discord.uri();
++        handle_notify_action_click(
++            &reqwest::Client::new(),
++            &NotifyClick {
++                api_base: &base,
++                app_id: "app1",
++                interaction_id: "i1",
++                interaction_token: "itok",
++            },
++            reg,
++            wire,
++            intent,
++            timeout,
++        )
++        .await
++    }
++
++    fn edits(requests: &[Request]) -> Vec<serde_json::Value> {
++        requests
++            .iter()
++            .filter(|r| r.method.as_str() == "PATCH")
++            .map(|r| serde_json::from_slice(&r.body).unwrap())
++            .collect()
++    }
++
++    #[test]
++    fn notify_action_row_renders_buttons_from_actions() {
++        let actions = actions("http://127.0.0.1:9/cb");
++        let (row, bindings) = build_notify_action_row(&actions, "chan-1", "text").unwrap();
++        let api = row.to_api().unwrap();
++        let buttons = api["components"].as_array().unwrap();
++        assert_eq!(buttons.len(), 2);
++        assert_eq!(buttons[0]["label"], "Permitir uma vez");
++        assert_eq!(buttons[0]["style"], 3);
++        assert_eq!(buttons[1]["label"], "Negar");
++        assert_eq!(buttons[1]["style"], 4);
++        assert_eq!(bindings.len(), 2);
++        // The wire id is a routing key only: no action id, url, or token.
++        for (wire, intent) in &bindings {
++            assert!(wire.starts_with("zc1|nfy|"));
++            assert!(!wire.contains(CALLBACK_TOKEN) && !wire.contains("once"));
++            let ComponentIntent::NotifyAction(intent) = intent else {
++                panic!("notify intent expected");
++            };
++            assert_eq!(intent.destination, "chan-1");
++        }
++        assert_eq!(buttons[0]["custom_id"], bindings[0].0.as_str());
++    }
++
++    #[tokio::test]
++    async fn notify_action_click_posts_callback_and_resolves_message_once() {
++        let callback = MockServer::start().await;
++        Mock::given(method("POST"))
++            .and(path("/cb"))
++            .and(header("authorization", format!("Bearer {CALLBACK_TOKEN}").as_str()))
++            .and(header("content-type", "application/json"))
++            .and(body_json(json!({ "actionId": "once", "idempotencyKey": "alert-7" })))
++            .respond_with(
++                ResponseTemplate::new(200).set_body_json(json!({ "message": "ok\u{7}, liberado" })),
++            )
++            .expect(1)
++            .mount(&callback)
++            .await;
++        let discord = discord_mock().await;
++        Mock::given(method("PATCH"))
++            .and(path("/webhooks/app1/itok/messages/@original"))
++            .respond_with(ResponseTemplate::new(200))
++            .mount(&discord)
++            .await;
++
++        let reg = parking_lot::Mutex::new(PendingComponents::default());
++        let ids = register(&reg, &actions(&format!("{}/cb", callback.uri())));
++        let outcome = click(&discord, &reg, &ids[0].0, NOTIFY_CALLBACK_TIMEOUT).await;
++        assert_eq!(outcome, Some(CallbackOutcome::Done(Some("ok, liberado".into()))));
++
++        let edits = edits(&discord.received_requests().await.unwrap());
++        assert_eq!(edits.len(), 1);
++        assert_eq!(
++            edits[0]["content"],
++            "Pedido de acesso\n✅ Permitir uma vez — ok, liberado"
++        );
++        assert_eq!(edits[0]["components"], json!([]));
++        assert_eq!(edits[0]["allowed_mentions"], json!({ "parse": [] }));
++        // Single use: neither button of the message resolves any more.
++        assert!(reg.lock().take(&ids[0].0).is_none());
++        assert!(reg.lock().take(&ids[1].0).is_none());
++    }
++
++    #[tokio::test]
++    async fn notify_action_conflict_and_gone_resolve_with_warning() {
++        for (status, body, line) in [
++            (409, json!({ "message": "já aprovado" }), "⚠️ já aprovado"),
++            (410, json!({}), "⚠️ já resolvido ou expirado"),
++        ] {
++            let callback = MockServer::start().await;
++            Mock::given(method("POST"))
++                .respond_with(ResponseTemplate::new(status).set_body_json(body))
++                .expect(1)
++                .mount(&callback)
++                .await;
++            let discord = discord_mock().await;
++            Mock::given(method("PATCH"))
++                .and(body_partial_json(json!({ "components": [] })))
++                .respond_with(ResponseTemplate::new(200))
++                .expect(1)
++                .mount(&discord)
++                .await;
++            let reg = parking_lot::Mutex::new(PendingComponents::default());
++            let ids = register(&reg, &actions(&format!("{}/cb", callback.uri())));
++            let outcome = click(&discord, &reg, &ids[1].0, NOTIFY_CALLBACK_TIMEOUT)
++                .await
++                .unwrap();
++            assert!(outcome.is_terminal());
++            let edits = edits(&discord.received_requests().await.unwrap());
++            assert_eq!(edits[0]["content"], format!("Pedido de acesso\n{line}"));
++            assert!(reg.lock().take(&ids[0].0).is_none());
++        }
++    }
++
++    #[tokio::test]
++    async fn notify_action_failure_keeps_buttons_for_retry() {
++        let callback = MockServer::start().await;
++        Mock::given(method("POST"))
++            .respond_with(ResponseTemplate::new(500))
++            .up_to_n_times(1)
++            .mount(&callback)
++            .await;
++        Mock::given(method("POST"))
++            .respond_with(ResponseTemplate::new(204))
++            .mount(&callback)
++            .await;
++        let discord = discord_mock().await;
++        Mock::given(method("PATCH"))
++            .respond_with(ResponseTemplate::new(200))
++            .mount(&discord)
++            .await;
++        let reg = parking_lot::Mutex::new(PendingComponents::default());
++        let ids = register(&reg, &actions(&format!("{}/cb", callback.uri())));
++
++        let first = click(&discord, &reg, &ids[0].0, NOTIFY_CALLBACK_TIMEOUT).await;
++        assert_eq!(first, Some(CallbackOutcome::Failed("HTTP 500".into())));
++        let failed_edit = edits(&discord.received_requests().await.unwrap());
++        assert_eq!(failed_edit[0]["content"], "Pedido de acesso\n❌ falhou (HTTP 500)");
++        assert!(
++            failed_edit[0].get("components").is_none(),
++            "a failed callback keeps the buttons"
++        );
++
++        // Retry the OTHER button: still live, and the success line replaces
++        // the failure line instead of stacking under it.
++        let second = click(&discord, &reg, &ids[1].0, NOTIFY_CALLBACK_TIMEOUT).await;
++        assert_eq!(second, Some(CallbackOutcome::Done(None)));
++        let all = edits(&discord.received_requests().await.unwrap());
++        assert_eq!(all[1]["content"], "Pedido de acesso\n✅ Negar");
++        assert!(reg.lock().take(&ids[0].0).is_none());
++        assert_eq!(callback.received_requests().await.unwrap().len(), 2);
++    }
++
++    #[tokio::test]
++    async fn notify_action_timeout_and_unreachable_are_retryable() {
++        let callback = MockServer::start().await;
++        Mock::given(method("POST"))
++            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(2)))
++            .mount(&callback)
++            .await;
++        let reg = parking_lot::Mutex::new(PendingComponents::default());
++        let ids = register(&reg, &actions(&format!("{}/cb", callback.uri())));
++        let intent = ids[0].1.clone();
++        assert_eq!(
++            post_callback(&intent, Duration::from_millis(200)).await,
++            CallbackOutcome::Failed("timeout".into())
++        );
++
++        // A loopback port with no listener.
++        let port = {
++            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            listener.local_addr().unwrap().port()
++        };
++        let mut unreachable = intent.clone();
++        unreachable.callback = NotifyCallback::new(format!("http://127.0.0.1:{port}/cb"), CALLBACK_TOKEN);
++        assert_eq!(
++            post_callback(&unreachable, NOTIFY_CALLBACK_TIMEOUT).await,
++            CallbackOutcome::Failed("unreachable".into())
++        );
++    }
++
++    #[tokio::test]
++    async fn notify_action_redirect_is_not_followed() {
++        let callback = MockServer::start().await;
++        Mock::given(method("POST"))
++            .and(path("/cb"))
++            .respond_with(ResponseTemplate::new(307).insert_header("location", "/elsewhere"))
++            .mount(&callback)
++            .await;
++        Mock::given(method("POST"))
++            .and(path("/elsewhere"))
++            .respond_with(ResponseTemplate::new(200))
++            .expect(0)
++            .mount(&callback)
++            .await;
++        let reg = parking_lot::Mutex::new(PendingComponents::default());
++        let ids = register(&reg, &actions(&format!("{}/cb", callback.uri())));
++        assert_eq!(
++            post_callback(&ids[0].1, NOTIFY_CALLBACK_TIMEOUT).await,
++            CallbackOutcome::Failed("HTTP 307".into())
++        );
++    }
++
++    #[test]
++    fn notify_action_entries_expire_after_their_deadline() {
++        let reg = parking_lot::Mutex::new(PendingComponents::default());
++        let mut ids = register(&reg, &actions("http://127.0.0.1:9/cb"));
++        // Live well past the generic 15-minute component TTL...
++        assert!(ids[0].1.expires_at > Instant::now() + Duration::from_secs(23 * 60 * 60));
++        // ...and refused once the deadline has passed.
++        let (wire, mut intent) = ids.remove(0);
++        intent.expires_at = Instant::now() - Duration::from_secs(1);
++        reg.lock()
++            .register(wire.clone(), ComponentIntent::NotifyAction(Box::new(intent)));
++        assert!(reg.lock().take(&wire).is_none(), "expired click refused");
++    }
++
++    #[test]
++    fn notify_outcome_content_stays_within_discord_limit() {
++        let long = "a".repeat(MAX_CONTENT_CHARS);
++        let content = outcome_content(&long, "✅ ok");
++        assert_eq!(content.chars().count(), MAX_CONTENT_CHARS);
++        assert!(content.ends_with("…\n✅ ok"));
++        assert_eq!(
++            clean_message(&format!("{}\n", "x".repeat(300))).map(|m| m.chars().count()),
++            Some(MAX_CALLBACK_MESSAGE_CHARS)
++        );
++        assert_eq!(clean_message(" \u{1b} "), None);
++    }
++}
+diff --git a/crates/zeroclaw-channels/src/discord/pending.rs b/crates/zeroclaw-channels/src/discord/pending.rs
+index b3073587a..0a9fef66e 100644
+--- a/crates/zeroclaw-channels/src/discord/pending.rs
++++ b/crates/zeroclaw-channels/src/discord/pending.rs
+@@ -25,6 +25,22 @@ pub(crate) enum ComponentIntent {
+         token: String,
+         decision: super::approval::ApprovalDecision,
+     },
++    /// Local patch: a `POST /api/notify` action button whose click is
++    /// forwarded to the caller's loopback callback. Boxed: it carries the
++    /// notification text and callback, much larger than the other intents.
++    NotifyAction(Box<super::notify_actions::NotifyActionIntent>),
++}
++
++impl ComponentIntent {
++    /// Whether a component registered at `created` is still live. Notify
++    /// actions carry their own 24 h deadline (the alert outlives Discord's
++    /// 15 min followup window: each click brings a fresh interaction token).
++    fn is_live(&self, created: Instant) -> bool {
++        match self {
++            ComponentIntent::NotifyAction(action) => Instant::now() < action.expires_at,
++            _ => created.elapsed() < COMPONENT_TTL,
++        }
++    }
+ }
+ 
+ struct Entry {
+@@ -32,6 +48,12 @@ struct Entry {
+     created: Instant,
+ }
+ 
++impl Entry {
++    fn is_live(&self) -> bool {
++        self.intent.is_live(self.created)
++    }
++}
++
+ /// Channel-local registry of live components, keyed by the full `custom_id`
+ /// (already a `zc1` token). Single-use: `take` removes the entry.
+ #[derive(Default)]
+@@ -60,7 +82,7 @@ impl PendingComponents {
+     /// (forged/stale → the caller fails closed).
+     pub(crate) fn take(&mut self, custom_id: &str) -> Option<ComponentIntent> {
+         let entry = self.entries.remove(custom_id)?;
+-        (entry.created.elapsed() < COMPONENT_TTL).then_some(entry.intent)
++        entry.is_live().then_some(entry.intent)
+     }
+ 
+     /// Consume a live intent only when the caller's synchronous predicate
+@@ -79,9 +101,31 @@ impl PendingComponents {
+         matches.then(|| self.take(custom_id)).flatten()
+     }
+ 
++    /// Remove and return every live sibling of a notify-action group (the
++    /// other buttons of the same message), so only one click of a message is
++    /// in flight and a resolved message's buttons stop working.
++    pub(crate) fn take_notify_group(&mut self, group: &str) -> Vec<(String, ComponentIntent)> {
++        self.sweep();
++        let ids: Vec<String> = self
++            .entries
++            .iter()
++            .filter(|(_, e)| {
++                matches!(&e.intent, ComponentIntent::NotifyAction(a) if a.group == group)
++            })
++            .map(|(id, _)| id.clone())
++            .collect();
++        ids.into_iter()
++            .filter_map(|id| self.entries.remove(&id).map(|e| (id, e.intent)))
++            .collect()
++    }
++
++    /// Drop every component of a notify-action group (send failed).
++    pub(crate) fn remove_notify_group(&mut self, group: &str) {
++        self.take_notify_group(group);
++    }
++
+     fn sweep(&mut self) {
+-        self.entries
+-            .retain(|_, e| e.created.elapsed() < COMPONENT_TTL);
++        self.entries.retain(|_, e| e.is_live());
+     }
+ }
+ 
+diff --git a/crates/zeroclaw-channels/src/orchestrator/mod.rs b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+index 0d572b3ce..a293d37f8 100644
+--- a/crates/zeroclaw-channels/src/orchestrator/mod.rs
++++ b/crates/zeroclaw-channels/src/orchestrator/mod.rs
+@@ -9941,6 +9941,49 @@ async fn process_channel_message_body(
+             .is_some_and(|turns| !turns.is_empty())
+     };
+ 
++    // Local patch: `[mcp.session_context]`, fetched by the harness when the
++    // conversation starts (and cached for it) through this agent's connected
++    // MCP tools. Resolved before the user turn is persisted so a required
++    // failure leaves the conversation untouched.
++    let session_context_disabled = zeroclaw_config::schema::McpSessionContextConfig::default();
++    let session_context_config = if ctx.prompt_config.mcp.enabled {
++        &ctx.prompt_config.mcp.session_context
++    } else {
++        &session_context_disabled
++    };
++    let session_context = match zeroclaw_runtime::agent::session_context::for_channel_turn(
++        session_context_config,
++        route.model_provider.as_str(),
++        ctx.agent_alias.as_str(),
++        &history_key,
++        !had_prior_history,
++        ctx.tools_registry.as_ref(),
++    )
++    .await
++    {
++        Ok(text) => text,
++        Err(err) => {
++            let message = channel_runtime_cli_string_with_args(
++                "channel-runtime-session-context-failed",
++                &[("error", format!("{err:#}").as_str())],
++            );
++            if let Some(channel) = target_channel.as_ref() {
++                let _ = channel
++                    .send(&SendMessage::reply_to(&msg, message).suppress_voice())
++                    .await;
++            }
++            reconcile_early_ack(
++                ctx.as_ref(),
++                &msg,
++                target_channel.as_ref(),
++                early_ack_task,
++                Some("\u{26A0}\u{FE0F}"),
++            )
++            .await;
++            return;
++        }
++    };
++
+     // Preserve the dated user turn verbatim before the LLM call so interrupted
+     // requests keep the same temporal context as CLI turns. History stores the
+     // full content for every marker type so a later turn can re-load it.
+@@ -10059,6 +10102,10 @@ async fn process_channel_message_body(
+             let _ = write!(system_prompt, "\n\n{peer_map}");
+         }
+     }
++    zeroclaw_runtime::agent::session_context::append_section(
++        &mut system_prompt,
++        session_context.as_deref(),
++    );
+     // NOTE: memory_context is intentionally NOT appended to the system prompt
+     // here — it carries per-turn data that would invalidate the provider-side
+     // prompt cache The preamble below carries it into the outgoing
+@@ -18753,6 +18800,40 @@ pub async fn deliver_announcement(
+     Ok(())
+ }
+ 
++/// Local patch: deliver an actionable notification (`POST /api/notify` with
++/// `actions`). Buttons are only rendered by the LIVE channel instance from the
++/// channel registry, because its interaction listener owns the component
++/// registry that resolves the clicks; a per-send channel built from config
++/// would emit dead buttons. Returns `Ok(true)` when buttons were sent and
++/// `Ok(false)` when `output` went out as plain text (channel without native
++/// buttons, or no live instance).
++pub async fn deliver_announcement_with_actions(
++    config: &zeroclaw_config::schema::Config,
++    channel: &str,
++    target: &str,
++    output: &str,
++    actions: &zeroclaw_api::notify_actions::NotifyActions,
++) -> anyhow::Result<bool> {
++    let live = CRON_CHANNEL_REGISTRY
++        .read()
++        .unwrap_or_else(|e| e.into_inner())
++        .as_ref()
++        .and_then(|registry| registry.get(channel.to_ascii_lowercase().as_str()).cloned());
++    if let Some(ch) = live {
++        let safe_output = redact_channel_outbound_leaks(
++            output,
++            &config.security.leak_detection,
++            outbound_content_format_for_channel(config, channel),
++        );
++        let safe_output = ensure_nonempty_channel_reply(safe_output, output, channel, target);
++        if ch.send_notify_actions(target, &safe_output, actions).await? {
++            return Ok(true);
++        }
++    }
++    deliver_announcement(config, channel, target, None, output).await?;
++    Ok(false)
++}
++
+ // ── Concurrent persist lock test ─────────────────────────
+ // Lives outside `mod tests` so it has direct access to private parent items.
+ 
+@@ -23240,6 +23321,108 @@ temperature = 0.3
+         );
+     }
+ 
++    /// Local patch: records plain sends and, when `buttons`, accepts
++    /// `send_notify_actions` like the Discord channel does.
++    struct NotifyRecorder {
++        buttons: bool,
++        plain: std::sync::Mutex<Vec<String>>,
++        actionable: std::sync::Mutex<Vec<String>>,
++    }
++
++    impl ::zeroclaw_api::attribution::Attributable for NotifyRecorder {
++        fn role(&self) -> ::zeroclaw_api::attribution::Role {
++            ::zeroclaw_api::attribution::Role::Channel(
++                ::zeroclaw_api::attribution::ChannelKind::Webhook,
++            )
++        }
++        fn alias(&self) -> &str {
++            "alerts"
++        }
++    }
++
++    #[async_trait::async_trait]
++    impl Channel for NotifyRecorder {
++        fn name(&self) -> &str {
++            "webhook"
++        }
++        async fn send(&self, message: &zeroclaw_api::channel::SendMessage) -> anyhow::Result<()> {
++            self.plain.lock().unwrap().push(message.content.clone());
++            Ok(())
++        }
++        async fn listen(
++            &self,
++            _tx: tokio::sync::mpsc::Sender<zeroclaw_api::channel::ChannelMessage>,
++        ) -> anyhow::Result<()> {
++            Ok(())
++        }
++        async fn send_notify_actions(
++            &self,
++            _recipient: &str,
++            text: &str,
++            _actions: &zeroclaw_api::notify_actions::NotifyActions,
++        ) -> anyhow::Result<bool> {
++            if self.buttons {
++                self.actionable.lock().unwrap().push(text.to_string());
++            }
++            Ok(self.buttons)
++        }
++    }
++
++    #[tokio::test]
++    async fn notify_actions_use_live_buttons_or_fall_back_to_plain_text() {
++        let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
++        let previous = CRON_CHANNEL_REGISTRY
++            .read()
++            .unwrap_or_else(|e| e.into_inner())
++            .clone();
++        let _restore = CronChannelRegistryRestore(previous);
++        let config = Config::default();
++        let actions = zeroclaw_api::notify_actions::NotifyActions {
++            actions: vec![zeroclaw_api::notify_actions::NotifyAction {
++                id: "once".into(),
++                label: "Permitir".into(),
++                style: zeroclaw_api::notify_actions::NotifyActionStyle::Success,
++            }],
++            callback: zeroclaw_api::notify_actions::NotifyCallback::new(
++                "http://127.0.0.1:9/cb",
++                "t".repeat(40),
++            ),
++            idempotency_key: None,
++        };
++        for buttons in [true, false] {
++            let recorder = Arc::new(NotifyRecorder {
++                buttons,
++                plain: std::sync::Mutex::new(Vec::new()),
++                actionable: std::sync::Mutex::new(Vec::new()),
++            });
++            let channel: Arc<dyn Channel> = recorder.clone();
++            let (_published, _lease) = publish_cron_channel_registry(&[ConfiguredChannel {
++                display_name: "Webhook",
++                alias: Some("alerts".to_string()),
++                channel,
++            }]);
++            let rendered = deliver_announcement_with_actions(
++                &config,
++                "webhook.alerts",
++                "dest",
++                "Pedido",
++                &actions,
++            )
++            .await
++            .unwrap();
++            assert_eq!(rendered, buttons);
++            let plain = recorder.plain.lock().unwrap().clone();
++            let actionable = recorder.actionable.lock().unwrap().clone();
++            if buttons {
++                assert_eq!(actionable, vec!["Pedido".to_string()]);
++                assert!(plain.is_empty());
++            } else {
++                assert_eq!(plain, vec!["Pedido".to_string()]);
++                assert!(actionable.is_empty());
++            }
++        }
++    }
++
+     #[tokio::test]
+     async fn daemon_factory_applies_type_bindings_singleton_keys_and_fallbacks() {
+         let _serial = STARTUP_REGISTRY_TEST_LOCK.lock().await;
 diff --git a/crates/zeroclaw-config/src/providers.rs b/crates/zeroclaw-config/src/providers.rs
 index 992a8679d..5c869de5b 100644
 --- a/crates/zeroclaw-config/src/providers.rs
@@ -450,10 +1698,10 @@ index 992a8679d..5c869de5b 100644
              (telnyx, "telnyx", TelnyxModelProviderConfig),
              (together, "together", TogetherModelProviderConfig),
 diff --git a/crates/zeroclaw-config/src/schema.rs b/crates/zeroclaw-config/src/schema.rs
-index 53dfe7a26..7b41d0b31 100644
+index 53dfe7a26..2f5052d37 100644
 --- a/crates/zeroclaw-config/src/schema.rs
 +++ b/crates/zeroclaw-config/src/schema.rs
-@@ -3441,6 +3441,62 @@ pub struct AntigravityCliModelProviderConfig {
+@@ -3441,6 +3441,86 @@ pub struct AntigravityCliModelProviderConfig {
      pub max_acp_stdout_bytes: Option<usize>,
  }
  
@@ -474,7 +1722,7 @@ index 53dfe7a26..7b41d0b31 100644
 +    Reject,
 +}
 +
-+#[derive(Debug, Clone, Default, Serialize, Deserialize, Configurable)]
++#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
 +#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 +#[prefix = "providers.models.opencode_acp"]
 +/// OpenCode driven over ACP (`opencode acp`). Local patch.
@@ -511,12 +1759,36 @@ index 53dfe7a26..7b41d0b31 100644
 +    /// Register the read-only `opencode_sessions` tool for this alias.
 +    #[serde(default)]
 +    pub sessions_tool: bool,
++    /// Forward the stdio MCP servers that ZeroClaw grants (through
++    /// `mcp_bundles`) to the agents using this alias into the OpenCode
++    /// sessions it creates or loads, as ACP `mcpServers` named
++    /// `<name>-zeroclaw` so they never replace an OpenCode server of the same
++    /// name. Only each server's configured `env` entries are forwarded.
++    /// Ignored while `[mcp] enabled = false`. Defaults to true.
++    #[serde(default = "default_true")]
++    pub forward_mcp_servers: bool,
++}
++
++impl Default for OpenCodeAcpModelProviderConfig {
++    fn default() -> Self {
++        Self {
++            base: ModelProviderConfig::default(),
++            binary_path: None,
++            working_directory: String::new(),
++            env_passthrough: Vec::new(),
++            permission: OpenCodeAcpPermissionMode::default(),
++            permission_timeout_secs: None,
++            agent: None,
++            sessions_tool: false,
++            forward_mcp_servers: true,
++        }
++    }
 +}
 +
  // ── LMStudio (local default) ──
  
  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-@@ -4125,6 +4181,7 @@ impl_default_family_endpoint! {
+@@ -4125,6 +4205,7 @@ impl_default_family_endpoint! {
      GeminiCliModelProviderConfig,
      GrokCliModelProviderConfig,
      AntigravityCliModelProviderConfig,
@@ -524,7 +1796,121 @@ index 53dfe7a26..7b41d0b31 100644
      LmstudioModelProviderConfig,
      LlamacppModelProviderConfig,
      SglangModelProviderConfig,
-@@ -8355,6 +8412,32 @@ impl Default for PeripheralBoardConfig {
+@@ -6422,6 +6503,105 @@ pub struct McpConfig {
+     #[nested]
+     #[natural_key = "name"]
+     pub servers: Vec<McpServerConfig>,
++    /// Session context hook (`[mcp.session_context]`). Local patch.
++    #[tab(Settings)]
++    #[serde(default)]
++    #[nested]
++    pub session_context: McpSessionContextConfig,
++}
++
++/// Default refusal limit for session context text, in bytes.
++pub const MCP_SESSION_CONTEXT_DEFAULT_MAX_BYTES: usize = 20_000;
++
++fn default_mcp_session_context_max_bytes() -> usize {
++    MCP_SESSION_CONTEXT_DEFAULT_MAX_BYTES
++}
++
++/// Session context from an MCP tool (`[mcp.session_context]`). Local patch.
++///
++/// When enabled, the harness (never the model) calls `tool` on the
++/// configured `server` once when a conversation starts, through the agent's
++/// already-connected MCP tools (`<server>__<tool>`, so the agent must be
++/// granted the server through `mcp_bundles`), and adds the text to the system
++/// prompt as its own section for that conversation. Not injected for sessions
++/// without memory (`exclude_memory`) nor for agents on the `opencode_acp`
++/// provider, which runs its own system prompt. Off by default.
++#[derive(Debug, Clone, Serialize, Deserialize, Configurable)]
++#[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
++#[prefix = "mcp.session_context"]
++pub struct McpSessionContextConfig {
++    /// Call the tool at the start of each conversation.
++    #[serde(default)]
++    pub enabled: bool,
++    /// Name of an `[[mcp.servers]]` entry.
++    #[serde(default)]
++    pub server: String,
++    /// Tool name on that server (without the `<server>__` prefix).
++    #[serde(default)]
++    pub tool: String,
++    /// JSON object passed as the tool arguments (default `{}`).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub arguments: Option<serde_json::Value>,
++    /// Text longer than this many bytes is refused, never truncated.
++    #[serde(default = "default_mcp_session_context_max_bytes")]
++    pub max_bytes: usize,
++    /// When true, a failed or refused call fails the turn with a clear error;
++    /// when false it is logged and the conversation continues without it.
++    #[serde(default)]
++    pub required: bool,
++}
++
++impl Default for McpSessionContextConfig {
++    fn default() -> Self {
++        Self {
++            enabled: false,
++            server: String::new(),
++            tool: String::new(),
++            arguments: None,
++            max_bytes: MCP_SESSION_CONTEXT_DEFAULT_MAX_BYTES,
++            required: false,
++        }
++    }
++}
++
++impl McpSessionContextConfig {
++    /// The agent-visible MCP tool name (`<server>__<tool>`).
++    pub fn tool_name(&self) -> String {
++        format!("{}__{}", self.server.trim(), self.tool.trim())
++    }
++
++    /// Tool arguments, `{}` when unset.
++    pub fn tool_arguments(&self) -> serde_json::Value {
++        self.arguments
++            .clone()
++            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()))
++    }
++}
++
++/// Validate `[mcp.session_context]` against the configured servers.
++fn validate_mcp_session_context(config: &McpConfig) -> Result<()> {
++    let context = &config.session_context;
++    if !context.enabled {
++        return Ok(());
++    }
++    let server = context.server.trim();
++    if server.is_empty() || context.tool.trim().is_empty() {
++        anyhow::bail!("mcp.session_context requires non-empty server and tool when enabled");
++    }
++    if !config.servers.iter().any(|s| s.name.trim() == server) {
++        anyhow::bail!("mcp.session_context.server {server:?} is not an [[mcp.servers]] entry");
++    }
++    if context
++        .arguments
++        .as_ref()
++        .is_some_and(|arguments| !arguments.is_object())
++    {
++        anyhow::bail!("mcp.session_context.arguments must be a JSON object");
++    }
++    if context.max_bytes == 0 {
++        anyhow::bail!("mcp.session_context.max_bytes must be greater than 0");
++    }
++    Ok(())
+ }
+ 
+ fn default_mcp_enabled() -> bool {
+@@ -6438,6 +6618,7 @@ impl Default for McpConfig {
+             enabled: default_mcp_enabled(),
+             deferred_loading: default_deferred_loading(),
+             servers: Vec::new(),
++            session_context: McpSessionContextConfig::default(),
+         }
+     }
+ }
+@@ -8355,6 +8536,32 @@ impl Default for PeripheralBoardConfig {
  /// this bound keeps timer construction portable across supported targets.
  pub const GATEWAY_WEBSOCKET_PING_INTERVAL_MAX_SECS: u64 = 86_400;
  
@@ -557,7 +1943,7 @@ index 53dfe7a26..7b41d0b31 100644
  /// Gateway server configuration (`[gateway]` section).
  ///
  /// Controls the HTTP gateway for webhook and pairing endpoints.
-@@ -8491,6 +8574,13 @@ pub struct GatewayConfig {
+@@ -8491,6 +8698,13 @@ pub struct GatewayConfig {
      #[nested]
      pub dashboard_sign_in: DashboardSignInConfig,
  
@@ -571,7 +1957,7 @@ index 53dfe7a26..7b41d0b31 100644
      /// Path to the web dashboard `dist` directory. When set, the gateway
      /// serves the compiled frontend from the filesystem instead of requiring
      /// it to be embedded in the binary. Accepts absolute paths or paths
-@@ -8616,6 +8706,7 @@ impl Default for GatewayConfig {
+@@ -8616,6 +8830,7 @@ impl Default for GatewayConfig {
              pairing_code: PairingCodePolicy::default(),
              pairing_dashboard: PairingDashboardConfig::default(),
              dashboard_sign_in: DashboardSignInConfig::default(),
@@ -579,7 +1965,15 @@ index 53dfe7a26..7b41d0b31 100644
              web_dist_dir: None,
              tls: None,
              request_timeout_secs: default_gateway_request_timeout_secs(),
-@@ -36552,6 +36643,74 @@ auto_save = true
+@@ -12211,6 +12426,7 @@ fn validate_plugin_channel_instances(config: &ChannelsConfig) -> Result<()> {
+ }
+ 
+ fn validate_mcp_config(config: &McpConfig) -> Result<()> {
++    validate_mcp_session_context(config)?;
+     let mut seen_names = std::collections::HashSet::new();
+     for (i, server) in config.servers.iter().enumerate() {
+         let name = server.name.trim();
+@@ -36552,6 +36768,82 @@ auto_save = true
          assert_eq!(parsed.max_acp_stdout_bytes, Some(8_388_608));
      }
  
@@ -634,6 +2028,8 @@ index 53dfe7a26..7b41d0b31 100644
 +        assert_eq!(alias.permission, OpenCodeAcpPermissionMode::Ask);
 +        assert_eq!(alias.permission_timeout_secs, Some(300));
 +        assert!(alias.sessions_tool);
++        assert!(alias.forward_mcp_servers, "MCP forwarding defaults to on");
++        assert!(OpenCodeAcpModelProviderConfig::default().forward_mcp_servers);
 +        assert_eq!(alias.base.timeout_secs, Some(86_400));
 +        assert_eq!(
 +            alias.env_passthrough,
@@ -649,12 +2045,18 @@ index 53dfe7a26..7b41d0b31 100644
 +            "working_directory = \"/home/example\"\npermission = \"allow\"",
 +        );
 +        assert!(unknown.is_err(), "only ask/reject permission modes exist");
++
++        let opted_out = toml::from_str::<OpenCodeAcpModelProviderConfig>(
++            "working_directory = \"/home/example\"\nforward_mcp_servers = false",
++        )
++        .expect("forward_mcp_servers parses");
++        assert!(!opted_out.forward_mcp_servers);
 +    }
 +
      #[test]
      async fn retired_gemini_cli_provider_fails_validation_with_migration_path() {
          let mut config = Config::default();
-@@ -40338,6 +40497,7 @@ allowed_numbers = ["+1", "+2"]
+@@ -40338,6 +40630,7 @@ allowed_numbers = ["+1", "+2"]
              pairing_code: PairingCodePolicy::default(),
              pairing_dashboard: PairingDashboardConfig::default(),
              dashboard_sign_in: DashboardSignInConfig::default(),
@@ -662,12 +2064,66 @@ index 53dfe7a26..7b41d0b31 100644
              web_dist_dir: None,
              tls: None,
              request_timeout_secs: 30,
+@@ -46442,6 +46735,53 @@ high_entropy_tokens = false
+         }
+     }
+ 
++    #[test]
++    async fn mcp_session_context_parses_and_validates() {
++        let cfg: McpConfig = toml::from_str(
++            r#"
++enabled = true
++[[servers]]
++name = "optmem"
++command = "/usr/bin/python3"
++[session_context]
++enabled = true
++server = "optmem"
++tool = "optmem_wake"
++arguments = { part = 1 }
++required = true
++"#,
++        )
++        .expect("session_context parses");
++        let context = &cfg.session_context;
++        assert!(context.enabled && context.required);
++        assert_eq!(context.tool_name(), "optmem__optmem_wake");
++        assert_eq!(context.tool_arguments(), serde_json::json!({"part": 1}));
++        assert_eq!(context.max_bytes, MCP_SESSION_CONTEXT_DEFAULT_MAX_BYTES);
++        assert!(validate_mcp_config(&cfg).is_ok());
++
++        let defaults = McpConfig::default().session_context;
++        assert!(!defaults.enabled && !defaults.required);
++        assert_eq!(defaults.tool_arguments(), serde_json::json!({}));
++
++        type Break = fn(&mut McpSessionContextConfig);
++        let broken: [(&str, Break); 4] = [
++            ("unknown server", |c| c.server = "other".into()),
++            ("empty tool", |c| c.tool = " ".into()),
++            ("non-object arguments", |c| c.arguments = Some(serde_json::json!([1]))),
++            ("zero max_bytes", |c| c.max_bytes = 0),
++        ];
++        for (case, mutate) in broken {
++            let mut bad = cfg.clone();
++            mutate(&mut bad.session_context);
++            assert!(validate_mcp_config(&bad).is_err(), "{case}");
++        }
++        // Disabled blocks are not validated.
++        let mut disabled = cfg.clone();
++        disabled.session_context.enabled = false;
++        disabled.session_context.server = "other".into();
++        assert!(validate_mcp_config(&disabled).is_ok());
++    }
++
+     #[test]
+     async fn validate_mcp_config_empty_servers_ok() {
+         let cfg = McpConfig::default();
 diff --git a/crates/zeroclaw-gateway/src/api_notify.rs b/crates/zeroclaw-gateway/src/api_notify.rs
 new file mode 100644
-index 000000000..3fdeda13d
+index 000000000..404cf0e0f
 --- /dev/null
 +++ b/crates/zeroclaw-gateway/src/api_notify.rs
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,727 @@
 +//! `POST /api/notify` — deterministic loopback notification (local patch).
 +//!
 +//! Sends caller text verbatim through the channel and recipient configured in
@@ -679,6 +2135,13 @@ index 000000000..3fdeda13d
 +//!   checked exactly like `/webhook` (shared webhook and auth rate limits);
 +//! - 404 unless both `channel` and `recipient` are configured;
 +//! - `idempotencyKey` deduplicates through the webhook idempotency store.
++//!
++//! Optional actionable form: `actions` (1..5 buttons) plus a loopback
++//! `callback` `{url, token}`. A click by an authorized human is POSTed to the
++//! callback with `Authorization: Bearer <token>` and
++//! `{"actionId", "idempotencyKey"}`. Channels without native buttons (or
++//! without a live instance) receive the text only, reported as
++//! `{"status":"sent","actions":false}`. The callback token is never logged.
 +
 +use super::{
 +    AppState, RATE_LIMIT_WINDOW_SECS, client_key_from_request, idempotency_storage_key,
@@ -691,8 +2154,12 @@ index 000000000..3fdeda13d
 +    response::{IntoResponse, Response},
 +};
 +use serde::Deserialize;
++use std::collections::HashSet;
 +use std::future::Future;
 +use std::net::SocketAddr;
++use zeroclaw_api::notify_actions::{
++    MAX_NOTIFY_ACTIONS, NotifyAction, NotifyActionStyle, NotifyActions, NotifyCallback,
++};
 +
 +/// Idempotency namespace; path-shaped like the other endpoint domains.
 +const IDEMPOTENCY_NAMESPACE_NOTIFY: &str = "/api/notify";
@@ -706,6 +2173,121 @@ index 000000000..3fdeda13d
 +    text: String,
 +    #[serde(default, rename = "idempotencyKey")]
 +    idempotency_key: Option<String>,
++    #[serde(default)]
++    actions: Option<Vec<NotifyActionBody>>,
++    #[serde(default)]
++    callback: Option<NotifyCallbackBody>,
++}
++
++#[derive(Debug, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct NotifyActionBody {
++    id: String,
++    label: String,
++    #[serde(default)]
++    style: Option<String>,
++}
++
++/// `Debug` is hand-written so the per-alert token never reaches a log.
++#[derive(Deserialize)]
++#[serde(deny_unknown_fields)]
++pub(crate) struct NotifyCallbackBody {
++    url: String,
++    token: String,
++}
++
++impl std::fmt::Debug for NotifyCallbackBody {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("NotifyCallbackBody")
++            .field("url", &self.url)
++            .field("token", &"<redacted>")
++            .finish()
++    }
++}
++
++const MAX_ACTION_ID_CHARS: usize = 64;
++const MAX_ACTION_LABEL_CHARS: usize = 80;
++const MIN_CALLBACK_TOKEN_CHARS: usize = 32;
++const MAX_CALLBACK_TOKEN_CHARS: usize = 256;
++
++/// Accept only a plain-`http` loopback callback (`127.0.0.1`, `::1` or
++/// `localhost`, any explicit port, no userinfo), normalized by the URL parser.
++fn validate_callback_url(raw: &str) -> Result<String, &'static str> {
++    let url = reqwest::Url::parse(raw).map_err(|_| "callback.url must be a valid URL")?;
++    if url.scheme() != "http" {
++        return Err("callback.url must use http");
++    }
++    if !url.username().is_empty() || url.password().is_some() {
++        return Err("callback.url must not carry credentials");
++    }
++    // The parser normalizes IP literals (`[0:0::1]` -> `[::1]`) and lowercases
++    // domains, so exact comparison is enough.
++    if !matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")) {
++        return Err("callback.url host must be 127.0.0.1, ::1 or localhost");
++    }
++    Ok(url.to_string())
++}
++
++/// Validate the optional actionable form. `Ok(None)` for a plain notification.
++fn validate_actions(
++    actions: Option<Vec<NotifyActionBody>>,
++    callback: Option<NotifyCallbackBody>,
++    idempotency_key: Option<&str>,
++) -> Result<Option<NotifyActions>, &'static str> {
++    let (actions, callback) = match (actions, callback) {
++        (None, None) => return Ok(None),
++        (Some(_), None) => return Err("actions require a callback"),
++        (None, Some(_)) => return Err("callback requires actions"),
++        (Some(actions), Some(callback)) => (actions, callback),
++    };
++    if actions.is_empty() || actions.len() > MAX_NOTIFY_ACTIONS {
++        return Err("actions must contain 1 to 5 entries");
++    }
++    let mut seen = HashSet::new();
++    let mut validated = Vec::with_capacity(actions.len());
++    for action in actions {
++        let id_len = action.id.chars().count();
++        if id_len == 0
++            || id_len > MAX_ACTION_ID_CHARS
++            || !action
++                .id
++                .chars()
++                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '-'))
++        {
++            return Err("action id must be 1 to 64 characters of [A-Za-z0-9_.:-]");
++        }
++        if !seen.insert(action.id.clone()) {
++            return Err("action ids must be unique");
++        }
++        let label = action.label.trim();
++        let label_len = label.chars().count();
++        if label_len == 0 || label_len > MAX_ACTION_LABEL_CHARS {
++            return Err("action label must be 1 to 80 characters");
++        }
++        let style = match action.style.as_deref() {
++            None => NotifyActionStyle::default(),
++            Some(raw) => NotifyActionStyle::parse(raw)
++                .ok_or("action style must be primary, secondary, success or danger")?,
++        };
++        validated.push(NotifyAction {
++            id: action.id,
++            label: label.to_string(),
++            style,
++        });
++    }
++    let url = validate_callback_url(&callback.url)?;
++    let token_len = callback.token.chars().count();
++    // Visible ASCII only: the token travels in an HTTP header.
++    if !(MIN_CALLBACK_TOKEN_CHARS..=MAX_CALLBACK_TOKEN_CHARS).contains(&token_len)
++        || !callback.token.chars().all(|c| c.is_ascii_graphic())
++    {
++        return Err("callback.token must be 32 to 256 non-whitespace characters");
++    }
++    Ok(Some(NotifyActions {
++        actions: validated,
++        callback: NotifyCallback::new(url, callback.token),
++        idempotency_key: idempotency_key.map(str::to_string),
++    }))
 +}
 +
 +fn reply(status: StatusCode, body: serde_json::Value) -> Response {
@@ -734,17 +2316,28 @@ index 000000000..3fdeda13d
 +        peer_addr,
 +        &headers,
 +        body,
-+        |config, channel, recipient, text| async move {
-+            zeroclaw_channels::orchestrator::deliver_announcement(
-+                &config, &channel, &recipient, None, &text,
-+            )
-+            .await
++        |config, channel, recipient, text, actions| async move {
++            match actions {
++                None => zeroclaw_channels::orchestrator::deliver_announcement(
++                    &config, &channel, &recipient, None, &text,
++                )
++                .await
++                .map(|()| false),
++                Some(actions) => {
++                    zeroclaw_channels::orchestrator::deliver_announcement_with_actions(
++                        &config, &channel, &recipient, &text, &actions,
++                    )
++                    .await
++                }
++            }
 +        },
 +    )
 +    .await
 +}
 +
-+/// The complete route policy, with delivery injected for tests.
++/// The complete route policy, with delivery injected for tests. `deliver`
++/// returns whether action buttons were rendered (always `false` without
++/// actions).
 +pub(crate) async fn notify_core<D, F>(
 +    state: &AppState,
 +    peer_addr: SocketAddr,
@@ -753,8 +2346,14 @@ index 000000000..3fdeda13d
 +    deliver: D,
 +) -> Response
 +where
-+    D: FnOnce(zeroclaw_config::schema::Config, String, String, String) -> F,
-+    F: Future<Output = anyhow::Result<()>>,
++    D: FnOnce(
++        zeroclaw_config::schema::Config,
++        String,
++        String,
++        String,
++        Option<NotifyActions>,
++    ) -> F,
++    F: Future<Output = anyhow::Result<bool>>,
 +{
 +    // A same-host reverse proxy (for example a tunnel daemon) connects from
 +    // loopback on behalf of remote callers, so any forwarding header also
@@ -823,7 +2422,7 @@ index 000000000..3fdeda13d
 +    let Ok(Json(body)) = body else {
 +        return reject(
 +            StatusCode::BAD_REQUEST,
-+            "Invalid JSON body. Expected: {\"text\": \"...\", \"idempotencyKey\"?: \"...\"}",
++            "Invalid JSON body. Expected: {\"text\": \"...\", \"idempotencyKey\"?: \"...\", \"actions\"?: [...], \"callback\"?: {...}}",
 +        );
 +    };
 +    if body.text.trim().is_empty() {
@@ -833,12 +2432,18 @@ index 000000000..3fdeda13d
 +        return reject(StatusCode::PAYLOAD_TOO_LARGE, "text exceeds 2000 characters");
 +    }
 +
-+    if let Some(key) = body
++    let idempotency_key = body
 +        .idempotency_key
 +        .as_deref()
 +        .map(str::trim)
-+        .filter(|key| !key.is_empty())
-+    {
++        .filter(|key| !key.is_empty());
++    let actions = match validate_actions(body.actions, body.callback, idempotency_key) {
++        Ok(actions) => actions,
++        Err(error) => return reject(StatusCode::BAD_REQUEST, error),
++    };
++    let with_actions = actions.is_some();
++
++    if let Some(key) = idempotency_key {
 +        let storage_key = idempotency_storage_key(Some(IDEMPOTENCY_NAMESPACE_NOTIFY), key);
 +        if !state.idempotency_store.record_if_new(&storage_key) {
 +            record_duplicate_idempotency_log();
@@ -849,8 +2454,12 @@ index 000000000..3fdeda13d
 +        }
 +    }
 +
-+    match deliver(config, channel, recipient, body.text).await {
-+        Ok(()) => reply(StatusCode::OK, serde_json::json!({ "status": "sent" })),
++    match deliver(config, channel, recipient, body.text, actions).await {
++        Ok(rendered) if with_actions => reply(
++            StatusCode::OK,
++            serde_json::json!({ "status": "sent", "actions": rendered }),
++        ),
++        Ok(_) => reply(StatusCode::OK, serde_json::json!({ "status": "sent" })),
 +        Err(error) => {
 +            ::zeroclaw_log::record!(
 +                WARN,
@@ -941,6 +2550,8 @@ index 000000000..3fdeda13d
 +        Ok(Json(NotifyBody {
 +            text: text.to_string(),
 +            idempotency_key: key.map(str::to_string),
++            actions: None,
++            callback: None,
 +        }))
 +    }
 +
@@ -962,11 +2573,13 @@ index 000000000..3fdeda13d
 +            peer,
 +            headers,
 +            body(text, key),
-+            move |config, target, recipient, text| async move {
++            move |config, target, recipient, text, actions| async move {
 +                assert_eq!(target, config.gateway.notify.channel);
++                assert!(actions.is_none(), "plain bodies carry no actions");
 +                channel
 +                    .send(&SendMessage::new(text, recipient))
 +                    .await
++                    .map(|()| false)
 +            },
 +        )
 +        .await
@@ -1059,6 +2672,184 @@ index 000000000..3fdeda13d
 +            2
 +        );
 +    }
++
++    const CALLBACK_TOKEN: &str = "cb-token-0123456789abcdef0123456789abcdef";
++
++    fn json_body(value: serde_json::Value) -> Result<Json<NotifyBody>, JsonRejection> {
++        Ok(Json(serde_json::from_value(value).expect("notify body")))
++    }
++
++    fn actionable(mutate: impl FnOnce(&mut serde_json::Value)) -> serde_json::Value {
++        let mut value = serde_json::json!({
++            "text": "Pedido de acesso",
++            "idempotencyKey": "alert-7",
++            "actions": [
++                {"id": "once", "label": " Permitir uma vez ", "style": "success"},
++                {"id": "deny", "label": "Negar"}
++            ],
++            "callback": {"url": "http://127.0.0.1:4545/alerts/7", "token": CALLBACK_TOKEN}
++        });
++        mutate(&mut value);
++        value
++    }
++
++    /// Call with an actionable body; the delivery double records what it got
++    /// and reports `rendered` as the channel's button support.
++    async fn call_actions(
++        state: &AppState,
++        value: serde_json::Value,
++        rendered: bool,
++    ) -> (StatusCode, serde_json::Value, Vec<Option<NotifyActions>>) {
++        let seen = Arc::new(Mutex::new(Vec::new()));
++        let record = Arc::clone(&seen);
++        let response = notify_core(
++            state,
++            loopback(),
++            &bearer(TOKEN),
++            json_body(value),
++            move |_config, _target, _recipient, _text, actions| async move {
++                record.lock().expect("lock").push(actions);
++                Ok(rendered)
++            },
++        )
++        .await;
++        let status = response.status();
++        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
++            .await
++            .expect("body");
++        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
++        let seen = seen.lock().expect("lock").clone();
++        (status, json, seen)
++    }
++
++    #[tokio::test]
++    async fn notify_actions_are_validated_and_forwarded() {
++        let state = notify_state(true, true);
++        let (status, json, seen) = call_actions(&state, actionable(|_| {}), true).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(json, serde_json::json!({"status": "sent", "actions": true}));
++        let actions = seen[0].clone().expect("actions forwarded");
++        assert_eq!(actions.actions.len(), 2);
++        assert_eq!(actions.actions[0].label, "Permitir uma vez");
++        assert_eq!(actions.actions[0].style, NotifyActionStyle::Success);
++        assert_eq!(actions.actions[1].style, NotifyActionStyle::Secondary);
++        assert_eq!(actions.callback.url(), "http://127.0.0.1:4545/alerts/7");
++        assert_eq!(actions.callback.token(), CALLBACK_TOKEN);
++        assert_eq!(actions.idempotency_key.as_deref(), Some("alert-7"));
++    }
++
++    #[tokio::test]
++    async fn notify_actions_report_false_when_channel_lacks_buttons() {
++        let state = notify_state(true, true);
++        let (status, json, _) = call_actions(&state, actionable(|_| {}), false).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(json, serde_json::json!({"status": "sent", "actions": false}));
++    }
++
++    #[tokio::test]
++    async fn notify_plain_body_response_is_unchanged() {
++        let state = notify_state(true, true);
++        let (status, json, seen) = call_actions(
++            &state,
++            serde_json::json!({"text": "build done", "idempotencyKey": "k1"}),
++            false,
++        )
++        .await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(json, serde_json::json!({"status": "sent"}));
++        assert!(seen[0].is_none());
++    }
++
++    #[tokio::test]
++    async fn notify_actions_validation_matrix() {
++        type Mutation = fn(&mut serde_json::Value);
++        let invalid: Vec<(&str, Mutation)> = vec![
++            ("no callback", |v| {
++                v.as_object_mut().unwrap().remove("callback");
++            }),
++            ("callback without actions", |v| {
++                v.as_object_mut().unwrap().remove("actions");
++            }),
++            ("empty actions", |v| v["actions"] = serde_json::json!([])),
++            ("six actions", |v| {
++                v["actions"] = serde_json::json!((0..6)
++                    .map(|i| serde_json::json!({"id": format!("a{i}"), "label": "x"}))
++                    .collect::<Vec<_>>())
++            }),
++            ("empty id", |v| v["actions"][0]["id"] = "".into()),
++            ("long id", |v| v["actions"][0]["id"] = "a".repeat(65).into()),
++            ("bad id char", |v| v["actions"][0]["id"] = "a b".into()),
++            ("duplicate id", |v| v["actions"][1]["id"] = "once".into()),
++            ("blank label", |v| v["actions"][0]["label"] = "   ".into()),
++            ("long label", |v| v["actions"][0]["label"] = "é".repeat(81).into()),
++            ("bad style", |v| v["actions"][0]["style"] = "link".into()),
++            ("https", |v| v["callback"]["url"] = "https://127.0.0.1:1/x".into()),
++            ("remote host", |v| v["callback"]["url"] = "http://192.0.2.1:1/x".into()),
++            ("lookalike host", |v| {
++                v["callback"]["url"] = "http://localhost.example.com/x".into()
++            }),
++            ("other loopback", |v| v["callback"]["url"] = "http://127.0.0.2/x".into()),
++            ("userinfo", |v| v["callback"]["url"] = "http://u:p@127.0.0.1/x".into()),
++            ("unparsable url", |v| v["callback"]["url"] = "not a url".into()),
++            ("short token", |v| v["callback"]["token"] = "a".repeat(31).into()),
++            ("long token", |v| v["callback"]["token"] = "a".repeat(257).into()),
++            ("token whitespace", |v| {
++                v["callback"]["token"] = format!("{} x", "a".repeat(40)).into()
++            }),
++        ];
++        let state = notify_state(true, true);
++        for (case, mutate) in invalid {
++            let (status, _, seen) = call_actions(&state, actionable(mutate), true).await;
++            assert_eq!(status, StatusCode::BAD_REQUEST, "{case}");
++            assert!(seen.is_empty(), "{case}: nothing may be sent");
++        }
++
++        let valid: Vec<(&str, Mutation)> = vec![
++            ("ipv6", |v| v["callback"]["url"] = "http://[::1]:9/x".into()),
++            ("localhost", |v| v["callback"]["url"] = "http://LOCALHOST/x".into()),
++            ("five actions", |v| {
++                v["actions"] = serde_json::json!((0..5)
++                    .map(|i| serde_json::json!({"id": format!("a.{i}:-_"), "label": "x"}))
++                    .collect::<Vec<_>>())
++            }),
++            ("bounds", |v| {
++                v["actions"][0]["id"] = "a".repeat(64).into();
++                v["actions"][0]["label"] = "é".repeat(80).into();
++                v["callback"]["token"] = "t".repeat(256).into();
++            }),
++        ];
++        for (index, (case, mutate)) in valid.into_iter().enumerate() {
++            let value = actionable(|v| {
++                mutate(v);
++                v["idempotencyKey"] = format!("valid-{index}").into();
++            });
++            let (status, _, seen) = call_actions(&state, value, true).await;
++            assert_eq!(status, StatusCode::OK, "{case}");
++            assert_eq!(seen.len(), 1, "{case}");
++        }
++    }
++
++    #[tokio::test]
++    async fn notify_invalid_actions_do_not_consume_idempotency_key() {
++        let state = notify_state(true, true);
++        let (status, _, _) = call_actions(
++            &state,
++            actionable(|v| v["callback"]["url"] = "http://192.0.2.1/x".into()),
++            true,
++        )
++        .await;
++        assert_eq!(status, StatusCode::BAD_REQUEST);
++        let (status, json, seen) = call_actions(&state, actionable(|_| {}), true).await;
++        assert_eq!(status, StatusCode::OK);
++        assert_eq!(json["status"], "sent");
++        assert_eq!(seen.len(), 1);
++    }
++
++    #[test]
++    fn notify_callback_token_is_not_in_debug_output() {
++        let body: NotifyBody = serde_json::from_value(actionable(|_| {})).expect("body");
++        assert!(!format!("{body:?}").contains(CALLBACK_TOKEN));
++    }
 +}
 diff --git a/crates/zeroclaw-gateway/src/lib.rs b/crates/zeroclaw-gateway/src/lib.rs
 index 43b0ad9b7..78105437a 100644
@@ -1081,6 +2872,21 @@ index 43b0ad9b7..78105437a 100644
          .route("/api/cron/{id}/run", post(api::handle_api_cron_run));
      #[cfg(feature = "a2a")]
      let long_running_router = long_running_router.merge(a2a::a2a_task_route());
+diff --git a/crates/zeroclaw-i18n/locales/en/cli.ftl b/crates/zeroclaw-i18n/locales/en/cli.ftl
+index 91d16627b..5819ba951 100644
+--- a/crates/zeroclaw-i18n/locales/en/cli.ftl
++++ b/crates/zeroclaw-i18n/locales/en/cli.ftl
+@@ -1500,6 +1500,10 @@ channel-runtime-thinking-invalid = Unknown thinking level `{ $raw }`. Use `/thin
+ channel-runtime-provider-turn-init-failed =
+     ⚠️ Failed to initialize model_provider `{ $provider }`. Please run `/models` to choose another model_provider.
+     Details: { $error }
++# Local patch: [mcp.session_context] with required = true failed.
++channel-runtime-session-context-failed =
++    ⚠️ Could not load this conversation's session context (`[mcp.session_context]`), which is required. Nothing was sent to the model; please try again.
++    Details: { $error }
+ channel-runtime-fallback-footer =
+     ⚡ `{ $requested }` unavailable — response from **{ $actual }** (`{ $model }`)
+     Switch model: /models
 diff --git a/crates/zeroclaw-providers/src/acp_cli.rs b/crates/zeroclaw-providers/src/acp_cli.rs
 index f0128603d..896cecfdd 100644
 --- a/crates/zeroclaw-providers/src/acp_cli.rs
@@ -1240,10 +3046,10 @@ index dae09e60d..9b44c1b2a 100644
      T: Serialize,
 diff --git a/crates/zeroclaw-providers/src/acp_cli/session.rs b/crates/zeroclaw-providers/src/acp_cli/session.rs
 new file mode 100644
-index 000000000..7aa5bd1f6
+index 000000000..0e53db12b
 --- /dev/null
 +++ b/crates/zeroclaw-providers/src/acp_cli/session.rs
-@@ -0,0 +1,795 @@
+@@ -0,0 +1,798 @@
 +//! Long-lived ACP client (local patch: OpenCode ACP).
 +//!
 +//! Unlike the one-shot exchange in [`super::protocol`], this client keeps one
@@ -1653,13 +3459,15 @@ index 000000000..7aa5bd1f6
 +    }
 +
 +    /// `session/new`; returns the new session id. `additional_directories`
-+    /// is sent only when non-empty (ACP `additionalDirectories`).
++    /// is sent only when non-empty (ACP `additionalDirectories`);
++    /// `mcp_servers` are ACP `McpServer` objects.
 +    pub async fn new_session(
 +        &self,
 +        cwd: &Path,
 +        additional_directories: &[std::path::PathBuf],
++        mcp_servers: &[Value],
 +    ) -> anyhow::Result<String> {
-+        let mut params = json!({ "cwd": cwd, "mcpServers": [] });
++        let mut params = json!({ "cwd": cwd, "mcpServers": mcp_servers });
 +        if !additional_directories.is_empty() {
 +            params["additionalDirectories"] = json!(additional_directories);
 +        }
@@ -1722,6 +3530,7 @@ index 000000000..7aa5bd1f6
 +        session_id: &str,
 +        cwd: &Path,
 +        keep: bool,
++        mcp_servers: &[Value],
 +    ) -> anyhow::Result<(Vec<AcpSessionEvent>, Option<Subscription>)> {
 +        if !self.supports_load_session() {
 +            anyhow::bail!("ACP agent does not advertise loadSession");
@@ -1729,7 +3538,7 @@ index 000000000..7aa5bd1f6
 +        let mut subscription = self.subscribe(session_id);
 +        self.request(
 +            "session/load",
-+            json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": [] }),
++            json!({ "sessionId": session_id, "cwd": cwd, "mcpServers": mcp_servers }),
 +            ACP_CONTROL_TIMEOUT,
 +        )
 +        .await?;
@@ -2053,7 +3862,7 @@ index 1c169a6b7..c112f7879 100644
          "copilot" => (Some("github-copilot"), None),
          "minimax" => (Some("minimax"), Some("minimax")),
 diff --git a/crates/zeroclaw-providers/src/factory.rs b/crates/zeroclaw-providers/src/factory.rs
-index 5b4b6a92a..1ff47435f 100644
+index 5b4b6a92a..080ef1604 100644
 --- a/crates/zeroclaw-providers/src/factory.rs
 +++ b/crates/zeroclaw-providers/src/factory.rs
 @@ -572,7 +572,7 @@ use zeroclaw_config::schema::{
@@ -2065,7 +3874,7 @@ index 5b4b6a92a..1ff47435f 100644
      HAILO_OLLAMA_DEFAULT_URI, HailoOllamaEndpoint, HailoOllamaModelProviderConfig,
      HuggingfaceModelProviderConfig, HunyuanModelProviderConfig, HyperbolicModelProviderConfig,
      InceptionModelProviderConfig, KiloCliModelProviderConfig, KiloModelProviderConfig,
-@@ -1856,6 +1856,41 @@ impl FamilyProviderFactory for GrokCliModelProviderConfig {
+@@ -1856,6 +1856,46 @@ impl FamilyProviderFactory for GrokCliModelProviderConfig {
      }
  }
  
@@ -2077,7 +3886,7 @@ index 5b4b6a92a..1ff47435f 100644
 +        alias: &str,
 +        _key: Option<&str>,
 +        _api_url: Option<&str>,
-+        _opts: &ModelProviderRuntimeOptions,
++        opts: &ModelProviderRuntimeOptions,
 +    ) -> Result<Box<dyn ModelProvider>> {
 +        Ok(Box::new(
 +            crate::opencode_acp::OpenCodeAcpModelProvider::builder(alias)
@@ -2095,6 +3904,11 @@ index 5b4b6a92a..1ff47435f 100644
 +                })
 +                .permission_timeout_secs(self.permission_timeout_secs)
 +                .agent(self.agent.as_deref())
++                .mcp_servers(if self.forward_mcp_servers {
++                    opts.opencode_acp_mcp_servers.clone()
++                } else {
++                    crate::opencode_acp::ForwardedMcpServers::default()
++                })
 +                .build()?,
 +        ))
 +    }
@@ -2108,7 +3922,7 @@ index 5b4b6a92a..1ff47435f 100644
      const ENDPOINT: ProviderEndpoint = ProviderEndpoint::CliBacked;
  
 diff --git a/crates/zeroclaw-providers/src/lib.rs b/crates/zeroclaw-providers/src/lib.rs
-index 454ba34e2..1f4231882 100644
+index 454ba34e2..ddd3d3dca 100644
 --- a/crates/zeroclaw-providers/src/lib.rs
 +++ b/crates/zeroclaw-providers/src/lib.rs
 @@ -15,6 +15,7 @@ pub mod embedding;
@@ -2119,7 +3933,91 @@ index 454ba34e2..1f4231882 100644
  pub mod hailo_ollama;
  pub mod integrations;
  pub mod kilocli;
-@@ -1429,6 +1430,8 @@ pub fn canonicalize_v2_model_provider_name(name: &str) -> &str {
+@@ -805,6 +806,42 @@ pub struct ModelProviderRuntimeOptions {
+     /// role=`tool` result declared in its `attachments` array; legacy tool
+     /// results (no array key) pass verbatim under both settings.
+     pub tool_result_image_policy: zeroclaw_config::schema::ToolResultImagePolicy,
++    /// Local patch: MCP servers an `opencode_acp` alias forwards to OpenCode
++    /// (see [`opencode_acp_mcp_grant`]). Empty for every other family.
++    pub opencode_acp_mcp_servers: opencode_acp::ForwardedMcpServers,
++}
++
++/// Local patch: the MCP servers granted, through `mcp_bundles`,
++/// to the agents whose `model_provider` is `opencode_acp.<alias>`. One
++/// OpenCode process serves the whole alias, so the grant is the union over
++/// those agents. Empty for other families and while `[mcp] enabled = false`;
++/// an alias no agent uses gets nothing (fail closed).
++pub fn opencode_acp_mcp_grant(
++    config: &zeroclaw_config::schema::Config,
++    family: &str,
++    alias: &str,
++) -> opencode_acp::ForwardedMcpServers {
++    if family != "opencode_acp" || !config.mcp.enabled {
++        return opencode_acp::ForwardedMcpServers::default();
++    }
++    let provider_ref = format!("{family}.{alias}");
++    let mut agents: Vec<&String> = config
++        .agents
++        .iter()
++        .filter(|(_, agent)| agent.model_provider.as_str() == provider_ref)
++        .map(|(agent_alias, _)| agent_alias)
++        .collect();
++    agents.sort();
++    let mut seen = std::collections::HashSet::new();
++    let mut servers = Vec::new();
++    for agent_alias in agents {
++        for server in config.mcp_servers_for_agent(agent_alias) {
++            if seen.insert(server.name.clone()) {
++                servers.push(server);
++            }
++        }
++    }
++    opencode_acp::ForwardedMcpServers::new(servers)
+ }
+ 
+ impl Default for ModelProviderRuntimeOptions {
+@@ -837,6 +874,7 @@ impl Default for ModelProviderRuntimeOptions {
+             tool_result_image_policy: Default::default(),
+             multimodal: Default::default(),
+             nat64_prefixes: Vec::new(),
++            opencode_acp_mcp_servers: Default::default(),
+         }
+     }
+ }
+@@ -909,6 +947,7 @@ pub fn model_provider_runtime_options_from_model_provider_entry(
+         tool_result_image_policy: entry
+             .map(|e| e.tool_result_image_policy)
+             .unwrap_or_default(),
++        opencode_acp_mcp_servers: Default::default(),
+     }
+ }
+ 
+@@ -934,6 +973,7 @@ pub fn provider_runtime_options_for_agent(
+         {
+             options.provider_api_url = Some(uri.to_string());
+         }
++        options.opencode_acp_mcp_servers = opencode_acp_mcp_grant(config, family, alias);
+     }
+ 
+     options
+@@ -950,6 +990,7 @@ pub fn provider_runtime_options_for_alias(
+     {
+         options.provider_api_url = Some(uri.to_string());
+     }
++    options.opencode_acp_mcp_servers = opencode_acp_mcp_grant(config, family, alias);
+     options
+ }
+ 
+@@ -989,6 +1030,8 @@ pub fn options_for_provider_ref(
+             // alias's cache opt-ins (there is no entry to turn them off on).
+             options.cache_ttl = None;
+             options.cache_passthrough = false;
++            // Local patch: an MCP grant belongs to one `opencode_acp` alias.
++            options.opencode_acp_mcp_servers = Default::default();
+             // `multimodal` is deliberately NOT reset: it is the root
+             // `[multimodal]` section, identical for every alias, so a bare
+             // family ref inherits the same operator policy rather than
+@@ -1429,6 +1472,8 @@ pub fn canonicalize_v2_model_provider_name(name: &str) -> &str {
          "grok-cli" | "grokcli" => "grok_cli",
          // Antigravity CLI is its own typed slot (ACP subprocess runtime).
          "antigravity-cli" | "agy" => "antigravity_cli",
@@ -2128,7 +4026,7 @@ index 454ba34e2..1f4231882 100644
          // Stepfun-intl folds with a different uri at the schema layer.
          "stepfun-intl" | "step-intl" => "stepfun",
          // Anthropic special folds.
-@@ -2321,6 +2324,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
+@@ -2321,6 +2366,7 @@ pub fn list_model_providers() -> Vec<ModelProviderInfo> {
              ("copilot", "GitHub Copilot", false),
              ("grok_cli", "Grok Build CLI", true),
              ("antigravity_cli", "Antigravity CLI", true),
@@ -2136,7 +4034,7 @@ index 454ba34e2..1f4231882 100644
              ("kilocli", "KiloCLI", true),
              ("kilo", "Kilo", false),
              ("zerorouter", "ZeroRouter", false),
-@@ -4644,7 +4648,10 @@ model = "{MODEL}"
+@@ -4644,7 +4690,10 @@ model = "{MODEL}"
              // ACP CLI providers deliberately refuse the daemon cwd as an
              // implicit trust boundary; a typed alias must provide
              // working_directory.
@@ -2150,10 +4048,10 @@ index 454ba34e2..1f4231882 100644
              let api_key = if model_provider.name == "hailo_ollama" {
 diff --git a/crates/zeroclaw-providers/src/opencode_acp.rs b/crates/zeroclaw-providers/src/opencode_acp.rs
 new file mode 100644
-index 000000000..20abdb41b
+index 000000000..cb8486fe4
 --- /dev/null
 +++ b/crates/zeroclaw-providers/src/opencode_acp.rs
-@@ -0,0 +1,712 @@
+@@ -0,0 +1,805 @@
 +//! OpenCode over ACP (local patch).
 +//!
 +//! [`OpenCodeAcpModelProvider`] keeps one `opencode acp` child alive per
@@ -2211,6 +4109,79 @@ index 000000000..20abdb41b
 +const MAX_SUMMARY_CHARS: usize = 1_500;
 +/// Bound on the transcript returned by the sessions tool.
 +const MAX_TOOL_OUTPUT_CHARS: usize = 16_000;
++/// Suffix of every MCP server name forwarded to OpenCode. OpenCode 2.6.6
++/// registers ACP client servers on the shared per-directory instance with
++/// `experimental.mcp.add(name)`, so an unsuffixed name would replace the
++/// user's own OpenCode server of the same name.
++const MCP_NAME_SUFFIX: &str = "-zeroclaw";
++
++/// MCP servers ZeroClaw grants (through `mcp_bundles`) to the agents that use
++/// an `opencode_acp` alias, forwarded to OpenCode sessions over ACP. `Debug`
++/// shows server names only: args and env may carry secrets.
++#[derive(Clone, Default)]
++pub struct ForwardedMcpServers(Vec<zeroclaw_config::schema::McpServerConfig>);
++
++impl ForwardedMcpServers {
++    pub fn new(servers: Vec<zeroclaw_config::schema::McpServerConfig>) -> Self {
++        Self(servers)
++    }
++
++    /// ACP stdio `McpServer` objects (`name`, `command`, `args`, `env` as
++    /// `[{name, value}]` sorted by name). Other transports are skipped with a
++    /// warning logged once per alias and server.
++    fn acp_entries(&self, alias: &str) -> Vec<Value> {
++        self.0
++            .iter()
++            .filter_map(|server| {
++                if server.transport != zeroclaw_config::schema::McpTransport::Stdio {
++                    warn_skipped_mcp_server(alias, &server.name, server.transport.wire_name());
++                    return None;
++                }
++                let mut env: Vec<(&String, &String)> = server.env.iter().collect();
++                env.sort();
++                Some(json!({
++                    "name": format!("{}{MCP_NAME_SUFFIX}", server.name),
++                    "command": server.command,
++                    "args": server.args,
++                    "env": env
++                        .into_iter()
++                        .map(|(name, value)| json!({ "name": name, "value": value }))
++                        .collect::<Vec<_>>(),
++                }))
++            })
++            .collect()
++    }
++}
++
++impl std::fmt::Debug for ForwardedMcpServers {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_list()
++            .entries(self.0.iter().map(|server| &server.name))
++            .finish()
++    }
++}
++
++fn warn_skipped_mcp_server(alias: &str, server: &str, transport: &str) {
++    static WARNED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
++        std::sync::LazyLock::new(Default::default);
++    let first = WARNED
++        .lock()
++        .map(|mut warned| warned.insert(format!("{alias}\0{server}")))
++        .unwrap_or(false);
++    if first {
++        ::zeroclaw_log::record!(
++            WARN,
++            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
++                .with_attrs(::serde_json::json!({
++                    "alias": alias,
++                    "server": server,
++                    "transport": transport,
++                })),
++            "opencode_acp forwards only stdio MCP servers; skipping"
++        );
++    }
++}
 +
 +/// How OpenCode permission requests are answered.
 +#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -2233,9 +4204,16 @@ index 000000000..20abdb41b
 +    permission: OpenCodeAcpPermission,
 +    permission_timeout_secs: Option<u64>,
 +    agent: Option<String>,
++    mcp_servers: ForwardedMcpServers,
 +}
 +
 +impl OpenCodeAcpBuilder {
++    /// MCP servers forwarded to every session this alias creates or loads.
++    pub fn mcp_servers(mut self, servers: ForwardedMcpServers) -> Self {
++        self.mcp_servers = servers;
++        self
++    }
++
 +    /// OpenCode agent for new sessions (default `zeroclaw`).
 +    pub fn agent(mut self, agent: Option<&str>) -> Self {
 +        self.agent = agent.map(str::to_string);
@@ -2304,8 +4282,10 @@ index 000000000..20abdb41b
 +            .filter(|agent| !agent.is_empty())
 +            .unwrap_or(DEFAULT_AGENT)
 +            .to_string();
++        let mcp_servers = self.mcp_servers.acp_entries(&self.alias);
 +        Ok(OpenCodeAcpModelProvider {
 +            inner: Arc::new(ProviderInner {
++                mcp_servers,
 +                agent,
 +                alias: self.alias,
 +                binary_path,
@@ -2333,6 +4313,8 @@ index 000000000..20abdb41b
 +}
 +
 +struct ProviderInner {
++    /// ACP `mcpServers` sent on `session/new` and `session/load`.
++    mcp_servers: Vec<Value>,
 +    agent: String,
 +    alias: String,
 +    binary_path: PathBuf,
@@ -2485,7 +4467,11 @@ index 000000000..20abdb41b
 +            None => {
 +                let marker = self.working_directory.join(SESSION_MARKER_DIR);
 +                let id = client
-+                    .new_session(&self.working_directory, std::slice::from_ref(&marker))
++                    .new_session(
++                        &self.working_directory,
++                        std::slice::from_ref(&marker),
++                        &self.mcp_servers,
++                    )
 +                    .await?;
 +                // Fail closed: without the configured agent (whose writes
 +                // are on `ask`) approvals would not reach ZeroClaw.
@@ -2758,7 +4744,12 @@ index 000000000..20abdb41b
 +                    0
 +                };
 +                let (replay, subscription) = client
-+                    .load_session(session_id, &cwd, follow_secs > 0)
++                    .load_session(
++                        session_id,
++                        &cwd,
++                        follow_secs > 0,
++                        &provider.inner.mcp_servers,
++                    )
 +                    .await?;
 +                let mut transcript = render_events(&replay, last);
 +                if let Some(mut subscription) = subscription {
@@ -2868,10 +4859,10 @@ index 000000000..20abdb41b
 +mod tests;
 diff --git a/crates/zeroclaw-providers/src/opencode_acp/tests.rs b/crates/zeroclaw-providers/src/opencode_acp/tests.rs
 new file mode 100644
-index 000000000..0b2254f7a
+index 000000000..8bece316b
 --- /dev/null
 +++ b/crates/zeroclaw-providers/src/opencode_acp/tests.rs
-@@ -0,0 +1,531 @@
+@@ -0,0 +1,706 @@
 +//! Tests for the OpenCode ACP provider and session client against a fake
 +//! `opencode acp` subprocess (a POSIX shell script speaking NDJSON JSON-RPC).
 +
@@ -3082,7 +5073,7 @@ index 000000000..0b2254f7a
 +    assert!(client.supports_load_session());
 +    assert!(client.supports_list_sessions());
 +    let session = client
-+        .new_session(temp.path(), &[temp.path().join(".zeroclaw-acp")])
++        .new_session(temp.path(), &[temp.path().join(".zeroclaw-acp")], &[])
 +        .await
 +        .expect("session");
 +    assert_eq!(session, "s1");
@@ -3402,6 +5393,853 @@ index 000000000..0b2254f7a
 +        .expect("load");
 +    assert!(loaded.success);
 +    assert!(!requests(&temp).contains("session/set_mode"));
++}
++
++fn sent_mcp_servers(temp: &TempDir, method: &str) -> Vec<Value> {
++    requests(temp)
++        .lines()
++        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
++        .filter(|request| request["method"] == method)
++        .map(|request| request["params"]["mcpServers"].clone())
++        .collect()
++}
++
++const MCP_GRANT_CONFIG: &str = r#"
++schema_version = 4
++
++[providers.models.opencode_acp.local]
++working_directory = "/tmp"
++FORWARD
++
++[agents.default]
++model_provider = "opencode_acp.local"
++risk_profile = "default"
++runtime_profile = "default"
++mcp_bundles = ["memory"]
++
++[risk_profiles.default]
++
++[runtime_profiles.default]
++
++[mcp]
++enabled = ENABLED
++
++[mcp_bundles.memory]
++servers = ["optmem", "remote"]
++
++[[mcp.servers]]
++name = "optmem"
++transport = "stdio"
++command = "/usr/bin/python3"
++args = ["-B", "/opt/example/agent_mcp.py", "--harness", "zeroclaw"]
++env = { ZED = "last", ALPHA = "first" }
++
++[[mcp.servers]]
++name = "remote"
++transport = "http"
++url = "http://127.0.0.1:9/mcp"
++
++[[mcp.servers]]
++name = "ungranted"
++transport = "stdio"
++command = "/bin/false"
++"#;
++
++fn mcp_grant_config(enabled: bool, forward: Option<bool>) -> zeroclaw_config::schema::Config {
++    let forward = forward.map_or(String::new(), |forward| format!("forward_mcp_servers = {forward}"));
++    toml::from_str(
++        &MCP_GRANT_CONFIG
++            .replace("FORWARD", &forward)
++            .replace("ENABLED", &enabled.to_string()),
++    )
++    .expect("MCP grant config parses")
++}
++
++/// Build the provider through the real options + factory path and open one
++/// session with it.
++async fn new_session_through_factory(temp: &TempDir, config: &zeroclaw_config::schema::Config) {
++    use crate::factory::FamilyProviderFactory;
++    let binary = write_fake(temp.path());
++    let mut alias = config
++        .providers
++        .models
++        .opencode_acp
++        .get("local")
++        .expect("opencode_acp.local")
++        .clone();
++    alias.binary_path = Some(binary.to_str().expect("UTF-8 path").to_string());
++    alias.working_directory = temp.path().to_str().expect("UTF-8 path").to_string();
++    alias.permission = zeroclaw_config::schema::OpenCodeAcpPermissionMode::Reject;
++    let options = crate::provider_runtime_options_for_alias(config, "opencode_acp", "local");
++    let provider = alias
++        .create_provider("local", None, None, &options)
++        .expect("factory provider");
++    provider
++        .chat(
++            ChatRequest {
++                messages: &[ChatMessage::user("one")],
++                tools: None,
++                thinking: None,
++            },
++            "default",
++            None,
++        )
++        .await
++        .expect("new session");
++}
++
++fn optmem_entry() -> Value {
++    json!({
++        "name": "optmem-zeroclaw",
++        "command": "/usr/bin/python3",
++        "args": ["-B", "/opt/example/agent_mcp.py", "--harness", "zeroclaw"],
++        "env": [
++            {"name": "ALPHA", "value": "first"},
++            {"name": "ZED", "value": "last"}
++        ]
++    })
++}
++
++#[tokio::test]
++async fn forwards_granted_stdio_mcp_servers_on_new_and_load() {
++    let config = mcp_grant_config(true, None);
++    // session/new through the factory: only the granted stdio server, with
++    // the suffixed name; `remote` (http) is skipped and `ungranted` is in no
++    // bundle of an agent using this alias.
++    let temp = TempDir::new().expect("temp");
++    new_session_through_factory(&temp, &config).await;
++    assert_eq!(
++        sent_mcp_servers(&temp, "session/new"),
++        vec![json!([optmem_entry()])]
++    );
++
++    // session/load from the sessions tool carries the same servers.
++    let load_temp = TempDir::new().expect("temp");
++    let binary = write_fake(load_temp.path());
++    let options = crate::provider_runtime_options_for_alias(&config, "opencode_acp", "local");
++    let provider = OpenCodeAcpModelProvider::builder("local")
++        .binary_path(Some(binary.to_str().expect("UTF-8 path")))
++        .working_directory(load_temp.path().to_str().expect("UTF-8 path"))
++        .permission(OpenCodeAcpPermission::Reject)
++        .mcp_servers(options.opencode_acp_mcp_servers.clone())
++        .build()
++        .expect("provider");
++    let tool = OpenCodeSessionsTool::new(Ok(provider));
++    let loaded = tool
++        .execute(json!({"action": "load", "session_id": "old-1"}))
++        .await
++        .expect("load");
++    assert!(loaded.success);
++    assert_eq!(
++        sent_mcp_servers(&load_temp, "session/load"),
++        vec![json!([optmem_entry()])]
++    );
++}
++
++#[tokio::test]
++async fn mcp_forwarding_opt_out_and_disabled_mcp_send_no_servers() {
++    for (enabled, forward) in [(true, Some(false)), (false, None), (false, Some(true))] {
++        let temp = TempDir::new().expect("temp");
++        let config = mcp_grant_config(enabled, forward);
++        new_session_through_factory(&temp, &config).await;
++        assert_eq!(
++            sent_mcp_servers(&temp, "session/new"),
++            vec![json!([])],
++            "enabled={enabled} forward={forward:?}"
++        );
++    }
++}
++
++#[test]
++fn mcp_grant_is_scoped_to_the_opencode_alias() {
++    let config = mcp_grant_config(true, None);
++    let granted = crate::provider_runtime_options_for_alias(&config, "opencode_acp", "local");
++    assert_eq!(
++        format!("{:?}", granted.opencode_acp_mcp_servers),
++        r#"["optmem", "remote"]"#,
++        "Debug lists names only"
++    );
++    let unused = crate::provider_runtime_options_for_alias(&config, "opencode_acp", "other");
++    assert_eq!(format!("{:?}", unused.opencode_acp_mcp_servers), "[]");
++    let agent = crate::provider_runtime_options_for_agent(&config, "default");
++    assert_eq!(
++        format!("{:?}", agent.opencode_acp_mcp_servers),
++        r#"["optmem", "remote"]"#
++    );
++    let shown = format!("{granted:?}");
++    assert!(!shown.contains("agent_mcp.py") && !shown.contains("first"), "{shown}");
++}
+diff --git a/crates/zeroclaw-runtime/src/agent/agent.rs b/crates/zeroclaw-runtime/src/agent/agent.rs
+index 85a7411f9..3f26fede0 100644
+--- a/crates/zeroclaw-runtime/src/agent/agent.rs
++++ b/crates/zeroclaw-runtime/src/agent/agent.rs
+@@ -697,6 +697,13 @@ pub struct Agent {
+     /// admission resolver without reconstructing a second tool or copying
+     /// authorization policy.
+     pub(crate) delegate_tool: Option<Arc<crate::tools::DelegateTool>>,
++    /// Local patch: `[mcp.session_context]` for this agent (disabled when the
++    /// builder was given none).
++    session_context_config: zeroclaw_config::schema::McpSessionContextConfig,
++    /// Local patch: session context text for the current conversation.
++    /// `None` until fetched; `Some(None)` when it does not apply or an
++    /// optional fetch failed. Reset by `clear_history`.
++    session_context: Option<Option<String>>,
+ }
+ 
+ impl Drop for Agent {
+@@ -905,6 +912,7 @@ pub struct AgentBuilder {
+     agent_alias: Option<String>,
+     channel_name: Option<String>,
+     exclude_memory: bool,
++    session_context_config: Option<zeroclaw_config::schema::McpSessionContextConfig>,
+     provider_switch_config: Option<ProviderSwitchConfig>,
+     supplied_capabilities: Option<crate::composition::BoundCapabilities>,
+     config_generation: Option<ConfigGeneration>,
+@@ -971,6 +979,7 @@ impl AgentBuilder {
+             channel_name: None,
+             config_generation: None,
+             exclude_memory: false,
++            session_context_config: None,
+             provider_switch_config: None,
+             supplied_capabilities: None,
+             #[cfg(any(test, feature = "test-util"))]
+@@ -1299,6 +1308,15 @@ impl AgentBuilder {
+         self
+     }
+ 
++    /// Local patch: `[mcp.session_context]` hook for this agent's sessions.
++    pub fn session_context_config(
++        mut self,
++        config: zeroclaw_config::schema::McpSessionContextConfig,
++    ) -> Self {
++        self.session_context_config = Some(config);
++        self
++    }
++
+     pub fn exclude_memory(mut self, exclude: bool) -> Self {
+         self.exclude_memory = exclude;
+         self
+@@ -1494,6 +1512,8 @@ impl AgentBuilder {
+             #[cfg(test)]
+             turn_entry_pause: self.turn_entry_pause,
+             delegate_tool: self.delegate_tool,
++            session_context_config: self.session_context_config.unwrap_or_default(),
++            session_context: None,
+         })
+     }
+ }
+@@ -1936,6 +1956,34 @@ impl Agent {
+     pub fn clear_history(&mut self) {
+         self.history.clear();
+         self.history_has_trim_breadcrumb = false;
++        // A new conversation fetches fresh session context.
++        self.session_context = None;
++    }
++
++    /// Local patch: fetch `[mcp.session_context]` once per conversation,
++    /// before the system prompt that carries it is built. A required failure
++    /// fails the turn; the system prompt is rebuilt when the text arrives
++    /// after it was already placed (e.g. a seeded session).
++    async fn ensure_session_context(&mut self) -> Result<()> {
++        if self.session_context.is_some() {
++            return Ok(());
++        }
++        let text = if crate::agent::session_context::applies(
++            &self.session_context_config,
++            self.config.model_provider.as_str(),
++            self.inject_memory,
++        ) {
++            crate::agent::session_context::resolve(&self.session_context_config, &self.tools)
++                .await?
++        } else {
++            None
++        };
++        let arrived = text.is_some();
++        self.session_context = Some(text);
++        if arrived {
++            self.refresh_system_prompt();
++        }
++        Ok(())
+     }
+ 
+     pub fn set_history_has_trim_breadcrumb(&mut self, flag: bool) {
+@@ -3773,6 +3821,12 @@ impl Agent {
+             .skills_prompt_mode(config.effective_skills_prompt_mode(agent_alias))
+             .auto_save(config.memory.auto_save)
+             .exclude_memory(exclude_memory)
++            // Local patch: `[mcp.session_context]` (no-op unless enabled).
++            .session_context_config(if config.mcp.enabled {
++                config.mcp.session_context.clone()
++            } else {
++                zeroclaw_config::schema::McpSessionContextConfig::default()
++            })
+             .security(Arc::clone(&security))
+             .security_summary(Some(security.prompt_summary()))
+             .autonomy_level(risk_profile.level)
+@@ -4115,6 +4169,12 @@ impl Agent {
+             prompt.push_str("\n\n");
+             prompt.push_str(&pinned_section);
+         }
++        // Local patch: `[mcp.session_context]` as its own section, outside the
++        // per-file bootstrap caps (its own `max_bytes` refusal applies).
++        crate::agent::session_context::append_section(
++            &mut prompt,
++            self.session_context.as_ref().and_then(Option::as_deref),
++        );
+         // Keep the runtime orientation at the end of the complete prompt so
+         // truncation cannot retain an earlier copy and append a second one.
+         append_timestamp_orientation(&mut prompt);
+@@ -4601,6 +4661,7 @@ impl Agent {
+             ));
+         }
+ 
++        self.ensure_session_context().await?;
+         self.ensure_system_prompt()?;
+ 
+         // Pin one config generation for this whole turn BEFORE resolving a
+@@ -5157,6 +5218,13 @@ impl Agent {
+         }
+ 
+         // ── Preamble (identical to turn) ───────────────────────────────
++        self.ensure_session_context()
++            .await
++            .map_err(|error| StreamedTurnError {
++                error,
++                committed_response: String::new(),
++                new_messages: Vec::new(),
++            })?;
+         self.ensure_system_prompt()
+             .map_err(|error| StreamedTurnError {
+                 error,
+@@ -6414,6 +6482,7 @@ mod tests {
+         MockTool,
+         SlowTool,
+         ModelSwitchTriggerTool,
++        SessionWakeTool,
+     );
+ 
+     struct MockModelProvider {
+@@ -12475,6 +12544,136 @@ mod tests {
+         );
+     }
+ 
++    /// Local patch: `[mcp.session_context]` stand-in for `optmem__optmem_wake`.
++    struct SessionWakeTool {
++        calls: Arc<std::sync::atomic::AtomicUsize>,
++    }
++
++    #[async_trait]
++    impl Tool for SessionWakeTool {
++        fn name(&self) -> &str {
++            "optmem__optmem_wake"
++        }
++        fn description(&self) -> &str {
++            "wake"
++        }
++        fn parameters_schema(&self) -> serde_json::Value {
++            serde_json::json!({"type": "object"})
++        }
++        async fn execute(&self, _args: serde_json::Value) -> Result<crate::tools::ToolResult> {
++            let n = self
++                .calls
++                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
++                + 1;
++            Ok(crate::tools::ToolResult::ok(format!("WAKE-TEXT-{n}")))
++        }
++    }
++
++    fn session_context_agent(
++        model_provider_ref: &str,
++        exclude_memory: bool,
++        calls: &Arc<std::sync::atomic::AtomicUsize>,
++    ) -> Agent {
++        let reply = || zeroclaw_providers::ChatResponse {
++            text: Some("ok".into()),
++            tool_calls: vec![],
++            usage: None,
++            reasoning_content: None,
++        };
++        let memory_cfg = zeroclaw_config::schema::MemoryConfig {
++            backend: "none".into(),
++            ..zeroclaw_config::schema::MemoryConfig::default()
++        };
++        let mem: Arc<dyn Memory> = Arc::from(
++            zeroclaw_memory::create_memory(&memory_cfg, std::path::Path::new("/tmp"), None)
++                .expect("memory"),
++        );
++        let observer: Arc<dyn Observer> = Arc::from(crate::observability::NoopObserver {});
++        Agent::builder()
++            .model_provider(Box::new(MockModelProvider {
++                responses: Mutex::new(vec![reply(), reply(), reply(), reply()]),
++            }))
++            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
++                vec![Box::new(SessionWakeTool {
++                    calls: Arc::clone(calls),
++                })],
++            ))
++            .memory(mem)
++            .observer(observer)
++            .tool_dispatcher(Box::new(XmlToolDispatcher))
++            .workspace_dir(std::path::PathBuf::from("/tmp"))
++            .config(zeroclaw_config::schema::AliasedAgentConfig {
++                model_provider: model_provider_ref.into(),
++                ..Default::default()
++            })
++            .exclude_memory(exclude_memory)
++            .session_context_config(zeroclaw_config::schema::McpSessionContextConfig {
++                enabled: true,
++                server: "optmem".into(),
++                tool: "optmem_wake".into(),
++                required: true,
++                ..Default::default()
++            })
++            .build()
++            .expect("agent")
++    }
++
++    fn system_prompt_of(agent: &Agent) -> String {
++        match agent.history.first() {
++            Some(ConversationMessage::Chat(message)) if message.role == "system" => {
++                message.content.clone()
++            }
++            _ => String::new(),
++        }
++    }
++
++    #[tokio::test]
++    async fn agent_session_context_injected_once_per_conversation() {
++        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let mut agent = session_context_agent("openai.main", false, &calls);
++        agent.turn("hi").await.expect("first turn");
++        let prompt = system_prompt_of(&agent);
++        assert!(
++            prompt.contains(crate::agent::session_context::SESSION_CONTEXT_HEADER)
++                && prompt.contains("WAKE-TEXT-1"),
++            "first turn carries the session context"
++        );
++        agent.turn("again").await.expect("second turn");
++        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
++        assert!(system_prompt_of(&agent).contains("WAKE-TEXT-1"));
++
++        agent.clear_history();
++        agent.turn("new conversation").await.expect("third turn");
++        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
++        let prompt = system_prompt_of(&agent);
++        assert!(prompt.contains("WAKE-TEXT-2") && !prompt.contains("WAKE-TEXT-1"));
++    }
++
++    #[tokio::test]
++    async fn agent_session_context_skipped_without_memory_and_for_opencode_acp() {
++        for (provider, exclude_memory) in [("openai.main", true), ("opencode_acp.local", false)] {
++            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++            let mut agent = session_context_agent(provider, exclude_memory, &calls);
++            agent.turn("hi").await.expect("turn");
++            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0, "{provider}");
++            assert!(
++                !system_prompt_of(&agent)
++                    .contains(crate::agent::session_context::SESSION_CONTEXT_HEADER)
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn agent_session_context_required_failure_fails_the_turn() {
++        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
++        let mut agent = session_context_agent("openai.main", false, &calls);
++        agent.session_context_config.tool = "missing".into();
++        let error = agent.turn("hi").await.expect_err("required context missing");
++        assert!(format!("{error:#}").contains("mcp.session_context"), "{error:#}");
++        agent.session_context_config.required = false;
++        agent.turn("hi").await.expect("optional context continues");
++    }
++
+     #[tokio::test]
+     async fn turn_without_tools_returns_text() {
+         let model_provider = Box::new(MockModelProvider {
+diff --git a/crates/zeroclaw-runtime/src/agent/mod.rs b/crates/zeroclaw-runtime/src/agent/mod.rs
+index 6af4eef7a..f619158b8 100644
+--- a/crates/zeroclaw-runtime/src/agent/mod.rs
++++ b/crates/zeroclaw-runtime/src/agent/mod.rs
+@@ -18,6 +18,7 @@ pub mod personality;
+ pub mod personality_templates;
+ pub mod pricing_catalog;
+ pub mod prompt;
++pub mod session_context;
+ pub mod system_prompt;
+ pub mod thinking;
+ pub(crate) mod tool_call_format;
+diff --git a/crates/zeroclaw-runtime/src/agent/session_context.rs b/crates/zeroclaw-runtime/src/agent/session_context.rs
+new file mode 100644
+index 000000000..f1f75a03f
+--- /dev/null
++++ b/crates/zeroclaw-runtime/src/agent/session_context.rs
+@@ -0,0 +1,367 @@
++//! Session context from an MCP tool (`[mcp.session_context]`, local patch).
++//!
++//! At the start of a conversation the harness, never the model, calls one
++//! configured MCP tool through the agent's already-connected tool registry
++//! (`<server>__<tool>`) and adds the returned text to the system prompt as its
++//! own section for the rest of that conversation. The text is never logged
++//! and never truncated: text over `max_bytes` is refused.
++
++use std::collections::{HashMap, VecDeque};
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, LazyLock, Mutex};
++
++use anyhow::Result;
++use zeroclaw_api::tool::Tool;
++use zeroclaw_config::schema::McpSessionContextConfig;
++
++/// Heading of the system prompt section.
++pub const SESSION_CONTEXT_HEADER: &str = "## Shared memory (session context)";
++
++/// Bound on conversations whose session context the channel path caches.
++const MAX_CACHED_CONVERSATIONS: usize = 512;
++
++/// Whether `model_provider_ref` names the `opencode_acp` family, which runs
++/// its own system prompt (and its own session context plugin).
++fn is_opencode_acp(model_provider_ref: &str) -> bool {
++    model_provider_ref
++        .split('.')
++        .next()
++        .is_some_and(|family| family == "opencode_acp")
++}
++
++/// Whether the hook applies to this conversation at all.
++pub fn applies(
++    config: &McpSessionContextConfig,
++    model_provider_ref: &str,
++    inject_memory: bool,
++) -> bool {
++    if !config.enabled || !inject_memory {
++        return false;
++    }
++    if is_opencode_acp(model_provider_ref) {
++        static LOGGED: AtomicBool = AtomicBool::new(false);
++        if !LOGGED.swap(true, Ordering::Relaxed) {
++            ::zeroclaw_log::record!(
++                DEBUG,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
++                "mcp.session_context skipped for opencode_acp agents"
++            );
++        }
++        return false;
++    }
++    true
++}
++
++/// Call the configured tool and return its text, refusing text over
++/// `max_bytes`.
++pub async fn fetch(config: &McpSessionContextConfig, tools: &[Box<dyn Tool>]) -> Result<String> {
++    let name = config.tool_name();
++    let tool = tools
++        .iter()
++        .find(|tool| tool.name() == name)
++        .ok_or_else(|| {
++            anyhow::anyhow!(
++                "mcp.session_context: tool `{name}` is not available to this agent \
++                 (is the server connected and granted through mcp_bundles?)"
++            )
++        })?;
++    let result = tool.execute(config.tool_arguments()).await?;
++    if !result.success {
++        anyhow::bail!(
++            "mcp.session_context: tool `{name}` failed: {}",
++            result.error.as_deref().unwrap_or("no error message")
++        );
++    }
++    let text = result.output.into_string();
++    if text.len() > config.max_bytes {
++        anyhow::bail!(
++            "mcp.session_context: tool `{name}` returned {} bytes, over max_bytes = {}",
++            text.len(),
++            config.max_bytes
++        );
++    }
++    Ok(text)
++}
++
++/// Fetch with the `required` policy applied: `Err` only when required;
++/// otherwise a failure is logged and the conversation continues without it
++/// (`Ok(None)`). Empty text is `Ok(None)`.
++pub async fn resolve(
++    config: &McpSessionContextConfig,
++    tools: &[Box<dyn Tool>],
++) -> Result<Option<String>> {
++    match fetch(config, tools).await {
++        Ok(text) => {
++            ::zeroclaw_log::record!(
++                INFO,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Success)
++                    .with_attrs(::serde_json::json!({
++                        "tool": config.tool_name(),
++                        "bytes": text.len(),
++                    })),
++                "mcp.session_context loaded"
++            );
++            Ok((!text.trim().is_empty()).then_some(text))
++        }
++        Err(error) if config.required => Err(error),
++        Err(error) => {
++            ::zeroclaw_log::record!(
++                WARN,
++                ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
++                    .with_outcome(::zeroclaw_log::EventOutcome::Failure)
++                    .with_attrs(::serde_json::json!({"error": format!("{error:#}")})),
++                "mcp.session_context unavailable; continuing without it"
++            );
++            Ok(None)
++        }
++    }
++}
++
++/// The system prompt section carrying `text`.
++pub fn render_section(text: &str) -> String {
++    format!("{SESSION_CONTEXT_HEADER}\n\n{}\n", text.trim_end())
++}
++
++/// Append the section for `text` (if any) to `prompt`.
++pub fn append_section(prompt: &mut String, text: Option<&str>) {
++    if let Some(text) = text {
++        prompt.push_str("\n\n");
++        prompt.push_str(&render_section(text));
++    }
++}
++
++/// Per-conversation cache for the channel path: one entry per
++/// `(agent alias, conversation key)`, bounded, oldest evicted first. A
++/// failed optional fetch is cached as `None` so it is retried only for a new
++/// conversation.
++#[derive(Default)]
++pub struct SessionContextCache {
++    entries: HashMap<(String, String), Option<Arc<str>>>,
++    order: VecDeque<(String, String)>,
++}
++
++impl SessionContextCache {
++    fn get(&self, key: &(String, String)) -> Option<Option<Arc<str>>> {
++        self.entries.get(key).cloned()
++    }
++
++    fn insert(&mut self, key: (String, String), value: Option<Arc<str>>) {
++        if self.entries.insert(key.clone(), value).is_none() {
++            self.order.push_back(key);
++            while self.order.len() > MAX_CACHED_CONVERSATIONS {
++                if let Some(oldest) = self.order.pop_front() {
++                    self.entries.remove(&oldest);
++                }
++            }
++        }
++    }
++}
++
++static CHANNEL_CACHE: LazyLock<Mutex<SessionContextCache>> = LazyLock::new(Default::default);
++
++/// Session context for one channel turn. `new_conversation` (no prior turns,
++/// e.g. after `/new`) refreshes it; later turns reuse the cached text.
++pub async fn for_channel_turn(
++    config: &McpSessionContextConfig,
++    model_provider_ref: &str,
++    agent_alias: &str,
++    conversation_key: &str,
++    new_conversation: bool,
++    tools: &[Box<dyn Tool>],
++) -> Result<Option<Arc<str>>> {
++    for_channel_turn_in(
++        &CHANNEL_CACHE,
++        config,
++        model_provider_ref,
++        agent_alias,
++        conversation_key,
++        new_conversation,
++        tools,
++    )
++    .await
++}
++
++async fn for_channel_turn_in(
++    cache: &Mutex<SessionContextCache>,
++    config: &McpSessionContextConfig,
++    model_provider_ref: &str,
++    agent_alias: &str,
++    conversation_key: &str,
++    new_conversation: bool,
++    tools: &[Box<dyn Tool>],
++) -> Result<Option<Arc<str>>> {
++    if !applies(config, model_provider_ref, true) {
++        return Ok(None);
++    }
++    let key = (agent_alias.to_string(), conversation_key.to_string());
++    if !new_conversation
++        && let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
++    {
++        return Ok(cached);
++    }
++    let text = resolve(config, tools).await?.map(Arc::from);
++    cache
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .insert(key, text.clone());
++    Ok(text)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::AtomicUsize;
++    use zeroclaw_api::tool::ToolResult;
++
++    zeroclaw_api::mock_tool_attribution!(WakeTool);
++
++    struct WakeTool {
++        calls: Arc<AtomicUsize>,
++        reply: Result<String, String>,
++    }
++
++    #[async_trait::async_trait]
++    impl Tool for WakeTool {
++        fn name(&self) -> &str {
++            "optmem__optmem_wake"
++        }
++        fn description(&self) -> &str {
++            "wake"
++        }
++        fn parameters_schema(&self) -> serde_json::Value {
++            serde_json::json!({"type": "object"})
++        }
++        async fn execute(&self, args: serde_json::Value) -> anyhow::Result<ToolResult> {
++            assert_eq!(args, serde_json::json!({"part": 1}));
++            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
++            Ok(match &self.reply {
++                Ok(text) => ToolResult::ok(format!("{text} #{n}")),
++                Err(error) => ToolResult {
++                    success: false,
++                    output: zeroclaw_api::tool::ToolOutput::text(""),
++                    error: Some(error.clone()),
++                },
++            })
++        }
++    }
++
++    fn config(required: bool, max_bytes: usize) -> McpSessionContextConfig {
++        McpSessionContextConfig {
++            enabled: true,
++            server: "optmem".into(),
++            tool: "optmem_wake".into(),
++            arguments: Some(serde_json::json!({"part": 1})),
++            max_bytes,
++            required,
++        }
++    }
++
++    fn wake_tools(reply: Result<&str, &str>) -> (Vec<Box<dyn Tool>>, Arc<AtomicUsize>) {
++        let calls = Arc::new(AtomicUsize::new(0));
++        let tool = WakeTool {
++            calls: Arc::clone(&calls),
++            reply: reply.map(str::to_string).map_err(str::to_string),
++        };
++        (vec![Box::new(tool) as Box<dyn Tool>], calls)
++    }
++
++    #[tokio::test]
++    async fn session_context_is_cached_per_conversation_and_refreshed_for_new_ones() {
++        let cache = Mutex::new(SessionContextCache::default());
++        let (tools, calls) = wake_tools(Ok("wake"));
++        let cfg = config(true, 1_000);
++        let turn = |key: &'static str, new: bool| {
++            let (cache, cfg, tools) = (&cache, &cfg, &tools);
++            async move {
++                for_channel_turn_in(cache, cfg, "openai.main", "default", key, new, tools)
++                    .await
++                    .unwrap()
++                    .map(|text| text.to_string())
++            }
++        };
++        assert_eq!(turn("conv-a", true).await.as_deref(), Some("wake #1"));
++        assert_eq!(turn("conv-a", false).await.as_deref(), Some("wake #1"));
++        assert_eq!(calls.load(Ordering::SeqCst), 1, "later turns reuse the cache");
++        // A cache miss with prior turns (e.g. after a restart) fetches once.
++        assert_eq!(turn("conv-b", false).await.as_deref(), Some("wake #2"));
++        // A new conversation for the same key refreshes it.
++        assert_eq!(turn("conv-a", true).await.as_deref(), Some("wake #3"));
++        assert_eq!(turn("conv-a", false).await.as_deref(), Some("wake #3"));
++    }
++
++    #[tokio::test]
++    async fn session_context_over_max_bytes_is_refused_not_truncated() {
++        let (tools, _) = wake_tools(Ok(&"x".repeat(100)));
++        let error = fetch(&config(true, 50), &tools).await.unwrap_err();
++        assert!(format!("{error}").contains("max_bytes"), "{error}");
++        assert_eq!(resolve(&config(false, 50), &tools).await.unwrap(), None);
++        // At the limit the text arrives whole.
++        let (tools, _) = wake_tools(Ok(&"y".repeat(40)));
++        let text = fetch(&config(true, 43), &tools).await.unwrap();
++        assert_eq!(text.len(), 43);
++    }
++
++    #[tokio::test]
++    async fn session_context_required_fails_and_optional_continues() {
++        let (failing, _) = wake_tools(Err("server down"));
++        let error = resolve(&config(true, 1_000), &failing).await.unwrap_err();
++        assert!(format!("{error}").contains("server down"), "{error}");
++        assert_eq!(resolve(&config(false, 1_000), &failing).await.unwrap(), None);
++
++        // A missing tool (server not granted) follows the same policy.
++        let none: Vec<Box<dyn Tool>> = Vec::new();
++        assert!(resolve(&config(true, 1_000), &none).await.is_err());
++        assert_eq!(resolve(&config(false, 1_000), &none).await.unwrap(), None);
++
++        // An optional failure is cached for the conversation (no retry storm).
++        let cache = Mutex::new(SessionContextCache::default());
++        let (failing, calls) = wake_tools(Err("server down"));
++        let cfg = config(false, 1_000);
++        for new in [true, false, false] {
++            let got = for_channel_turn_in(&cache, &cfg, "openai.main", "a", "k", new, &failing)
++                .await
++                .unwrap();
++            assert!(got.is_none());
++        }
++        assert_eq!(calls.load(Ordering::SeqCst), 1);
++    }
++
++    #[tokio::test]
++    async fn session_context_skips_opencode_acp_disabled_and_memoryless_sessions() {
++        let (tools, calls) = wake_tools(Ok("wake"));
++        let cache = Mutex::new(SessionContextCache::default());
++        let got = for_channel_turn_in(
++            &cache,
++            &config(true, 1_000),
++            "opencode_acp.local",
++            "default",
++            "k",
++            true,
++            &tools,
++        )
++        .await
++        .unwrap();
++        assert!(got.is_none());
++        let mut disabled = config(true, 1_000);
++        disabled.enabled = false;
++        assert!(!applies(&disabled, "openai.main", true));
++        assert!(!applies(&config(true, 1_000), "openai.main", false));
++        assert!(applies(&config(true, 1_000), "openai.main", true));
++        assert!(!applies(&config(true, 1_000), "opencode_acp", true));
++        assert_eq!(calls.load(Ordering::SeqCst), 0);
++    }
++
++    #[test]
++    fn session_context_section_has_its_own_heading() {
++        let mut prompt = String::from("base");
++        append_section(&mut prompt, Some("memory text\n"));
++        assert_eq!(
++            prompt,
++            format!("base\n\n{SESSION_CONTEXT_HEADER}\n\nmemory text\n")
++        );
++        let mut untouched = String::from("base");
++        append_section(&mut untouched, None);
++        assert_eq!(untouched, "base");
++    }
 +}
 diff --git a/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs b/crates/zeroclaw-runtime/src/agent/turn/provider_call.rs
 index df0bf370c..40273e017 100644
