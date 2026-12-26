@@ -213,8 +213,7 @@ def purge_walk(ctx, tree, repos_root, d, repos):
             repos.add(H / q.relative_to(repos_root))
         if q.name in ('.android-home', '.android'):
             repos.add(repo)
-            gone = not (repo / '.git').exists()
-            if reproducible(repo, q.name, q) or (q.name == '.android-home' and gone and sdk_tree(q)):
+            if reproducible(repo, q.name, q):
                 purge_entry(ctx, tree, q, 'reproducible')
         elif q.is_file() and (ctx.legacy_note.match(q.name) or q.name == ctx.note_name):
             repos.add(repo)
@@ -239,16 +238,55 @@ def prune_empty(root):
             d.rmdir()
 
 
-def purge(ctx):
+def recovery_tree_blocker(ctx, repos_root, repos):
+    """Fail closed if a recovered item has an unknown or active owner."""
+    owners = set()
+    def walk_error(error):
+        raise error
+
+    for directory, dirs, files in os.walk(repos_root, followlinks=False, onerror=walk_error):
+        root = pathlib.Path(directory)
+        if root.is_symlink():
+            return 'symlink in recovery tree'
+        for name in dirs + files:
+            item = root / name
+            if item.is_symlink() or os.path.ismount(item):
+                return 'symlink or mount in recovery tree'
+            original = H / item.relative_to(repos_root)
+            matches = [repo for repo in repos if under(original, repo)]
+            if matches:
+                owners.add(max(matches, key=lambda repo: len(repo.parts)))
+            elif not any(under(repo, original) for repo in repos):
+                return 'recovery item has no verified repository owner'
+    for repo in sorted(owners):
+        if not valid(ctx, repo):
+            return 'repository owner is unavailable'
+        try:
+            why = process_activity(repo) or devenv_services(repo) or in_progress(repo) or recent(ctx, repo, status(repo))
+        except (OSError, subprocess.SubprocessError, RuntimeError):
+            return 'repository activity could not be verified'
+        if why:
+            return 'repository owner active: ' + why
+    return None
+
+
+def purge(ctx, repos):
     before = free()
     for tree, ts in recovery_trees(ctx):
         repos_root = tree / 'repos'
-        repos = set()
-        purge_walk(ctx, tree, repos_root, repos_root, repos)
+        try:
+            blocker = recovery_tree_blocker(ctx, repos_root, repos)
+        except OSError:
+            blocker = 'recovery tree could not be inspected'
+        if blocker:
+            ctx.emit({'event': 'purge_skipped', 'tree': str(tree), 'reason': blocker})
+            continue
+        tree_repos = set()
+        purge_walk(ctx, tree, repos_root, repos_root, tree_repos)
         if ctx.now - ts > ctx.a.retention_days * 86400:
             for q in sorted(repos_root.iterdir()):
                 purge_entry(ctx, tree, q, 'expired')
-            note_expiry(ctx, tree, repos)
+            note_expiry(ctx, tree, tree_repos)
         prune_empty(repos_root)
         if not any(repos_root.iterdir()):
             repos_root.rmdir()
@@ -621,13 +659,13 @@ def main(argv=None):
         sys.exit('unexpected hostname')
     os.umask(0o077)
     ctx = Ctx(a)
+    repos = load_repos(ctx)
     ctx.recovery.mkdir(parents=True, mode=0o700)
     ctx.emit({'event': 'start', 'batch': ctx.stamp, 'free': free(), 'recovery': str(ctx.recovery), 'retention_days': a.retention_days,
               'active_window_hours': a.active_window_hours})
-    purge(ctx)
+    purge(ctx, repos)
     if a.purge_only:
         return 0
-    repos = load_repos(ctx)
     ctx.emit({'event': 'clean_start', 'repo_count': len(repos), 'home_excluded': H not in repos})
     before = free()
     pending, results = list(repos), []

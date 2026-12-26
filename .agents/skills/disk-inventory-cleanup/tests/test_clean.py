@@ -161,6 +161,43 @@ class CleanTest(unittest.TestCase):
         self.assertTrue(any(x.get("event") == "clean_start" and x["repo_count"] == 0 for x in rows))
         self.assertEqual((self.home / "precious.txt").read_text(), "home data")
 
+    def test_invalid_manifest_cannot_purge_recovery(self):
+        sdk = self.state / "20991231T000000/recovery/repos/Sources/missing/.android-home/android-sdk"
+        sdk.mkdir(parents=True)
+        manifest = self.home / "manifest.json"
+        manifest.write_text('{"repositories":[]}')
+        result = subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), "--manifest", str(manifest),
+             "--manifest-sha256", "0" * 64, "--label", "test",
+             "--expect-hostname", socket.gethostname(), "--state-dir", str(self.state),
+             "--root", str(self.home / "Sources"), "--purge-only"],
+            env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue(sdk.exists())
+
+    def test_recovery_sdk_without_source_proof_is_preserved(self):
+        sdk = self.state / "20991231T000000/recovery/repos/Sources/missing/.android-home/android-sdk"
+        sdk.mkdir(parents=True)
+        (sdk / "contents").write_text("unclassified data")
+        self.run_clean([], "--purge-only")
+        self.assertTrue(sdk.exists())
+        self.assertTrue((sdk / "contents").exists())
+
+    def test_purge_does_not_touch_active_repository_or_its_note(self):
+        repo = self.repo("project")
+        self.age(repo)
+        (repo / "draft.txt").write_text("work in progress")
+        old = self.state / "20200101T000000/recovery/repos/Sources/project"
+        (old / ".android-home/android-sdk").mkdir(parents=True)
+        (old / ".android-home/android-sdk/contents").write_text("sdk")
+        (old / ".env.local").write_text("unique")
+        note = repo / self.note
+        note.write_text("Existing evidence\n")
+        self.run_clean([repo], "--purge-only")
+        self.assertTrue((old / ".android-home/android-sdk/contents").exists())
+        self.assertTrue((old / ".env.local").exists())
+        self.assertEqual(note.read_text(), "Existing evidence\n")
+
 
 if __name__ == "__main__":
     unittest.main()
