@@ -5,6 +5,7 @@ Modes:
   local: primary agents and subagents use the currently served vLLM model.
   gpt:  selected native GPT for primary agents, vLLM for subagents.
   full-gpt: selected native GPT for primary agents, GPT-6 Luna for subagents.
+  gpt-efficient: Sol for Plan, Terra for Build, Luna for helpers and ZeroClaw.
   instant: select GPT-6.2 Instant through the installed native Web provider.
 The systemd vLLM patcher calls --mode keep on every restart to preserve the
 selected mode (including full-gpt). Compaction inherits the TUI's own model.
@@ -22,6 +23,8 @@ from urllib.parse import urlsplit
 GPT_MODEL = "openai/gpt-6.1-sol"
 GPT_MODELS = (GPT_MODEL, "openai/gpt-6.2-sol", "openai/gpt-6.3-astra")
 GPT_ECONOMY_MODEL = "openai/gpt-6-luna"
+GPT_TERRA_MODEL = "openai/gpt-6.1-terra"
+GPT_PLAN_MODEL = "openai/gpt-6.2-sol"
 INSTANT_PROVIDER = "opencode-chatgpt-web"
 INSTANT_MODEL_KEY = "gpt-6.2-instant"
 INSTANT_MODEL = f"{INSTANT_PROVIDER}/{INSTANT_MODEL_KEY}"
@@ -32,7 +35,7 @@ INSTANT_PACKAGE = "@opencode/ai/providers/openai/responses"
 # billed Anthropic API route was retired and its credentials removed.
 CLAUDE_MAX_MODEL = "claude-agent/opus"
 CLAUDE_MODELS = {"claude-max": CLAUDE_MAX_MODEL}
-MODES = (*CLAUDE_MODELS, "gpt", "full-gpt", "local", *WEB_MODELS)
+MODES = (*CLAUDE_MODELS, "gpt", "full-gpt", "gpt-efficient", "local", *WEB_MODELS)
 WEB_VLLM_DENY = {"action": "provider.use", "resource": "vllm", "effect": "deny"}
 # High-capability primary agents still use normal/medium reasoning in order
 # to preserve users' existing Business quota; small agents use Luna.
@@ -330,7 +333,7 @@ def main():
             raw_context = int(model_env.get("MAX_MODEL_LEN", 49152))
             context = max(1024, raw_context - (output * 3 // 2))
             base_url = f"http://localhost:{int(model_env.get('PORT', 8000))}/v1"
-        elif selected_mode not in WEB_MODELS and selected_mode not in CLAUDE_MODELS:
+        elif selected_mode not in WEB_MODELS and selected_mode not in CLAUDE_MODELS and selected_mode != "gpt-efficient":
             raise SystemExit("--local-key is required for local and existing GPT policies")
         else:
             local_model = None
@@ -340,6 +343,8 @@ def main():
             primary = subagents = WEB_MODELS[selected_mode]
         elif selected_mode in CLAUDE_MODELS:
             primary = subagents = CLAUDE_MODELS[selected_mode]
+        elif selected_mode == "gpt-efficient":
+            primary, subagents = GPT_TERRA_MODEL, GPT_ECONOMY_MODEL
         else:
             primary = gpt_model if selected_mode in ("gpt", "full-gpt") else local_model
             subagents = GPT_ECONOMY_MODEL if selected_mode == "full-gpt" else local_model
@@ -350,6 +355,7 @@ def main():
                 "claude-max": "Claude Opus (Max)",
                 "instant": "GPT-6.2 Instant Web",
                 "full-gpt": "Full GPT",
+                "gpt-efficient": "Efficient GPT",
                 "gpt": "GPT + local subagents",
                 "local": "vLLM",
             }[saved_mode]
@@ -375,8 +381,8 @@ def main():
         agents = data.setdefault("agent", {})
         for name in PRIMARY_AGENTS:
             agent = agents.setdefault(name, {})
-            agent["model"] = primary
-            if selected_mode == "full-gpt":
+            agent["model"] = GPT_PLAN_MODEL if selected_mode == "gpt-efficient" and name == "plan" else primary
+            if selected_mode in ("full-gpt", "gpt-efficient"):
                 agent["variant"] = FULL_GPT_VARIANTS[name]
             elif selected_mode in CLAUDE_MODELS:
                 agent["variant"] = "medium"
@@ -385,7 +391,7 @@ def main():
         for name in LOCAL_SUBAGENTS + LOCAL_HELPERS:
             agent = agents.setdefault(name, {})
             agent["model"] = subagents
-            if selected_mode == "full-gpt":
+            if selected_mode in ("full-gpt", "gpt-efficient"):
                 agent["variant"] = FULL_GPT_VARIANTS[name]
             elif selected_mode in CLAUDE_MODELS:
                 agent["variant"] = "medium"

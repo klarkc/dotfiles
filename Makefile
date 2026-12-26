@@ -143,7 +143,11 @@ endif
 # require `SMOKE_TESTS_ENABLED=true make test` to prevent an unrelated
 # network service from blocking every Git commit.
 .PHONY: test
-test: flake.check bashrc.test firefox.RecurrenceTest smoke
+test: flake.check bashrc.test firefox.RecurrenceTest opencode.efficientRouterTest smoke
+
+.PHONY: opencode.efficientRouterTest
+opencode.efficientRouterTest:
+	@node --test .local/lib/opencode-efficient-router/test.mjs
 
 # Own source-only recurrence model; no browser jobs or external sends.
 .PHONY: firefox.RecurrenceTest

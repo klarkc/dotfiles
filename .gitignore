@@ -156,6 +156,11 @@
 /.local/lib/opencode-sessions-mcp/*
 !/.local/lib/opencode-sessions-mcp/server.py
 !/.local/lib/opencode-sessions-mcp/test_server.py
+# OpenCode efficient model router and its tests.
+!/.local/lib/opencode-efficient-router
+/.local/lib/opencode-efficient-router/*
+!/.local/lib/opencode-efficient-router/index.js
+!/.local/lib/opencode-efficient-router/test.mjs
 # OpenCode intervention-alerts server plugin (disabled by default) and its tests.
 !/.local/lib/opencode-intervention-alerts
 /.local/lib/opencode-intervention-alerts/*

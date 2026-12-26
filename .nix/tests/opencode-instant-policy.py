@@ -305,6 +305,31 @@ class InstantPolicyTest(unittest.TestCase):
                     self.assertEqual(actual["small_model"], "openai/gpt-6-luna" if mode == "full-gpt" else "vllm/fixture")
                     self.assertEqual(actual["providers"], self.data["providers"])
 
+    def test_efficient_profile_without_vllm_and_restart(self):
+        self.save()
+        for mode, extra in (("gpt-efficient", ()), ("keep", ()), ("keep", ("--local-key", "fixture"))):
+            result = self.run_policy(mode, *extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        actual = json.loads(self.path.read_text())
+        self.assertEqual(self.marker.read_text().strip(), "gpt-efficient")
+        self.assertEqual(actual["model"], "openai/gpt-6.1-terra")
+        self.assertEqual(actual["small_model"], "openai/gpt-6-luna")
+        for name, model, variant in (
+            ("build", "openai/gpt-6.1-terra", "medium"),
+            ("plan", "openai/gpt-6.2-sol", "medium"),
+            ("general", "openai/gpt-6-luna", "low"),
+            ("explore", "openai/gpt-6-luna", "none"),
+            ("summary", "openai/gpt-6-luna", "low"),
+            ("title", "openai/gpt-6-luna", "none"),
+        ):
+            self.assertEqual(actual["agent"][name]["model"], model)
+            self.assertEqual(actual["agent"][name]["variant"], variant)
+        self.assertNotIn("model", actual["agent"]["compaction"])
+        self.assertEqual(actual["agent"]["zeroclaw"], self.data["agent"]["zeroclaw"])
+        result = self.run_policy("claude-max")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.marker.read_text().strip(), "claude-max")
+
     def test_native_model_not_applied_to_web_policy(self):
         self.save()
         before = self.path.read_bytes()
