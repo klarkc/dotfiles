@@ -132,17 +132,25 @@ def main():
     cli.add_argument("--negative-no-bundle",action="store_true")
     cli.add_argument("--production",action="store_true")
     cli.add_argument("--search-first",action="store_true")
+    cli.add_argument("--wake-probe",action="store_true",
+                     help="Require the synthetic wake marker in the initial system context")
+    cli.add_argument("--wake-unavailable",action="store_true",
+                     help="Require a failed mandatory wake to stop before the provider")
     cli.add_argument("--zeroclaw",required=True,type=Path)
     cli.add_argument("--server",required=True,type=Path)
     cli.add_argument("--memory",required=True,type=Path)
     cli.add_argument("--sidecar",required=True,type=Path)
     cli.add_argument("--output",required=True,type=Path)
     args=cli.parse_args()
+    if args.wake_unavailable and not args.wake_probe:
+        cli.error("--wake-unavailable requires --wake-probe")
     if args.output.exists():
         raise FileExistsError("Never overwrite previous harness evidence")
     args.output.mkdir(mode=0o700)
     AgentMock.events=[]
     AgentMock.search_first=args.search_first
+    if args.wake_probe:
+        AgentMock.wake_probe=("Call optmem__", "Synthetic wake context for local validation")
     if args.production:
         AgentMock.memory_key="optmem.production.integration"
         AgentMock.memory_text="OptMem production on solo098 uses one shared canonical writer"
@@ -157,7 +165,11 @@ def main():
         command=json.dumps(["-B",str(args.server),"--harness","zeroclaw",
                              "--memory-dir",str(args.memory),"--sidecar",str(args.sidecar)]
                              + (["--production"] if args.production else []))
-        conf=f'''schema_version=3
+        mcp_command="/usr/bin/python3"
+        if args.wake_unavailable:
+            command="[]"
+            mcp_command="/bin/false"
+        conf=f'''schema_version=4
 
 [providers.models.vllm.default]
 base_url="{uri}"
@@ -196,10 +208,18 @@ open_skills_enabled=false
 enabled=true
 deferred_loading=false
 
+[mcp.session_context]
+enabled={str(args.wake_probe).lower()}
+server="optmem_stage"
+tool="optmem_wake"
+arguments={{part=1}}
+max_bytes=20000
+required=true
+
 [[mcp.servers]]
 name="optmem_stage"
 transport="stdio"
-command="/usr/bin/python3"
+command="{mcp_command}"
 args={command}
 tool_timeout_secs=15
 '''
@@ -241,6 +261,14 @@ tool_timeout_secs=15
     out.write_text(json.dumps(output,indent=2)+"\n")
     out.chmod(0o600)
     print(json.dumps({k:v for k,v in output.items() if k not in ("events","stderr_class")}))
+    if args.wake_unavailable:
+        reported="mcp.session_context" in (p.stderr+p.stdout)
+        stopped=(output["zero_claw_exit"]!=0 and not output["saw_provider_request"]
+                 and reported)
+        print(json.dumps({"mandatory_wake_stopped_before_provider":stopped}))
+        if not stopped:
+            raise AssertionError("Mandatory wake failure did not stop the provider call")
+        return
     if args.negative_no_bundle:
         success=output["zero_claw_exit"]==0 and not output["provider_tool_schema_seen"] and not output["model_requested_tool"]
     else:
@@ -248,6 +276,12 @@ tool_timeout_secs=15
                      output["model_requested_tool"],output["actual_tool_result_returned"],
                      output["last_stdout_contains_found"],output["expected_bearer_sent"],
                      not args.search_first or output["model_requested_search"]))
+    if args.wake_probe:
+        probes=[event for event in events if event.get("phase")=="wake_probe"]
+        wake_present=bool(probes and probes[0]["system_has_memory"]
+                          and not probes[0]["history_has_memory"])
+        print(json.dumps({"native_wake_initial_system_context":wake_present}))
+        success=success and wake_present
     if not success:
         raise AssertionError("Real ZeroClaw MCP integration not yet proved")
 

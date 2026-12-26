@@ -284,6 +284,8 @@
               # the loopback /api/notify route. Local; drop once upstream ships
               # an equivalent (see the header of the patch).
               ./.nix/zeroclaw-opencode-acp.patch
+              # The CLI uses a separate turn loop; inject the same native wake.
+              ./.nix/zeroclaw-cli-session-context.patch
             ];
             cargoDeps = pkgs.rustPlatform.importCargoLock {
               lockFile = "${inputs.zeroclaw-src}/Cargo.lock";

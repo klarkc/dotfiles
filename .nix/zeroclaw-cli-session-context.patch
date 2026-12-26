@@ -1,0 +1,54 @@
+--- a/crates/zeroclaw-runtime/src/agent/loop_.rs
++++ b/crates/zeroclaw-runtime/src/agent/loop_.rs
+@@ -1900,3 +1900,5 @@
+         // Populate all channel-driven tool handles from the registered factory.
++        // Fetch once per CLI conversation, only when the native wake applies.
++        let mut cli_session_context: Option<Option<String>> = None;
+         let count = seed_channel_handles(
+             &config,
+@@ -2451,6 +2453,22 @@
+                         thinking_params.system_prompt_prefix.as_deref(),
+                         runtime.shell_profile().as_ref(),
+                     )?;
++                    if config.mcp.enabled
++                        && origin == TurnOrigin::Interactive
++                        && !is_subagent_caller
++                        && crate::agent::session_context::applies(
++                            &config.mcp.session_context, &provider_name, !memory_free,
++                        )
++                    {
++                        if cli_session_context.is_none() {
++                            cli_session_context = Some(crate::agent::session_context::resolve(
++                                &config.mcp.session_context, &tools_registry,
++                            ).await?);
++                        }
++                        crate::agent::session_context::append_section(
++                            &mut sys_msg.content, cli_session_context.as_ref().and_then(Option::as_deref),
++                        );
++                    }
+                 }
+                 match zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                     .scope(
+@@ -3116,6 +3134,22 @@
+                             thinking_params.system_prompt_prefix.as_deref(),
+                             runtime.shell_profile().as_ref(),
+                         )?;
++                        if config.mcp.enabled
++                            && origin == TurnOrigin::Interactive
++                            && !is_subagent_caller
++                            && crate::agent::session_context::applies(
++                                &config.mcp.session_context, &provider_name, !memory_free,
++                            )
++                        {
++                            if cli_session_context.is_none() {
++                                cli_session_context = Some(crate::agent::session_context::resolve(
++                                    &config.mcp.session_context, &tools_registry,
++                                ).await?);
++                            }
++                            crate::agent::session_context::append_section(
++                                &mut sys_msg.content, cli_session_context.as_ref().and_then(Option::as_deref),
++                            );
++                        }
+                     }
+                     match zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                         .scope(
