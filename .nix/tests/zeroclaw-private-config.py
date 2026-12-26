@@ -126,6 +126,7 @@ assert template["channels"]["discord"]["default"]["slash_commands"] is True
 assert template["channels"]["discord"]["default"]["slash_command_scope"] == "guild"
 # The agent loop refuses a provider without a model, even one it ignores.
 assert template["providers"]["models"]["opencode_acp"]["local"]["model"]
+assert template["providers"]["models"]["opencode_acp"]["local"]["sessions_tool"] is False
 check(False)
 check(True)
 check(True, notify=True)

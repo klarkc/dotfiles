@@ -27,7 +27,7 @@ env_passthrough = ["HOME", "PATH", "XDG_RUNTIME_DIR"]
 agent = "zeroclaw"
 permission = "ask"
 permission_timeout_secs = 300
-sessions_tool = true
+sessions_tool = false
 timeout_secs = 86400
 
 [providers.transcription.groq.default]

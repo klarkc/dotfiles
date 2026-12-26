@@ -44,7 +44,9 @@
     # ZeroClaw is pinned upstream because nixpkgs can lag behind releases.
     # Build the pinned source with this flake's current rustPlatform rather
     # than upstream's own Nix package, so the toolchain follows our nixpkgs.
-    # Bump note: ZeroClaw release tag. When bumping, also update
+    # Bump note: run heavy builds one at a time in a systemd scope with MemoryMax,
+    # CARGO_BUILD_JOBS=1, debug info disabled, nice 19, and Nix max-jobs 1
+    # and cores 2; do not run them alongside make test. When bumping, also update
     # `version`/`ZEROCLAW_BUILD_ID` in `zeroclawWithLandlock`, run
     # `nix flake update zeroclaw-src`, and rebase every `.nix/zeroclaw-*.patch`
     # (re-check that `allowed_roots_read_only` still reaches the policy and
