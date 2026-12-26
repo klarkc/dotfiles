@@ -330,6 +330,16 @@ class InstantPolicyTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.marker.read_text().strip(), "claude-max")
 
+    def test_default_efficient_profile_without_marker(self):
+        self.data["model"] = "openai/gpt-6.1-terra"
+        self.data["small_model"] = "openai/gpt-6-luna"
+        self.data.setdefault("agent", {}).setdefault("plan", {})["model"] = "openai/gpt-6.2-sol"
+        self.save()
+        result = self.run_policy("keep")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.marker.read_text().strip(), "gpt-efficient")
+        self.assertEqual(json.loads(self.path.read_text())["agent"]["build"]["model"], "openai/gpt-6.1-terra")
+
     def test_native_model_not_applied_to_web_policy(self):
         self.save()
         before = self.path.read_bytes()

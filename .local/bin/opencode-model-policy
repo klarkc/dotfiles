@@ -306,7 +306,11 @@ def main():
         elif data.get("model") == CLAUDE_MAX_MODEL:
             saved_mode = "claude-max"
         elif saved_mode not in MODES:
-            if str(data.get("model", "")).startswith("openai/"):
+            if (data.get("model") == GPT_TERRA_MODEL
+                    and data.get("small_model") == GPT_ECONOMY_MODEL
+                    and data.get("agent", {}).get("plan", {}).get("model") == GPT_PLAN_MODEL):
+                saved_mode = "gpt-efficient"
+            elif str(data.get("model", "")).startswith("openai/"):
                 saved_mode = ("full-gpt" if data.get("small_model") == GPT_ECONOMY_MODEL
                               else "gpt")
             else:

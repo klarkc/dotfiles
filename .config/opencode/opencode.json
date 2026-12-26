@@ -1,7 +1,7 @@
 {
 	"$schema": "https://opencode.ai/config.json",
 	"update": "disable",
-	"model": "claude-agent/opus",
+	"model": "openai/gpt-6.1-terra",
 	"tool_output": {
 		"max_lines": 300,
 		"max_bytes": 16000
@@ -121,11 +121,11 @@
 	},
 	"agent": {
 		"build": {
-			"model": "claude-agent/opus",
+			"model": "openai/gpt-6.1-terra",
 			"variant": "medium"
 		},
 		"plan": {
-			"model": "claude-agent/opus",
+			"model": "openai/gpt-6.2-sol",
 			"options": {
 				"reasoningEffort": "medium",
 				"reasoningSummary": "auto",
@@ -140,14 +140,14 @@
 		"general": {
 			"temperature": 0.6,
 			"top_p": 0.95,
-			"model": "claude-agent/opus",
-			"variant": "medium"
+			"model": "openai/gpt-6-luna",
+			"variant": "low"
 		},
 		"explore": {
 			"temperature": 0.35,
 			"top_p": 0.9,
-			"model": "claude-agent/opus",
-			"variant": "medium"
+			"model": "openai/gpt-6-luna",
+			"variant": "none"
 		},
 		"compaction": {
 			"temperature": 0.1,
@@ -156,14 +156,14 @@
 		"summary": {
 			"temperature": 0.1,
 			"top_p": 0.7,
-			"model": "claude-agent/opus",
-			"variant": "medium"
+			"model": "openai/gpt-6-luna",
+			"variant": "low"
 		},
 		"title": {
 			"temperature": 0.1,
 			"top_p": 0.7,
-			"model": "claude-agent/opus",
-			"variant": "medium"
+			"model": "openai/gpt-6-luna",
+			"variant": "none"
 		},
 		"zeroclaw": {
 			"description": "Autonomous assistant session driven by ZeroClaw over ACP; every MCP write asks the human through ZeroClaw's approvals.",
@@ -234,7 +234,7 @@
 			"timeout": 30000
 		}
 	},
-	"small_model": "claude-agent/opus",
+	"small_model": "openai/gpt-6-luna",
 	"providers": {
 		"opencode-chatgpt-web": {
 			"name": "OpenCode ChatGPT",

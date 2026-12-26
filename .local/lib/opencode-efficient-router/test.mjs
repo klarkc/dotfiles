@@ -1,6 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import plugin, { route } from "./index.js";
+import plugin, { modeFromConfig, route } from "./index.js";
+
+test("recognizes the default profile without a local mode marker", () => {
+	const config = {
+		model: "openai/gpt-6.1-terra",
+		small_model: "openai/gpt-6-luna",
+		agent: { plan: { model: "openai/gpt-6.2-sol" } },
+	};
+	assert.equal(modeFromConfig(config), "gpt-efficient");
+	assert.equal(modeFromConfig({ ...config, small_model: "vllm/local" }), "");
+	assert.equal(modeFromConfig({}), "");
+});
 
 test("registers the OpenCode V2 model resolution hook", async () => {
 	let name, callback;

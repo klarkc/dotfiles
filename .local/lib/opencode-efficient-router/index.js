@@ -14,6 +14,14 @@ const routes = {
 	zeroclaw: ["gpt-6-luna", "low"],
 };
 
+export function modeFromConfig(config) {
+	return config?.model === "openai/gpt-6.1-terra" &&
+		config?.small_model === "openai/gpt-6-luna" &&
+		config?.agent?.plan?.model === "openai/gpt-6.2-sol"
+		? "gpt-efficient"
+		: "";
+}
+
 export function route(event, mode) {
 	if (mode !== "gpt-efficient" || event.model.providerID !== "openai") return;
 	const target = event.kind === "title" ? routes.title : routes[event.agent];
@@ -24,14 +32,24 @@ export function route(event, mode) {
 export default {
 	id: "gpt-efficient-router",
 	async setup(ctx) {
-		const marker = join(homedir(), ".config", "opencode", ".llm-primary-mode");
+		const directory = join(homedir(), ".config", "opencode");
+		const marker = join(directory, ".llm-primary-mode");
 		await ctx.session.hook("experimental.model.resolve", async (event) => {
 			let mode;
 			try {
 				mode = (await readFile(marker, "utf8")).trim();
 			} catch (error) {
-				if (error.code === "ENOENT") return;
-				throw error;
+				if (error.code !== "ENOENT") throw error;
+				try {
+					mode = modeFromConfig(
+						JSON.parse(
+							await readFile(join(directory, "opencode.json"), "utf8"),
+						),
+					);
+				} catch (configError) {
+					if (configError.code === "ENOENT") return;
+					throw configError;
+				}
 			}
 			route(event, mode);
 		});
