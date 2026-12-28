@@ -143,7 +143,11 @@ endif
 # require `SMOKE_TESTS_ENABLED=true make test` to prevent an unrelated
 # network service from blocking every Git commit.
 .PHONY: test
-test: flake.check bashrc.test firefox.RecurrenceTest opencode.efficientRouterTest smoke
+test: flake.check bashrc.test firefox.RecurrenceTest opencode.efficientRouterTest vast.qwen4CheckTest smoke
+
+.PHONY: vast.qwen4CheckTest
+vast.qwen4CheckTest:
+	@python3 -B .nix/tests/vast-qwen4-check.py
 
 .PHONY: opencode.efficientRouterTest
 opencode.efficientRouterTest:

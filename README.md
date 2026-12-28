@@ -50,6 +50,7 @@ Machine-specific configurations and enabled features are maintained in host bran
 - Rolling 30-day work activity report as an evidence-linked PDF: [work-activity-report](.agents/skills/work-activity-report/SKILL.md). Read-only on Jira/Confluence/Bitbucket (MCP), the local Git clone, OpenCode sessions and ChatGPT exports; repository and author come from `WORK_REPORT_*` values in `.profile_override`; output stays under `~/.local/state/work-activity-report/`.
 - Self-hosted Desktop Commander MCP for ChatGPT (setup, OAuth and operational limits: [`.nix/desktop-commander-mcp.md`](.nix/desktop-commander-mcp.md))
 - [ZeroClaw](https://github.com/zeroclaw-labs/zeroclaw) with Landlock-confined tools and a hardened user service
+- Read-only Vast Qwen4 offer screening: `.local/bin/vast-qwen4-check --max-first-hour 2` uses `VAST_API_KEY` from the environment and estimates a $100 monthly budget using 93.5 billed hours, 22 starts, 100 GB disk, 60 GB download and 2 GB upload per start. It only identifies candidate RTX PRO 6000 offers; price estimates do not enforce spending, and neither the model, engine, two concurrent 262144-token contexts nor security are validated by an offer listing. No instances are created, changed or deleted.
 
 ## Supported setups
 
