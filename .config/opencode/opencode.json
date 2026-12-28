@@ -236,6 +236,27 @@
 	},
 	"small_model": "openai/gpt-6-luna",
 	"providers": {
+		"vast-emergency": {
+			"name": "Vast emergency",
+			"package": "@opencode/ai/providers/openai-compatible",
+			"settings": {
+				"baseURL": "{env:VAST_EMERGENCY_BASE_URL}"
+			},
+			"models": {
+				"qwen": {
+					"modelID": "Qwen/Qwen3.8-27B-FP8",
+					"capabilities": {
+						"tools": true,
+						"input": ["text"],
+						"output": ["text"]
+					},
+					"limit": {
+						"context": 65536,
+						"output": 4096
+					}
+				}
+			}
+		},
 		"opencode-chatgpt-web": {
 			"name": "OpenCode ChatGPT",
 			"package": "@opencode/ai/providers/openai/responses",
