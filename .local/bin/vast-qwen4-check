@@ -19,8 +19,10 @@ GPU_NAMES = {
     "RTX PRO 6000 S",
     "RTX PRO 6000 WS",
     "RTX PRO 6000 Max-Q",
+    "RTX PRO 5000",
 }
-MIN_VRAM_MIB = 96000
+# The 48 GB candidate has not yet proved even the minimum context at runtime.
+MIN_VRAM_MIB = 48000
 MIN_HOST_RAM_MIB = 65536
 DISK_GB = 100
 DOWNLOAD_TB = 0.060
@@ -49,8 +51,12 @@ def select(offers, max_first_hour, monthly_budget, hours_per_month, starts_per_m
         down = number(offer.get("internet_down_cost_per_tb"))
         up = number(offer.get("internet_up_cost_per_tb"))
         ask_id = offer.get("id")
+        # Reject offers whose advertised memory is implausible for their model.
+        # This is a screening range, not a proof of model/runtime capacity.
+        maximum_ram = 52000 if gpu == "RTX PRO 5000" else 102400
         if (
-            gpu not in GPU_NAMES or ram is None or not MIN_VRAM_MIB <= ram <= 131072
+            gpu not in GPU_NAMES or ram is None or not MIN_VRAM_MIB <= ram <= maximum_ram
+            or (gpu != "RTX PRO 5000" and ram < 90000)
             or host_ram is None or host_ram < MIN_HOST_RAM_MIB
             or reliability is None or reliability < 0.985
             or cuda is None or cuda < 13.0 or disk is None or disk < DISK_GB
@@ -128,7 +134,8 @@ def main():
         "read_only": True,
         "model": MODEL,
         "engine": "sglang",
-        "required_context_per_sequence": 262144,
+        "preferred_context_per_sequence": 262144,
+        "minimum_context_per_sequence": 65536,
         "required_simultaneous_sequences": 2,
         "capacity_verified": False,
         "price_is_estimate_not_spending_guard": True,

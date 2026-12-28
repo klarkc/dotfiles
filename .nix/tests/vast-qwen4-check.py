@@ -36,6 +36,11 @@ class Offers(unittest.TestCase):
         self.assertAlmostEqual(row["estimated_first_hour_usd"], .864)
         self.assertEqual(row["estimated_month_usd"], 76.21)
 
+    def test_blackwell_48gb_is_unverified_candidate(self):
+        row = self.choose([offer(gpu_name="RTX PRO 5000", gpu_ram=48935)])[0]
+        self.assertEqual(row["vram_mib"], 48935)
+        self.assertEqual(self.choose([offer(gpu_name="RTX PRO 5000", gpu_ram=73415)]), [])
+
     def test_unknown_or_expensive_cost_fails_closed(self):
         for value in (None, -1, float("nan"), "1"):
             self.assertEqual(self.choose([offer(internet_down_cost_per_tb=value)]), [])
