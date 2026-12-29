@@ -61,6 +61,7 @@
 !/.local/bin/optmem-bash-smoke-test
 !/.local/bin/optmem-nap
 !/.local/bin/coding-agents-smoke-test
+!/.local/bin/coding-agents-controlled-test
 !/.local/bin/opencode-service-env-smoke-test
 !/.local/bin/desktop-commander-mcp-smoke-test
 !/.local/bin/git-privacy-audit-skill-smoke-test

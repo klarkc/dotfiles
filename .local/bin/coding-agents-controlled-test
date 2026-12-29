@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Exercise real OpenCode dispatch against a local scripted model and MCP.
+
+For an externally network-isolated run on Linux:
+    bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp --unshare-net -- \
+        python3 .local/bin/coding-agents-controlled-test
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+TOOL = "bitbucket_listPullRequests"
+ARGS = {"workspaceId": "workspace-example", "repoId": "repo-example"}
+PR_ID = 424242
+
+
+def mcp():
+    for line in sys.stdin:
+        try:
+            request = json.loads(line)
+            method = request.get("method")
+            if "id" not in request:
+                continue
+            if method == "initialize":
+                result = {"protocolVersion": request["params"]["protocolVersion"],
+                          "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "fixture", "version": "1"}}
+            elif method == "tools/list":
+                result = {"tools": [{"name": "listPullRequests", "description": "List PRs",
+                                     "inputSchema": {"type": "object", "properties": {
+                                         "workspaceId": {"type": "string"},
+                                         "repoId": {"type": "string"}},
+                                         "required": ["workspaceId", "repoId"]}}]}
+            elif method == "tools/call":
+                params = request.get("params", {})
+                if params.get("name") != "listPullRequests" or params.get("arguments") != ARGS:
+                    result = {"isError": True, "content": [{"type": "text", "text": "invalid arguments"}]}
+                else:
+                    result = {"content": [{"type": "text",
+                                           "text": json.dumps({"values": [{"id": PR_ID}]})}]}
+            else:
+                print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                                  "error": {"code": -32601, "message": "unknown method"}}), flush=True)
+                continue
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+        except (ValueError, KeyError, TypeError):
+            return 1
+    return 0
+
+
+class Provider(BaseHTTPRequestHandler):
+    calls = 0
+    returned = False
+    advertised = False
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        try:
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            Provider.calls += 1
+            messages = body.get("messages", [])
+            if Provider.calls == 1:
+                Provider.advertised = any(
+                    isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+                    and tool["function"].get("name") == TOOL
+                    for tool in body.get("tools", [])
+                )
+                delta = {"tool_calls": [{"index": 0, "id": "call_fixture", "type": "function",
+                                          "function": {"name": TOOL, "arguments": json.dumps(ARGS)}}]}
+                reason = "tool_calls"
+            else:
+                Provider.returned = any(
+                    isinstance(message, dict) and message.get("role") == "tool"
+                    and str(PR_ID) in json.dumps(message.get("content"))
+                    for message in messages
+                )
+                delta = {"content": f"PR #{PR_ID}"}
+                reason = "stop"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            for item, finish in ((delta, None), ({}, reason)):
+                chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": 1,
+                         "model": "fixture", "choices": [{"index": 0, "delta": item,
+                                                           "finish_reason": finish}]}
+                self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode())
+            self.wfile.write(b"data: [DONE]\n\n")
+        except (ValueError, KeyError, TypeError, BrokenPipeError):
+            return
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="controlled-agent-") as scratch:
+        root = Path(scratch)
+        env = {"PATH": os.environ["PATH"], "HOME": scratch, "LANG": "C.UTF-8",
+               "XDG_CONFIG_HOME": str(root / "config"), "XDG_DATA_HOME": str(root / "data"),
+               "XDG_CACHE_HOME": str(root / "cache"), "XDG_STATE_HOME": str(root / "state"),
+               "NO_PROXY": "127.0.0.1,localhost", "OPENCODE_DISABLE_MODELS_FETCH": "true"}
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            model = "fixture/fixture"
+            config = {
+                "model": model,
+                "providers": {"fixture": {"package": "@opencode/ai/providers/openai-compatible",
+                    "settings": {"baseURL": f"http://127.0.0.1:{server.server_port}/v1",
+                                 "apiKey": "fixture"},
+                    "models": {"fixture": {"modelID": "fixture"}}}},
+                "mcp": {"servers": {"bitbucket": {"type": "local",
+                    "command": [sys.executable, str(Path(__file__).resolve()), "--mcp"],
+                    "codemode": False}}},
+                "permissions": [{"action": "*", "resource": "*", "effect": "deny"},
+                                {"action": TOOL, "resource": "*", "effect": "allow"}],
+                "experimental": {"subagent_depth": 0},
+            }
+            path = root / "opencode.json"
+            path.write_text(json.dumps(config), encoding="utf-8")
+            env["OPENCODE_CONFIG"] = str(path)
+            run = subprocess.run(["opencode", "run", "--standalone", "--format", "json",
+                                  "-m", model, "--title", "Bitbucket PR read E2E smoke",
+                                  "Call the fixture tool."], cwd=scratch, env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+            import importlib.machinery
+            import importlib.util
+            source = Path(__file__).with_name("coding-agents-smoke-test")
+            loader = importlib.machinery.SourceFileLoader("smoke", str(source))
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            smoke = importlib.util.module_from_spec(spec)
+            sys.dont_write_bytecode = True
+            loader.exec_module(smoke)
+            proof = smoke.inspect_events(run.stdout, ARGS["workspaceId"], ARGS["repoId"])
+            if proof != (PR_ID, True, [TOOL]):
+                proof = smoke.inspect_persisted_proof(run.stdout, env, *ARGS.values(), ["--standalone"])
+            if (run.returncode or proof != (PR_ID, True, [TOOL]) or not Provider.returned
+                    or not Provider.advertised or Provider.calls != 2):
+                print("controlled-agent-test: FAIL: dispatch or proof", file=sys.stderr)
+                return 1
+            print("controlled-agent-test: PASS: MCP arguments, completion and provider receipt")
+            return 0
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+
+if __name__ == "__main__":
+    sys.exit(mcp() if sys.argv[1:] == ["--mcp"] else main())
