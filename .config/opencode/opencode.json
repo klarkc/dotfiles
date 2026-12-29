@@ -240,7 +240,7 @@
 			"name": "Vast emergency",
 			"package": "@opencode/ai/providers/openai-compatible",
 			"settings": {
-				"baseURL": "{env:VAST_EMERGENCY_BASE_URL}"
+				"baseURL": "http://127.0.0.1:18991/v1"
 			},
 			"models": {
 				"qwen": {
