@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Offline safety checks for the Vast emergency pilot lifecycle."""
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+loader = importlib.machinery.SourceFileLoader("vast_emergency", str(ROOT / ".local/bin/vast-emergency"))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+vast = importlib.util.module_from_spec(spec)
+loader.exec_module(vast)
+
+
+class LifecycleTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.state_dir = patch.object(vast, "STATE_DIR", self.temp.name)
+        self.state_dir.start()
+        self.addCleanup(self.state_dir.stop)
+        self.state = {"id": 42, "label": "opencode-pilot-example"}
+
+    def test_uncertain_create_blocks_duplicate(self):
+        identity = os.path.join(self.temp.name, "identity")
+        Path(identity).touch()
+        with patch.object(vast, "api", side_effect=OSError("unknown")) as api:
+            with self.assertRaises(OSError):
+                vast.create_once("key", {"label": self.state["label"]}, 1.0, .5, identity)
+            with self.assertRaises(RuntimeError):
+                vast.create_once("key", {"label": self.state["label"]}, 1.0, .5, identity)
+            self.assertEqual(api.call_count, 1)
+        self.assertTrue(Path(vast.state_path("launch-intent.json")).exists())
+
+    def test_unknown_launch_is_not_replaced(self):
+        vast.write_launch_intent({"label": self.state["label"], "status": "requesting"})
+        with patch.object(vast, "reconcile_launch", return_value={"status": "unknown"}):
+            with self.assertRaisesRegex(ValueError, "unknown"):
+                vast.existing_state("key")
+
+    def test_conflicting_launch_record_blocks_existing_state(self):
+        vast.write_state(self.state)
+        vast.write_launch_intent({"label": "opencode-pilot-other"})
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            vast.existing_state("key")
+
+    def test_conflicting_active_label_blocks_existing_state(self):
+        vast.write_state(self.state)
+        Path(vast.state_path("active-label")).write_text("opencode-pilot-other")
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            vast.existing_state("key")
+
+    def test_up_reuses_compatible_state_without_renting(self):
+        identity = os.path.join(self.temp.name, "identity")
+        Path(identity).touch()
+        state = dict(self.state, identity=identity)
+        detail = dict(state, gpu_name=vast.GPU_NAME, num_gpus=1, gpu_ram=46068,
+                      image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
+                      onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22)
+        vast.write_state(state)
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "api") as api, \
+             patch.object(vast, "wait_running", return_value=detail), \
+             patch.object(vast, "recover_pinned_host_key", return_value="/known"), \
+             patch.object(vast, "start_tunnel") as tunnel, \
+             patch.object(vast, "wait_endpoint"), patch.object(vast, "validate_inference") as infer:
+            vast.cmd_up(None)
+            api.assert_not_called()
+            tunnel.assert_called_once()
+            infer.assert_called_once()
+
+    def test_down_waits_for_confirmed_absence(self):
+        vast.write_state(self.state)
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "complete_listing", side_effect=[[self.state], [self.state], []]), \
+             patch.object(vast, "instance_detail", return_value=self.state), \
+             patch.object(vast, "api", return_value={"success": True}) as api, \
+             patch.object(vast, "stop_units") as stop, \
+             patch.object(vast, "unit_state", return_value="inactive"), \
+             patch.object(vast.time, "sleep"):
+            vast.cmd_down(None)
+            api.assert_called_once()
+            stop.assert_called_once()
+        self.assertFalse(Path(vast.state_path("instance.json")).exists())
+
+    def test_down_retains_state_when_absence_unknown(self):
+        vast.write_state(self.state)
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "complete_listing", side_effect=[[self.state], OSError("offline")]), \
+             patch.object(vast, "instance_detail", return_value=self.state), \
+             patch.object(vast, "api", return_value={"success": True}), \
+             patch.object(vast, "stop_units") as stop:
+            with self.assertRaises(OSError):
+                vast.cmd_down(None)
+            stop.assert_not_called()
+        self.assertTrue(Path(vast.state_path("instance.json")).exists())
+
+    def test_down_refuses_label_mismatch(self):
+        vast.write_state(self.state)
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "complete_listing", return_value=[{"id": 42, "label": "other"}]), \
+             patch.object(vast, "api") as api:
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                vast.cmd_down(None)
+            api.assert_not_called()
+
+    def test_down_preserves_receipt_when_tunnel_stop_fails(self):
+        vast.write_state(self.state)
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "complete_listing", return_value=[]), \
+             patch.object(vast, "stop_units", side_effect=OSError("manager unavailable")):
+            with self.assertRaises(OSError):
+                vast.cmd_down(None)
+        self.assertTrue(Path(vast.state_path("instance.json")).exists())
+
+    def test_down_preserves_receipt_if_cleanup_interrupted(self):
+        vast.write_state(self.state)
+        Path(vast.state_path("active-label")).write_text(self.state["label"])
+        original = os.unlink
+
+        def unlink(path):
+            if path.endswith("active-label"):
+                raise OSError("cleanup interrupted")
+            return original(path)
+
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "complete_listing", return_value=[]), \
+             patch.object(vast, "stop_units"), patch.object(vast.os, "unlink", side_effect=unlink):
+            with self.assertRaises(OSError):
+                vast.cmd_down(None)
+        self.assertTrue(Path(vast.state_path("instance.json")).exists())
+
+    def test_down_rejects_same_label_on_different_instance(self):
+        vast.write_state(self.state)
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "complete_listing", return_value=[{"id": 43, "label": self.state["label"]}]), \
+             patch.object(vast, "api") as api, patch.object(vast, "stop_units") as stop:
+            with self.assertRaisesRegex(ValueError, "another instance"):
+                vast.cmd_down(None)
+            api.assert_not_called()
+            stop.assert_not_called()
+
+    def test_incomplete_or_invalid_listing_never_confirms_absence(self):
+        for data in ({"success": True, "instances": [], "next_token": "more"},
+                     {"success": True, "instances": [self.state] * 100},
+                     {"success": True, "instances": [None]},
+                     {"success": True, "instances": [{"id": 42}]},
+                     {"success": False, "instances": []}):
+            with self.subTest(data=data), \
+                 patch.object(vast.urllib.request, "urlopen",
+                              return_value=io.BytesIO(json.dumps(data).encode())):
+                with self.assertRaisesRegex(ValueError, "listing"):
+                    vast.complete_listing("key")
+
+    def test_unavailable_systemd_is_not_treated_as_stopped(self):
+        with patch.object(vast.subprocess, "run", side_effect=OSError("unavailable")):
+            with self.assertRaises(OSError):
+                vast.stop_units([vast.TUNNEL_UNIT])
+
+    def test_stop_rejects_ambiguous_unit_state(self):
+        with patch.object(vast.subprocess, "run") as run:
+            run.return_value.stdout = "LoadState=not-found\n"
+            with self.assertRaisesRegex(ValueError, "could not verify"):
+                vast.stop_units([vast.TUNNEL_UNIT])
+
+    def test_rejected_tofu_does_not_create_known_hosts(self):
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.temp.name}), \
+             patch.object(vast.subprocess, "run") as run, \
+             patch("builtins.input", return_value="no"):
+            run.side_effect = [
+                unittest.mock.Mock(stdout="[example.org]:22 ssh-ed25519 AAAA\n"),
+                unittest.mock.Mock(stdout="256 SHA256:test host (ED25519)\n"),
+            ]
+            with self.assertRaisesRegex(ValueError, "not approved"):
+                vast.accept_host_key("example.org", 22)
+        self.assertFalse(Path(self.temp.name, vast.KNOWN_HOSTS).exists())
+
+    def test_invalid_numeric_offer_is_not_selected(self):
+        offer = {"id": 1, "gpu_name": "L40S", "num_gpus": 1, "rentable": True,
+                 "verification": "verified", "reliability": float("nan"),
+                 "gpu_ram": 46068, "search": {"totalHour": 1},
+                 "internet_down_cost_per_tb": 1, "internet_up_cost_per_tb": 1}
+        self.assertEqual(vast.select_l40s([offer]), [])
+        offer["reliability"] = 1.0
+        offer["internet_down_cost_per_tb"] = "invalid"
+        self.assertEqual(vast.select_l40s([offer]), [])
+
+    def test_compatibility_does_not_allow_smaller_context(self):
+        detail = dict(self.state, gpu_name=vast.GPU_NAME, num_gpus=1, gpu_ram=46068,
+                      image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
+                      onstart=vast.ONSTART)
+        vast.compatible(detail, self.state)
+        detail["onstart"] = detail["onstart"].replace("65536", "32768")
+        with self.assertRaisesRegex(ValueError, "incompatible"):
+            vast.compatible(detail, self.state)
+
+    def test_inference_uses_archived_opencode_and_checks_output(self):
+        with patch.object(vast.subprocess, "run") as run:
+            run.return_value.stdout = "READY\n"
+            vast.validate_inference()
+            self.assertEqual(run.call_args.args[0][:5],
+                             ["opencode", "run", "--archived", "-m", "vast-emergency/qwen"])
+            run.return_value.stdout = "ALREADY"
+            with self.assertRaises(ValueError):
+                vast.validate_inference()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -353,6 +353,9 @@
               codex
               claude-code
               opencodeWithCodexAuth
+              (pkgs.writeShellScriptBin "vast-emergency" ''
+                exec ${pkgs.python3}/bin/python3 ${./.local/bin/vast-emergency} "$@"
+              '')
               opencodeCodexAuthTools
               opencodeChatgptWebRuntime
               opencodeChatgptWebLauncher
