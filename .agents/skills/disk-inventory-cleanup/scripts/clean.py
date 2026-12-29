@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Execute an operator-approved cleanup plan (see SKILL.md section 2).
 
-Order: purge earlier recovery trees (reproducible entries always, everything
-else after the retention period), then for every approved repository skip
-work in progress, stash local changes, relocate only unique ignored data, run
+Recovery mutation is disabled pending a race-safe implementation. For every
+approved repository skip work in progress, stash local changes, relocate only
+unique ignored data, run
 the exact `git clean -fdx`, and rewrite the cumulative evidence note.
 Optionally run the authorized collectors. Never run on HOME or its ancestors.
 """
@@ -17,6 +17,7 @@ import pathlib
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -44,7 +45,8 @@ class Ctx:
         self.now = time.time()
         self.stamp = datetime.datetime.now().strftime('%Y%m%dT%H%M%S')
         self.state = pathlib.Path(a.state_dir).expanduser().resolve()
-        self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not a.simulate_recovery:
+            self.state.mkdir(parents=True, exist_ok=True, mode=0o700)
         n = 0
         while (self.state / (self.stamp + (f'-{n}' if n else ''))).exists():
             n += 1
@@ -64,8 +66,9 @@ class Ctx:
 
     def emit(self, row):
         with self.lock:
-            with self.log.open('a') as f:
-                f.write(json.dumps(row, ensure_ascii=False) + '\n')
+            if not self.a.simulate_recovery:
+                with self.log.open('a') as f:
+                    f.write(json.dumps(row, ensure_ascii=False) + '\n')
             print(json.dumps({k: v for k, v in row.items() if k not in ('clean_output', 'dry_paths', 'backup_paths', 'status_before')},
                              ensure_ascii=False), flush=True)
 
@@ -117,9 +120,12 @@ def reproducible(repo, rel, q):
     parts = pathlib.PurePosixPath(rel).parts
     n = parts[-1]
     if rel == '.android-home':
-        return sdk_tree(q) and (tracked_mentions(repo, 'ANDROID_HOME_PATH') or tracked_mentions(repo, '.android-home'))
+        # The source marker records a sync, not the absence of local additions.
+        # Until the copy is verified against its source, retain it for review.
+        return False
     if rel == '.android':
-        return tracked_mentions(repo, 'avdmanager create avd')
+        # Recreating an AVD does not recreate its user data.
+        return False
     if len(parts) == 2 and parts[0] == '.devenv':
         return n in DEVENV_GENERATED
     if len(parts) == 3 and parts[:2] == ('.devenv', 'state'):
@@ -136,7 +142,7 @@ def reproducible(repo, rel, q):
 # ---------------------------------------------------------------- notes
 
 def read_notes(ctx, p):
-    """Return (cumulative_text, [legacy texts]) and remove the files from the worktree."""
+    """Return (cumulative_text, [legacy texts]) currently on disk, without removing them."""
     cur, legacy = '', []
     for q in sorted(p.iterdir()):
         if q.is_symlink() or not q.is_file():
@@ -161,8 +167,13 @@ HEADER = ('# Disk cleanup evidence ({host})\n\n'
 
 
 def compose_note(ctx, cur, legacy, section):
-    body = cur.split('\n## ', 1)
-    older = ('## ' + body[1]) if len(body) == 2 else ''
+    if not cur:
+        older = ''
+    elif '\n## ' in cur:
+        older = '## ' + cur.split('\n## ', 1)[1]
+    else:
+        # Free text left by a concurrent editor is kept verbatim.
+        older = cur
     extra = ''.join('\n## Earlier note (legacy format)\n\n' + t.strip() + '\n' for t in legacy if t.strip())
     return HEADER.format(host=ctx.host) + '\n' + section.rstrip() + '\n\n' + older.rstrip() + ('\n' if older else '') + extra
 
@@ -178,12 +189,24 @@ def write_note(ctx, p, text):
 # ---------------------------------------------------------------- purge
 
 def recovery_trees(ctx):
-    if not ctx.state.is_dir():
+    if ctx.state.is_symlink() or not ctx.state.is_dir():
         return []
     out = []
-    for d in ctx.state.rglob('*'):
-        if d.is_dir() and not d.is_symlink() and d.name.startswith(('recovery', 'full-clean-recovery')) and (d / 'repos').is_dir():
-            if under(d, ctx.run):
+
+    def fail(error):
+        raise error
+
+    for directory, dirs, _ in os.walk(ctx.state, topdown=True, followlinks=False, onerror=fail):
+        parent = pathlib.Path(directory)
+        dirs[:] = sorted(name for name in dirs
+                         if not (parent / name).is_symlink()
+                         and not os.path.ismount(parent / name)
+                         and not under(parent / name, ctx.run))
+        for name in dirs:
+            d = parent / name
+            repos = d / 'repos'
+            if not (name.startswith(('recovery', 'full-clean-recovery'))
+                    and repos.is_dir() and not repos.is_symlink() and not os.path.ismount(repos)):
                 continue
             m = STAMP_RE.search(d.name) or STAMP_RE.search(str(d.relative_to(ctx.state)))
             ts = datetime.datetime.strptime(m.group(1), '%Y%m%dT%H%M%S').timestamp() if m else d.stat().st_mtime
@@ -191,22 +214,68 @@ def recovery_trees(ctx):
     return out
 
 
-def rm(path):
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink()
-
-
 def purge_entry(ctx, tree, q, reason):
-    ctx.emit({'event': 'purged', 'path': str(q), 'reason': reason, 'tree': str(tree)})
-    rm(q)
+    if not ctx.a.simulate_recovery:
+        ctx.emit({'event': 'purge_disabled',
+                  'reason': 'recovery mutation disabled: concurrent path changes cannot be excluded'})
+        return
+
+    def fail(error):
+        raise error
+
+    if q.is_symlink() or os.path.ismount(q):
+        ctx.emit({'event': 'purge_skipped', 'path': str(q), 'reason': 'symlink or mount'})
+        return
+    if q.is_dir():
+        for directory, dirs, files in os.walk(q, followlinks=False, onerror=fail):
+            for name in dirs + files:
+                child = pathlib.Path(directory) / name
+                if name == '.git' or child.is_symlink() or os.path.ismount(child):
+                    ctx.emit({'event': 'purge_skipped', 'path': str(q),
+                              'reason': 'nested repository, symlink or mount'})
+                    return
+    elif not q.is_file():
+        ctx.emit({'event': 'purge_skipped', 'path': str(q), 'reason': 'not a regular file'})
+        return
+    ctx.emit({'event': 'would_purge', 'path': str(q), 'reason': reason, 'tree': str(tree)})
+
+
+def stable_note_snapshot(path):
+    """Read a bounded regular file without following its final symlink.
+
+    This detects changes during the read; it does not authorize later mutation.
+    """
+    def fingerprint(s):
+        return (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+
+    limit = 8 * 1024 * 1024
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+            raise ValueError('note is not a bounded regular file')
+        chunks, size = [], 0
+        while True:
+            chunk = os.read(fd, min(65536, limit + 1 - size))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > limit:
+                raise ValueError('note exceeds size limit')
+        if fingerprint(before) != fingerprint(os.fstat(fd)) or fingerprint(before) != fingerprint(path.lstat()):
+            raise ValueError('note changed during inspection')
+        return b''.join(chunks).decode('utf-8')
+    finally:
+        os.close(fd)
 
 
 def purge_walk(ctx, tree, repos_root, d, repos):
     """Top-down walk that stops at the first recognised relocated entry."""
+    complete = True
     for q in sorted(d.iterdir()):
-        if q.is_symlink():
+        if q.is_symlink() or os.path.ismount(q) or q.name == '.git':
+            ctx.emit({'event': 'purge_skipped', 'path': str(q), 'reason': 'symlink, mount or nested repository'})
             continue
         repo = H / q.parent.relative_to(repos_root)
         if (H / q.relative_to(repos_root) / '.git').exists():
@@ -217,8 +286,23 @@ def purge_walk(ctx, tree, repos_root, d, repos):
                 purge_entry(ctx, tree, q, 'reproducible')
         elif q.is_file() and (ctx.legacy_note.match(q.name) or q.name == ctx.note_name):
             repos.add(repo)
-            merge_legacy_note(ctx, repo, q)
-            purge_entry(ctx, tree, q, 'note merged')
+            if ctx.a.simulate_recovery:
+                note = repo / ctx.note_name
+                try:
+                    if not stable_note_snapshot(q).strip():
+                        raise ValueError('empty legacy note')
+                    if note.exists() or note.is_symlink():
+                        stable_note_snapshot(note)
+                except (OSError, UnicodeError, ValueError):
+                    complete = False
+                    ctx.emit({'event': 'note_migration_skipped', 'path': str(q)})
+                else:
+                    ctx.emit({'event': 'would_migrate_note', 'path': str(q), 'repo': str(repo)})
+            elif merge_legacy_note(ctx, repo, q):
+                purge_entry(ctx, tree, q, 'note merged')
+            else:
+                complete = False
+                ctx.emit({'event': 'note_migration_skipped', 'path': str(q)})
         elif q.name == '.devenv' and q.is_dir():
             repos.add(repo)
             for x in sorted(q.iterdir()):
@@ -229,7 +313,9 @@ def purge_walk(ctx, tree, repos_root, d, repos):
                 elif x.name in DEVENV_GENERATED:
                     purge_entry(ctx, tree, x, 'reproducible')
         elif q.is_dir():
-            purge_walk(ctx, tree, repos_root, q, repos)
+            if not purge_walk(ctx, tree, repos_root, q, repos):
+                complete = False
+    return complete
 
 
 def prune_empty(root):
@@ -271,38 +357,44 @@ def recovery_tree_blocker(ctx, repos_root, repos):
 
 
 def purge(ctx, repos):
+    if not ctx.a.simulate_recovery:
+        ctx.emit({'event': 'purge_disabled',
+                  'reason': 'recovery mutation disabled: concurrent path changes cannot be excluded'})
+        return False
     before = free()
     for tree, ts in recovery_trees(ctx):
         repos_root = tree / 'repos'
-        try:
-            blocker = recovery_tree_blocker(ctx, repos_root, repos)
-        except OSError:
-            blocker = 'recovery tree could not be inspected'
-        if blocker:
-            ctx.emit({'event': 'purge_skipped', 'tree': str(tree), 'reason': blocker})
-            continue
-        tree_repos = set()
-        purge_walk(ctx, tree, repos_root, repos_root, tree_repos)
-        if ctx.now - ts > ctx.a.retention_days * 86400:
-            for q in sorted(repos_root.iterdir()):
-                purge_entry(ctx, tree, q, 'expired')
-            note_expiry(ctx, tree, tree_repos)
-        prune_empty(repos_root)
-        if not any(repos_root.iterdir()):
-            repos_root.rmdir()
-            ctx.emit({'event': 'recovery_tree_empty', 'tree': str(tree)})
+        for repo in repos:
+            owner_root = repos_root / repo.relative_to(H)
+            try:
+                path = repos_root
+                for part in repo.relative_to(H).parts:
+                    path /= part
+                    if path.is_symlink() or os.path.ismount(path):
+                        raise ValueError('symlink or mount in owner path')
+                if not owner_root.is_dir():
+                    continue
+                if any(other != repo and under(other, repo) for other in repos):
+                    raise ValueError('nested repository ownership requires separate review')
+                if not valid(ctx, repo):
+                    raise ValueError('repository owner is unavailable')
+                why = process_activity(repo) or devenv_services(repo) or in_progress(repo) or recent(ctx, repo, status(repo))
+                if why:
+                    raise ValueError('repository owner active: ' + why)
+                tree_repos = set()
+                complete = purge_walk(ctx, tree, repos_root, owner_root, tree_repos)
+                if complete and ctx.now - ts > ctx.a.retention_days * 86400:
+                    # Unique entries require an independently reviewed exact-path plan.
+                    ctx.emit({'event': 'expiry_review_required', 'repo': str(repo), 'tree': str(tree)})
+            except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
+                ctx.emit({'event': 'purge_skipped', 'repo': str(repo), 'tree': str(tree), 'reason': str(exc)})
     ctx.emit({'event': 'purge_finish', 'before': before, 'after': free(), 'delta': free() - before})
+    return True
 
 
 def merge_legacy_note(ctx, repo, q):
-    if repo == H or repo in H.parents or not (repo / '.git').exists():
-        return
-    text = q.read_text(errors='replace')
-    note = repo / ctx.note_name
-    cur = note.read_text(errors='replace') if note.is_file() and not note.is_symlink() else ''
-    if text.strip() and text.strip() not in cur:
-        cur = cur or HEADER.format(host=ctx.host)
-        note.write_text(cur.rstrip() + '\n\n## Earlier note (legacy format)\n\n' + text.strip() + '\n')
+    # No path-based note update is safe against uncoordinated concurrent writes.
+    return False
 
 
 def note_expiry(ctx, tree, repos):
@@ -336,29 +428,28 @@ def gitdir(p):
 
 def process_activity(p):
     me = str(os.getpid())
-    for pid in pathlib.Path('/proc').glob('[0-9]*'):
+    try:
+        with os.scandir('/proc') as entries:
+            pids = [pathlib.Path(entry.path) for entry in entries if entry.name.isdigit()]
+    except OSError:
+        return 'process visibility incomplete: cannot enumerate /proc'
+    for pid in pids:
         if pid.name == me:
             continue
         try:
             if under(pathlib.Path(os.readlink(pid / 'cwd')), p):
                 return 'process cwd ' + pid.name
-        except OSError:
-            pass
-        try:
             for fd in (pid / 'fd').iterdir():
-                try:
-                    if under(pathlib.Path(os.readlink(fd)), p):
-                        return 'open file ' + pid.name
-                except OSError:
-                    pass
-        except OSError:
-            pass
-        try:
+                if under(pathlib.Path(os.readlink(fd)), p):
+                    return 'open file ' + pid.name
             cmd = (pid / 'cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
             if (str(p) + '/') in cmd or (str(p) + ' ') in cmd or cmd.rstrip().endswith(str(p)):
                 return 'command line ' + pid.name
+        except FileNotFoundError:
+            if pid.exists():
+                return 'process visibility incomplete: process ' + pid.name
         except OSError:
-            pass
+            return 'process visibility incomplete: process ' + pid.name
     return None
 
 
@@ -560,6 +651,10 @@ def process(ctx, p, repos):
             keep = ctx.run / 'notes' / ('before-' + hashlib.sha1(str(p).encode()).hexdigest()[:16] + '.md')
             keep.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             keep.write_text(str(p) + '\n\n' + notes[0] + '\n'.join(notes[1]))
+            # A concurrent writer may have edited the notes since the read;
+            # skip instead of deleting or later overwriting that edit.
+            if read_notes(ctx, p) != notes:
+                raise RuntimeError('skipped: notes modified concurrently')
             unlink_notes(ctx, p)
             entries = status(p)
         stash(ctx, p, rec, entries)
@@ -599,6 +694,13 @@ def process(ctx, p, repos):
     ctx.emit(rec)
     if notes is not None:
         try:
+            # The notes may have been recreated or changed by a concurrent
+            # writer after the unlink; compose on top of the latest content so
+            # a concurrent edit is not silently overwritten. (Verify-then-mutate
+            # is not atomic: a writer with an open descriptor can still race.)
+            current = read_notes(ctx, p)
+            if current != notes and (current[0] or current[1]):
+                notes = current
             touched = rec.get('stash') or rec['backup_paths'] or rec.get('dry_paths')
             if touched:
                 write_note(ctx, p, compose_note(ctx, notes[0], notes[1], section(ctx, rec)))
@@ -651,6 +753,8 @@ def main(argv=None):
     ap.add_argument('--active-window-hours', type=float, default=24)
     ap.add_argument('--workers', type=int, default=2)
     ap.add_argument('--purge-only', action='store_true')
+    ap.add_argument('--simulate-recovery', action='store_true',
+                    help='inspect recovery decisions without modifying files')
     ap.add_argument('--gc-project')
     a = ap.parse_args(argv)
     if a.root is None:
@@ -660,12 +764,13 @@ def main(argv=None):
     os.umask(0o077)
     ctx = Ctx(a)
     repos = load_repos(ctx)
-    ctx.recovery.mkdir(parents=True, mode=0o700)
+    if not a.simulate_recovery:
+        ctx.recovery.mkdir(parents=True, mode=0o700)
     ctx.emit({'event': 'start', 'batch': ctx.stamp, 'free': free(), 'recovery': str(ctx.recovery), 'retention_days': a.retention_days,
               'active_window_hours': a.active_window_hours})
-    purge(ctx, repos)
-    if a.purge_only:
-        return 0
+    purge_ok = purge(ctx, repos)
+    if a.purge_only or a.simulate_recovery:
+        return 0 if purge_ok else 2
     ctx.emit({'event': 'clean_start', 'repo_count': len(repos), 'home_excluded': H not in repos})
     before = free()
     pending, results = list(repos), []

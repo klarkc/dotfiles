@@ -77,11 +77,10 @@ Delete reproducible data; never relocate it. Prove reproducibility from
 tracked source of the owning repository, not from a Git-ignore rule or a fixed
 directory layout (for example, do not require a top-level scripts/):
 
-- .android-home: reproducible when tracked source materializes it, for
-  example a devenv task or script that copies the SDK into ANDROID_HOME_PATH
-  and contents limited to the generated android-sdk tree.
-- .android: reproducible when tracked source creates the AVD (for example an
-  avdmanager create avd task); emulator user data is disposable dev state.
+- .android-home: preserve pending verification. A tracked sync task and source
+  marker alone do not prove that a writable SDK has no local additions.
+- .android: preserve AVD and emulator user data. An AVD creation task does
+  not prove that its user data can be regenerated.
 - .devenv: generated roots, caches, gc, profile, logs, process files and
   state entries generated on shell entry (git-hooks, a runtime.env carrying a
   generated header). Database or service data directories under state are
@@ -90,8 +89,8 @@ directory layout (for example, do not require a top-level scripts/):
 - Dependencies, build outputs and caches: node_modules, coverage,
   `__pycache__`, target, dist, .cache, generated config such as
   .devenv.flake.nix or .pre-commit-config.yaml.
-- Earlier per-run cleanup notes found in recovery: merged into the
-  repository's cumulative note, then deleted.
+- Earlier per-run cleanup notes found in recovery: preserve until a safe
+  migration can verify their evidence in the cumulative note.
 
 Unique (relocate, never delete): .env.local and other environment files,
 local overrides such as devenv.local.nix, storage with non-seed data,
@@ -125,7 +124,9 @@ never stashed or relocated. Only the agent owning the repository deletes the
 note; the tooling never does.
 
 Recovery data expires 15 days after its run. Stash recovery refs and run
-reports are kept indefinitely.
+reports are kept indefinitely. Expiration is a review threshold, not
+permission to delete unique data: retain it until an exact-path deletion
+plan has been separately approved.
 
 ## 2. Execute only the approved plan
 
@@ -137,12 +138,14 @@ python3 "$SKILL_DIR/scripts/clean.py" --manifest "$run/inventory.json" \
   --expect-hostname "<host>" --gc-project "<verified devenv project>"
 ```
 
-It first purges earlier recovery trees under --state-dir: reproducible
-entries always, every entry after the retention period (adding an expiry line
-to the affected notes); unique entries younger than the retention period stay.
-Then it processes the approved repositories as described below. Pass
+Automatic recovery deletion and note migration are disabled: path checks and
+mutation are not atomic against concurrent changes. `--purge-only` reports
+the restriction and exits nonzero. `--simulate-recovery` remains read-only,
+but its results are not an executable deletion plan. Unique expired entries
+require a separate exact-path review and authorization.
+The executor then processes approved repositories as described below. Pass
 --exclude for the active agent worktree and any coordinated exception, and
---purge-only to run only the purge. Its tests (tests/test_clean.py) must pass
+use --simulate-recovery for recovery review. Its tests must pass
 after any change to the rules.
 
 Revalidate the machine, manifest, repo roots, scope and current candidates.
@@ -230,5 +233,5 @@ For restoration, use the recovery manifest to move individual entries back to
 their original paths after checking for conflicts. Apply a saved stash with
 git stash apply --index and its hash only with separate approval. Regenerate SDKs
 and other dependencies using the project's documented environment setup.
-Recovery data is deleted only by the executor's purge: reproducible entries
-at any time, unique entries after the retention period.
+Automatic recovery deletion is currently disabled. Unique entries past the
+retention period require separate exact-path review and approval.
