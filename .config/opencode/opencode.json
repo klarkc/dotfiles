@@ -8,6 +8,7 @@
 	},
 	"compaction": {
 		"auto": true,
+		"disable_reasoning": true,
 		"prune": true,
 		"reserved": 8192,
 		"tail_turns": 1,
@@ -245,6 +246,11 @@
 			"models": {
 				"qwen": {
 					"modelID": "Qwen/Qwen3.8-27B-FP8",
+					"compatibility": {
+						"disableReasoningBody": {
+							"chat_template_kwargs": { "enable_thinking": false }
+						}
+					},
 					"capabilities": {
 						"tools": true,
 						"input": ["text"],

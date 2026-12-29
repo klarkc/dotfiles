@@ -238,6 +238,10 @@
                   ./.nix/opencode-explicit-tool-inventory.patch
                   ./.nix/opencode-run-catalog-readiness.patch
                   ./.nix/opencode-local-provider-policy.patch
+                  # Bump note: recheck compaction request policy and portable
+                  # reasoning lowering on OpenCode upgrades, then rerun the
+                  # session-compaction and configuration normalization tests.
+                  ./.nix/opencode-compaction-disable-reasoning.patch
                   # Bump note: upstream PR #69553 commit 51616d5c only (lets
                   # `opencode acp` reuse the background service instead of a
                   # private server per client); drop once #69553 is merged.
@@ -248,6 +252,7 @@
                 # fixtures only, before building the production executable.
                 postConfigure = (old.postConfigure or "") + ''
                   (cd packages/core; bun test test/plugin/provider-vllm.test.ts --test-name-pattern 'provider.use policy')
+                  (cd packages/core; bun test test/session-compaction.test.ts test/config/normalization.test.ts)
                 '';
               });
           opencodePackage = opencodeNative;

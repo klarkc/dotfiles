@@ -1,0 +1,164 @@
+--- a/packages/schema/src/config/compaction.ts
++++ b/packages/schema/src/config/compaction.ts
+@@ -17,0 +18,3 @@
++  disable_reasoning: Schema.Boolean.pipe(optional).annotate({
++    description: "Request reasoning-free local summaries where the model supports it (default: false).",
++  }),
+--- a/packages/schema/src/model-compatibility.ts
++++ b/packages/schema/src/model-compatibility.ts
+@@ -29,0 +30,2 @@
++  /** JSON request body accepted by this endpoint to disable reasoning for local compaction. */
++  disableReasoningBody: Schema.Record(Schema.String, Schema.Json).pipe(optional),
+--- a/packages/ai/src/schema/options.ts
++++ b/packages/ai/src/schema/options.ts
+@@ -329,0 +330 @@
++  readonly disableReasoningBody?: Record<string, unknown>
+--- a/packages/core/src/config/normalize.ts
++++ b/packages/core/src/config/normalize.ts
+@@ -403 +403 @@
+-  for (const key of ["auto", "background"] as const) {
++  for (const key of ["auto", "background", "disable_reasoning"] as const) {
+--- a/packages/core/src/config/plugin/observers.ts
++++ b/packages/core/src/config/plugin/observers.ts
+@@ -78,0 +79,3 @@
++          ...(entry.info.compaction.disable_reasoning === undefined
++            ? {}
++            : { disableReasoning: entry.info.compaction.disable_reasoning }),
+--- a/packages/core/src/session/compaction.ts
++++ b/packages/core/src/session/compaction.ts
+@@ -42,0 +43 @@
++  disableReasoning: boolean
+@@ -275 +276 @@
+-      initial: () => ({ auto: true, keep: 15_000, background: true }),
++      initial: () => ({ auto: true, keep: 15_000, background: true, disableReasoning: false }),
+@@ -924,0 +926 @@
++        disableReasoning: state.get().disableReasoning,
+--- a/packages/core/src/session/model-request.ts
++++ b/packages/core/src/session/model-request.ts
+@@ -114,0 +115,2 @@
++  /** Only for local compaction summaries, never ordinary turns or native checkpoints. */
++  readonly disableReasoning?: boolean
+@@ -589 +591,17 @@
+-      const entries = Object.entries(shaped.options)
++      const disable = kind === "compaction" && input.disableReasoning === true
++      const compatibilityBody = disable ? model.model.compatibility?.disableReasoningBody : undefined
++      const reasoningCapabilities = model.model.capabilities?.reasoning
++      const canDisable =
++        reasoningCapabilities?.supported !== false &&
++        (reasoningCapabilities?.toggle === true ||
++          reasoningCapabilities?.effort?.includes("none") === true ||
++          reasoningCapabilities?.budget?.min === 0)
++      if (disable && compatibilityBody === undefined && !canDisable) {
++        yield* Effect.logWarning("compaction reasoning cannot be disabled: no supported control", {
++          providerID: model.ref.providerID,
++          modelID: model.ref.id,
++        })
++      }
++      const entries = Object.entries(shaped.options).filter(
++        ([key]) => !disable || !["reasoning", "reasoningEffort", "thinking", "thinkingConfig", "thinkingLevel", "enableThinking"].includes(key),
++      )
+@@ -606,0 +625 @@
++          ...(compatibilityBody === undefined ? {} : { body: compatibilityBody }),
+@@ -614,0 +634 @@
++        ...(disable && compatibilityBody === undefined && canDisable ? { reasoning: "none" as const } : {}),
+--- a/packages/core/test/config/normalization.test.ts
++++ b/packages/core/test/config/normalization.test.ts
+@@ -585,0 +586,6 @@
++    expect(normalized({ compaction: { disable_reasoning: true } }).encoded.compaction).toEqual({
++      disable_reasoning: true,
++    })
++    expect(normalized({ compaction: { disable_reasoning: false } }).encoded.compaction).toEqual({
++      disable_reasoning: false,
++    })
+--- a/packages/core/test/session-compaction.test.ts
++++ b/packages/core/test/session-compaction.test.ts
+@@ -664,0 +665,64 @@
++it.effect("reasoning policy applies only to local compaction and respects endpoint controls", () =>
++  Effect.gen(function* () {
++    const service = yield* SessionCompaction.Service
++    const session = yield* insertSession(Session.ID.make("ses_compaction_reasoning_policy"))
++    const messages = [textUser("Summarize this conversation.")]
++    yield* storeMessages(session.id, messages)
++    requests = []
++    yield* service.transform((editor) => editor.configure({ disableReasoning: false }))
++    expect(yield* compactManually(session, messages)).toEqual({ status: "completed" })
++    expect(requests.at(-1)?.reasoning).toBeUndefined()
++
++    yield* service.transform((editor) => editor.configure({ disableReasoning: true }))
++    const inputID = SessionMessage.ID.create()
++    const bus = yield* Bus.Service
++    yield* bus.publish(SessionEvent.Compaction.Started, { sessionID: session.id, reason: "manual", inputID })
++    const context = loaded(session, messages)
++    const body = { chat_template_kwargs: { enable_thinking: false } }
++    const controlled = {
++      ...context,
++      model: {
++        ...context.model,
++        model: { ...context.model.model, compatibility: { disableReasoningBody: body } },
++      },
++    }
++    expect(yield* service.compact({ reason: "manual", context: controlled, inputID })).toEqual({ status: "completed" })
++    expect(requests.at(-1)?.http?.body).toEqual(body)
++    expect(requests.at(-1)?.reasoning).toBeUndefined()
++
++    const builder = yield* SessionModelRequest.Service
++    const common = {
++      session,
++      agent: context.agent.id,
++      model: controlled.model,
++      system: context.initial,
++      messages: [],
++      disableReasoning: true,
++    }
++    const ordinary = yield* builder.primary(common)
++    expect(ordinary.request.http?.body).toBeUndefined()
++    expect(ordinary.request.reasoning).toBeUndefined()
++    const portable = yield* builder.compaction({
++      ...common,
++      model: {
++        ...context.model,
++        model: {
++          ...context.model.model,
++          capabilities: { reasoning: { supported: true, effort: ["none", "high"] } },
++        },
++      },
++    })
++    expect(portable.request.reasoning).toBe("none")
++    expect(portable.request.http?.body).toBeUndefined()
++    const unsupported = yield* builder.compaction({
++      ...common,
++      model: {
++        ...context.model,
++        model: { ...context.model.model, capabilities: { reasoning: { supported: true, effort: ["high"] } } },
++      },
++    })
++    expect(unsupported.request.reasoning).toBeUndefined()
++    expect(unsupported.request.http?.body).toBeUndefined()
++  }),
++)
++
+@@ -1382,0 +1447,24 @@
++
++for (const background of [false, true]) {
++  it.effect(`reasoning policy applies to automatic and background summaries (background=${background})`, () =>
++    Effect.gen(function* () {
++      requests = []
++      const compaction = yield* SessionCompaction.Service
++      yield* compaction.transform((editor) => editor.configure({ disableReasoning: true, background }))
++      const session = yield* insertSession(Session.ID.create())
++      const history = precomputeHistory()
++      yield* storeMessages(session.id, history.due)
++      const body = { chat_template_kwargs: { enable_thinking: false } }
++      const context = (messages: readonly SessionMessage.Info[]) => ({
++        ...loaded(session, messages),
++        model: { ...resolved, model: { ...resolved.model, compatibility: { disableReasoningBody: body } } },
++      })
++      if (background) yield* compaction.precompute(Effect.succeed(context(history.near)))
++      expect(yield* compaction.compact({ reason: "auto", context: context(history.due) })).toEqual({
++        status: "completed",
++      })
++      expect(requests).toHaveLength(1)
++      expect(requests[0].http?.body).toEqual(body)
++    }),
++  )
++}
