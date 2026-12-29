@@ -12,7 +12,7 @@
     # published after the whole activation batch and on MCP "pending" status
     # (core/src/plugin.ts, core/src/mcp/lifecycle.ts); re-check both, plus
     # MCP STARTUP_GRACE_MS, and run cli/test/run/process.test.ts on every bump.
-    opencode-upstream.url = "github:anomalyco/opencode/v2.6.6";
+    opencode-upstream.url = "github:anomalyco/opencode/v2.7.0";
     # Use the upstream release's exact Nixpkgs toolchain (Bun 1.4.4).
     opencode-native-nixpkgs.url = "github:NixOS/nixpkgs/e21fec321d73511849707a7585e4ea155ee4bf40";
     opencode-upstream.inputs.nixpkgs.follows = "opencode-native-nixpkgs";
@@ -225,12 +225,12 @@
           opencodeUpstream = inputs.opencode-upstream.packages.${system}.opencode;
           opencodeNative =
             (opencodeUpstream.override {
-              # Bump note: v2.6.6 matches upstream nix/hashes.json nodeModules
+              # Bump note: v2.7.0 matches upstream nix/hashes.json nodeModules
               # (x86_64-linux; v2.4.4 needed a local recompute). Recompute with a fake
               # hash and the upstream nixpkgs/Bun pin when upgrading; do not reuse
               # this hash for a different source or architecture.
               node_modules = opencodeUpstream.node_modules.override {
-                hash = "sha256-sEpEq1jjM71fbwWG5+zAj7if8V97k7hrPAZiTOAGBcA=";
+                hash = "sha256-9CszY6RA5YdjsyziL94ul8xabGUEaS/1MNjHub4s2pQ=";
               };
             }).overrideAttrs
               (old: {
@@ -472,7 +472,7 @@
               export XDG_DATA_HOME="$TMPDIR/opencode-data"
               export XDG_CONFIG_HOME="$TMPDIR/opencode-config"
               actual="$(${opencodePackage}/bin/opencode --version)"
-              if [ "$actual" != "opencode v2.6.6+bd15a6c" ]; then
+              if [ "$actual" != "opencode v2.7.0+0bca64a" ]; then
                 echo "Unexpected pinned OpenCode version: $actual" >&2
                 exit 1
               fi

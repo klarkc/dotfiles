@@ -19,7 +19,7 @@ index 9e43b6a7..7cf618cf 100644
 --- a/packages/ai/src/protocols/openai-responses.ts
 +++ b/packages/ai/src/protocols/openai-responses.ts
 @@ -7,7 +7,7 @@ import { HttpTransport } from "../route/transport/http.js"
- import type { AIError, LLMRequest, ToolChanges, ToolDefinition, ToolEntry } from "../schema/index.js"
+ import type { AIError, TextRequest, ToolChanges, ToolDefinition, ToolEntry } from "../schema/index.js"
  import { requestTTL } from "../cache-policy.js"
  import { resolveEffortUpdates } from "../effort-updates.js"
 -import { toolUpdateKinds, type ToolUpdateEncoding } from "../tool-updates.js"
