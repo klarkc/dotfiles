@@ -31,10 +31,32 @@ class LifecycleTest(unittest.TestCase):
         Path(identity).touch()
         with patch.object(vast, "api", side_effect=OSError("unknown")) as api:
             with self.assertRaises(OSError):
-                vast.create_once("key", {"label": self.state["label"]}, 1.0, .5, identity)
+                vast.create_once("key", 99, vast.launch_body(self.state["label"]), 1.0, .5, identity)
             with self.assertRaises(RuntimeError):
-                vast.create_once("key", {"label": self.state["label"]}, 1.0, .5, identity)
+                vast.create_once("key", 99, vast.launch_body(self.state["label"]), 1.0, .5, identity)
             self.assertEqual(api.call_count, 1)
+        self.assertTrue(Path(vast.state_path("launch-intent.json")).exists())
+
+    def test_create_uses_documented_endpoint_and_persists_contract(self):
+        identity = os.path.join(self.temp.name, "identity")
+        Path(identity).touch()
+        body = vast.launch_body(self.state["label"])
+        self.assertEqual(body["image"], vast.IMAGE_UUID)
+        self.assertEqual(body["disk"], 80)
+        self.assertEqual(body["runtype"], "ssh")
+        self.assertNotIn("price", body)
+        with patch.object(vast, "api", return_value={"success": True, "new_contract": 42}) as api:
+            vast.create_once("key", 99, body, 1.0, .5, identity)
+            api.assert_called_once_with("key", "PUT", "/asks/99/", body)
+        self.assertEqual(vast.read_state()["id"], 42)
+
+    def test_create_missing_contract_keeps_intent_without_state(self):
+        identity = os.path.join(self.temp.name, "identity")
+        Path(identity).touch()
+        with patch.object(vast, "api", return_value={"success": True}):
+            with self.assertRaisesRegex(ValueError, "reconcile"):
+                vast.create_once("key", 99, vast.launch_body(self.state["label"]), 1.0, .5, identity)
+        self.assertIsNone(vast.read_state())
         self.assertTrue(Path(vast.state_path("launch-intent.json")).exists())
 
     def test_unknown_launch_is_not_replaced(self):
@@ -147,7 +169,7 @@ class LifecycleTest(unittest.TestCase):
 
     def test_incomplete_or_invalid_listing_never_confirms_absence(self):
         for data in ({"success": True, "instances": [], "next_token": "more"},
-                     {"success": True, "instances": [self.state] * 100},
+                     {"success": True, "instances": [self.state] * 25},
                      {"success": True, "instances": [None]},
                      {"success": True, "instances": [{"id": 42}]},
                      {"success": False, "instances": []}):
@@ -183,12 +205,23 @@ class LifecycleTest(unittest.TestCase):
     def test_invalid_numeric_offer_is_not_selected(self):
         offer = {"id": 1, "gpu_name": "L40S", "num_gpus": 1, "rentable": True,
                  "verification": "verified", "reliability": float("nan"),
-                 "gpu_ram": 46068, "search": {"totalHour": 1},
+                 "gpu_ram": 46068, "disk_space": 80, "search": {"totalHour": 1},
                  "internet_down_cost_per_tb": 1, "internet_up_cost_per_tb": 1}
         self.assertEqual(vast.select_l40s([offer]), [])
         offer["reliability"] = 1.0
         offer["internet_down_cost_per_tb"] = "invalid"
         self.assertEqual(vast.select_l40s([offer]), [])
+
+    def test_offer_requires_80gb_and_query_prices_80gb(self):
+        offer = {"id": 1, "gpu_name": "L40S", "num_gpus": 1, "rentable": True,
+                 "verification": "verified", "reliability": .99,
+                 "gpu_ram": 46068, "disk_space": 79, "search": {"totalHour": 1},
+                 "internet_down_cost_per_tb": 1, "internet_up_cost_per_tb": 1}
+        self.assertEqual(vast.select_l40s([offer]), [])
+        offer["disk_space"] = 80
+        self.assertEqual(vast.select_l40s([offer]), [offer])
+        self.assertEqual(vast.search_query()["allocated_storage"], 80)
+        self.assertEqual(vast.search_query()["disk_space"], {"gte": 80})
 
     def test_compatibility_does_not_allow_smaller_context(self):
         detail = dict(self.state, gpu_name=vast.GPU_NAME, num_gpus=1, gpu_ram=46068,

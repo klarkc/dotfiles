@@ -34,6 +34,7 @@ IMAGE_RUNTYPE = "ssh"
 MODEL = "Qwen/Qwen3.8-27B-FP8"
 GPU_NAME = "L40S"
 MIN_VRAM_MIB = 45000
+DISK_GB = 80
 # Pinned launch command for the pilot; no credentials are part of it.
 ONSTART = (
     "mkdir -p /workspace; export HF_HOME=/workspace/hf; nohup vllm serve "
@@ -107,6 +108,10 @@ def select_l40s(offers):
         if isinstance(ram, bool) or not isinstance(ram, (int, float)) \
                 or not math.isfinite(ram) or ram < MIN_VRAM_MIB:
             continue
+        disk = offer.get("disk_space")
+        if isinstance(disk, bool) or not isinstance(disk, (int, float)) \
+                or not math.isfinite(disk) or disk < DISK_GB:
+            continue
         if first_hour_estimate(offer) is None:
             continue
         if best is None or price_of(offer) < price_of(best):
@@ -114,14 +119,12 @@ def select_l40s(offers):
     return [best] if best else []
 
 
-def launch_body(ask_id, min_bid, label, image_uuid=IMAGE_UUID,
-                runtype=IMAGE_RUNTYPE, onstart=ONSTART):
+def launch_body(label):
     return {
-        "type": "ondemand",
-        "offer": [ask_id],
-        "min_bid": min_bid,
-        "image": {"uuid": image_uuid, "runtype": runtype, "args": []},
-        "onstart": onstart,
+        "image": IMAGE_UUID,
+        "disk": DISK_GB,
+        "runtype": IMAGE_RUNTYPE,
+        "onstart": ONSTART,
         "label": label,
     }
 
@@ -135,6 +138,8 @@ def search_query():
         "reliability": {"gte": 0.985},
         "gpu_name": {"eq": GPU_NAME},
         "gpu_ram": {"gte": MIN_VRAM_MIB},
+        "disk_space": {"gte": DISK_GB},
+        "allocated_storage": DISK_GB,
         "direct_port_count": {"gt": 2},
         "limit": 100,
         "order": [["dph_total", "asc"]],
@@ -190,11 +195,13 @@ def write_launch_intent(data):
     write_private_json("launch-intent.json", data)
 
 
-def create_once(key, body, first_hour, hourly, identity):
+def create_once(key, offer_id, body, first_hour, hourly, identity):
     """Persist the intent before renting; preserve it on every uncertain outcome."""
     label = body.get("label")
     if not isinstance(label, str) or not label.startswith(LABEL_PREFIX):
         raise ValueError("invalid pilot label")
+    if isinstance(offer_id, bool) or not isinstance(offer_id, int) or offer_id <= 0:
+        raise ValueError("invalid offer id")
     if not os.path.isfile(identity):
         raise ValueError("SSH identity is unavailable")
     cost_estimate(0, first_hour, hourly)
@@ -219,9 +226,15 @@ def create_once(key, body, first_hour, hourly, identity):
               "first_hour_estimate": first_hour, "hourly": hourly,
               "identity": identity}
     write_launch_intent(intent)
-    response = api(key, "POST", "/instances/", body)
+    response = api(key, "PUT", "/asks/%d/" % offer_id, body)
     if not isinstance(response, dict) or response.get("success") is not True:
         raise ValueError("creation not confirmed; reconcile label before retry")
+    instance_id = response.get("new_contract")
+    if isinstance(instance_id, bool) or not isinstance(instance_id, int) or instance_id <= 0:
+        raise ValueError("creation response lacks instance id; reconcile label before retry")
+    write_state({"id": instance_id, "label": label, "created": created,
+                 "first_hour_estimate": first_hour, "hourly": hourly,
+                 "identity": identity})
     return response
 
 
@@ -500,7 +513,7 @@ def cmd_check(args):
           % (offer["id"], price, first))
     print("   reliability %.3f, %s" % (offer.get("reliability", 0),
                                        offer.get("geolocation", "?")))
-    body = launch_body(offer["id"], price, "<new label>")
+    body = launch_body("<new label>")
     print("launch body that up would send:")
     print(json.dumps(body, indent=2))
     print("No automatic expiry: charges continue until down or manual deletion.")
@@ -514,7 +527,7 @@ def complete_listing(key):
         listing = json.load(response)
     if not isinstance(listing, dict) or listing.get("success") is not True \
             or not isinstance(listing.get("instances"), list) \
-            or listing.get("next_token") or len(listing["instances"]) >= 100:
+            or listing.get("next_token") or len(listing["instances"]) >= 25:
         raise ValueError("incomplete Vast listing; instance may still be billing")
     if any(not isinstance(row, dict) or isinstance(row.get("id"), bool)
            or not isinstance(row.get("id"), int) or row["id"] <= 0
@@ -606,7 +619,7 @@ def cmd_up(_args):
         print("Renting offer %s: $%.4f/hour, first hour ~$%.4f."
               % (offer["id"], hourly, first), flush=True)
         print("No automatic expiry; billing continues until down.", flush=True)
-        create_once(key, launch_body(offer["id"], hourly, label),
+        create_once(key, offer["id"], launch_body(label),
                     first, hourly, identity)
         state = existing_state(key)
     print("Resuming instance %d; billing continues until down." % state["id"], flush=True)
