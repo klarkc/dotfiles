@@ -307,14 +307,18 @@ def inspect_events(output: str, workspace: str = "workspace-example", repo: str 
         part = event.get("part")
         if not isinstance(part, dict):
             continue
-        if part.get("type") == "text":
+        if part.get("type") == "text" and isinstance(part.get("text"), str):
             texts.append(part.get("text", ""))
         if part.get("type") != "tool" or part.get("tool") != TOOL:
             continue
         state = part.get("state") or {}
+        if not isinstance(state, dict):
+            continue
         if state.get("status") != "completed":
             continue
         arguments = state.get("input") or {}
+        if not isinstance(arguments, dict):
+            continue
         if (
             arguments.get("workspaceId") != workspace
             or arguments.get("repoId") != repo
@@ -342,6 +346,70 @@ def inspect_events(output: str, workspace: str = "workspace-example", repo: str 
         and re.search(r"(?<![0-9])" + re.escape(str(verified_id)) + r"(?![0-9])", final_text) is not None
     )
     return verified_id, referenced_id, tools
+
+
+def has_empty_prs(data: object, depth: int = 0) -> bool:
+    if depth > 8 or not isinstance(data, dict):
+        return False
+    if data.get("values") == []:
+        return True
+    return any(has_empty_prs(data[key], depth + 1)
+               for key in ("data", "result", "items", "pullrequests") if key in data)
+
+
+def evidence_category(output: str, workspace: str, repo: str) -> str:
+    """Return only a coarse stage/category, never the contents of an event."""
+    seen = False
+    completed = False
+    invalid = False
+    empty = False
+    error = False
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        part = event.get("part") if isinstance(event, dict) else None
+        if not isinstance(part, dict) or part.get("type") != "tool" or part.get("tool") != TOOL:
+            continue
+        seen = True
+        state = part.get("state")
+        if not isinstance(state, dict):
+            continue
+        if state.get("status") == "error":
+            error = True
+            continue
+        if state.get("status") != "completed":
+            continue
+        completed = True
+        args = state.get("input")
+        if not isinstance(args, dict) or args.get("workspaceId") != workspace or args.get("repoId") != repo:
+            invalid = True
+            continue
+        try:
+            data = json.loads(state.get("output"))
+        except (ValueError, TypeError):
+            invalid = True
+            continue
+        if not isinstance(data, dict):
+            invalid = True
+        elif data.get("isError") or data.get("error"):
+            error = True
+        elif unwrap_prs(data):
+            return "response: PR returned"
+        elif has_empty_prs(data):
+            empty = True
+        else:
+            invalid = True
+    if error:
+        return "MCP: error"
+    if empty:
+        return "MCP: no PRs"
+    if invalid:
+        return "MCP: invalid response or arguments"
+    if seen and not completed:
+        return "MCP: call not completed"
+    return "MCP: no call observed"
 
 
 
@@ -395,8 +463,7 @@ def opencode_export_cmd(session_id: str, run_args: list[str]) -> list[str]:
     fail("unrecognized OpenCode isolation mode")
 
 
-def inspect_persisted_proof(stdout: str, env: dict, workspace: str,
-                            repo: str, run_args: list[str]) -> tuple[int | None, bool, list[str]]:
+def persisted_events(stdout: str, env: dict, run_args: list[str]) -> str:
     """Cross-check stored MCP receipts when CLI JSON events omit tool parts.
 
     A bare model answer or an unrelated/stale session NEVER counts as proof.
@@ -405,7 +472,7 @@ def inspect_persisted_proof(stdout: str, env: dict, workspace: str,
     """
     ids = session_ids(stdout)
     if len(ids) != 1:
-        return None, False, []
+        return ""
     try:
         result = subprocess.run(
             opencode_export_cmd(ids[0], run_args),
@@ -413,25 +480,36 @@ def inspect_persisted_proof(stdout: str, env: dict, workspace: str,
             timeout=30, env=env, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return None, False, []
+        return ""
     if result.returncode:
-        return None, False, []
+        return ""
     try:
         source = json.loads(result.stdout)
     except ValueError:
-        return None, False, []
+        return ""
     info = source.get("info") if isinstance(source, dict) else None
     if (not isinstance(info, dict) or info.get("id") != ids[0]
             or info.get("title") != "Bitbucket PR read E2E smoke"):
-        return None, False, []
+        return ""
     events = []
-    for message in source.get("messages", []):
+    messages = source.get("messages", [])
+    if not isinstance(messages, list):
+        return ""
+    for message in messages:
         if not isinstance(message, dict):
-            return None, False, []
-        for part in message.get("parts", []):
+            return ""
+        parts = message.get("parts", [])
+        if not isinstance(parts, list):
+            return ""
+        for part in parts:
             if isinstance(part, dict):
                 events.append(json.dumps({"part": part}, ensure_ascii=False))
-    return inspect_events("\n".join(events), workspace, repo)
+    return "\n".join(events)
+
+
+def inspect_persisted_proof(stdout: str, env: dict, workspace: str,
+                            repo: str, run_args: list[str]) -> tuple[int | None, bool, list[str]]:
+    return inspect_events(persisted_events(stdout, env, run_args), workspace, repo)
 
 def selftest() -> None:
     tool = {
@@ -491,6 +569,36 @@ def selftest() -> None:
         fail("selftest: accepted malformed credential registry")
     from unittest.mock import patch
 
+    import copy
+    cases = [
+        (encode(text), "MCP: no call observed"),
+        (encode({**tool, "part": {**tool["part"], "state": {"status": "running"}}}), "MCP: call not completed"),
+        (encode(tool), "MCP: error"),
+    ]
+    for output, expected in cases:
+        assert evidence_category(output, "workspace-example", "repo-example") == expected
+    complete = copy.deepcopy(tool)
+    complete["part"]["state"]["status"] = "completed"
+    for output, expected in (
+        ("not json", "MCP: invalid response or arguments"),
+        (json.dumps({"error": "private"}), "MCP: error"),
+        (json.dumps({"values": []}), "MCP: no PRs"),
+        (json.dumps({"data": {"values": []}}), "MCP: no PRs"),
+        (json.dumps({"values": [{"id": 42}]}), "response: PR returned"),
+    ):
+        complete["part"]["state"]["output"] = output
+        assert evidence_category(encode(complete), "workspace-example", "repo-example") == expected
+    session = "ses_abc123"
+    exported = {"info": {"id": session, "title": "Bitbucket PR read E2E smoke"},
+                "messages": [{"parts": [complete["part"], text["part"]]}]}
+    with patch("subprocess.run") as mocked:
+        mocked.return_value.returncode = 0
+        mocked.return_value.stdout = json.dumps(exported)
+        assert inspect_persisted_proof(encode({"sessionID": session}), {}, "workspace-example",
+                                       "repo-example", ["--standalone"]) == (42, True, [TOOL])
+    assert inspect_events(encode(complete, {"part": {"type": "text", "text": "No ID"}})) == (42, False, [TOOL])
+    assert inspect_events(encode({"part": {"type": "tool", "tool": TOOL, "state": "invalid"}})) == (None, False, [])
+
     web_fixture = {
         "model": "claude-agent/opus",
         "experimental": {"subagent_depth": 2},
@@ -534,8 +642,6 @@ def selftest() -> None:
             else:
                 fail("selftest accepted conflicting OAuth smoke model")
     # Exercise invalid declared configurations without contacting a provider.
-    import copy
-
     web_model = WEB_PROVIDER + "/gpt-6.2-instant"
     for case in ("wrong_endpoint", "missing_key", "body_override", "model_override"):
         bad = copy.deepcopy(web_fixture)
@@ -712,6 +818,22 @@ def web_browser_hint() -> str:
             "from the desktop session, sign in if logged out, close any dialog")
 
 
+def web_launcher_unavailable() -> bool:
+    """Distinguish a confirmed browser failure from an inconclusive doctor."""
+    try:
+        result = subprocess.run(["codex-chatgpt-web", "doctor", "--json"],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                                timeout=120, check=False)
+        report = json.loads(result.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    checks = report.get("checks") if isinstance(report, dict) else None
+    return isinstance(checks, list) and any(
+        isinstance(check, dict) and check.get("id") == "browser-host"
+        and check.get("status") == "error" for check in checks
+    )
+
+
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "api-token"
     if mode == "--selftest":
@@ -825,10 +947,11 @@ def main() -> None:
                 env=env,
                 check=False,
             )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            # A Web turn with no launcher browser never completes; say so.
-            hint = web_browser_hint() if model in WEB_MODELS and isinstance(exc, subprocess.TimeoutExpired) else ""
-            fail(f"OpenCode run could not complete ({type(exc).__name__}){hint}")
+        except subprocess.TimeoutExpired:
+            unavailable = model in WEB_MODELS and web_launcher_unavailable()
+            fail("launcher: unavailable" if unavailable else "OpenCode: timeout")
+        except OSError:
+            fail("OpenCode: launcher unavailable")
         if run.returncode != 0:
             # Only report a coarse error category; never expose model output,
             # HTTP bodies, credentials, callback URLs or a private PR title.
@@ -849,19 +972,19 @@ def main() -> None:
                 category = "provider rate limited"
             else:
                 category = "unclassified (private OpenCode log required)"
-            hint = web_browser_hint() if model in WEB_MODELS else ""
-            fail(f"OpenCode run returned status {run.returncode}; {category}{hint}")
+            unavailable = model in WEB_MODELS and web_launcher_unavailable()
+            fail("launcher: unavailable" if unavailable else "OpenCode: " + category)
 
-    pr_id, cited, tools = inspect_events(run.stdout, os.environ["BITBUCKET_WORKSPACE"], os.environ["BITBUCKET_REPOSITORY"])
+        workspace, repo = os.environ["BITBUCKET_WORKSPACE"], os.environ["BITBUCKET_REPOSITORY"]
+        pr_id, cited, tools = inspect_events(run.stdout, workspace, repo)
+        stored = ""
+        if not tools or pr_id is None:
+            stored = persisted_events(run.stdout, env, runtime_args)
+            pr_id, cited, tools = inspect_events(stored, workspace, repo)
     if not tools or pr_id is None:
-        pr_id, cited, tools = inspect_persisted_proof(
-            run.stdout, env, os.environ["BITBUCKET_WORKSPACE"],
-            os.environ["BITBUCKET_REPOSITORY"], runtime_args,
-        )
-    if not tools or pr_id is None:
-        fail("no completed Bitbucket PR MCP tool event with real PR data")
+        fail(evidence_category(run.stdout + "\n" + stored, workspace, repo))
     if not cited:
-        fail("model did not reference the PR ID returned by the MCP tool")
+        fail("model: returned PR ID not cited")
     if mode == "full":
         required = {
             "atlassian_getVisibleJiraProjects",
