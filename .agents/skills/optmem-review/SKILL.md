@@ -50,12 +50,25 @@ must identify the source conversation or message, not its title; its revision
 must change when relevant content or tool outcomes change. Never derive
 identities from raw secrets.
 
-Make a bounded inventory JSON file privately, shaped as
-`[{"source":"opencode","item":"stable-id","revision":"content-version"}]`.
-Each item must cover a coherent review unit with enough preceding context to
-interpret decisions; context may overlap but a finding has a stable source
-message identity. Source-specific discovery and completeness remain the
-reviewer's responsibility: the ledger is not a collector.
+Use `scripts/collect.py` to build the bounded inventory JSON privately, shaped
+as `[{"source":"opencode","item":"stable-id","revision":"content-version"}]`:
+`python3 "$SKILL_DIR/scripts/collect.py" --output INVENTORY
+--coverage-report REPORT` reads OpenCode messages and parts from its local
+SQLite history through the read interface, ZeroClaw from its native session
+database, and ChatGPT export archives by content without extracting or
+executing attachments. A missing source database is reported unavailable, not
+absent history; an unreadable archive stays pending with a note. OpenCode item
+IDs are `<session-id>/<message-id>`; revisions hash message data and ordered
+parts including tool outcomes, ignoring volatile timing and cost fields, so
+they change when relevant content or tool outcomes change. ACP conversations
+are deduplicated only on exact observed identifier matches with OpenCode and
+counted once. Each item must cover a coherent review unit with enough
+preceding context to interpret decisions; context may overlap but a finding
+has a stable source message identity. The collector defines the reproducible
+baseline; legacy ledger records kept from earlier audits are re-inventoried
+under current content revisions rather than assumed equivalent. The coverage
+report counts discovered, reviewed, pending and legacy items per source;
+source-specific completeness claims remain the reviewer's responsibility.
 
 Run `python3 "$SKILL_DIR/scripts/ledger.py" pending --inventory INVENTORY`
 and review every pending item. Save a private JSON result for each item with
@@ -73,7 +86,8 @@ re-check pending before record. An item that changed mid-review must be
 inventoried again before it is considered current.
 
 After all possible items are processed, assemble a private run report from the
-ledger's `results` command and the current source inventory and coverage. An
+ledger's `results` command, the collector's coverage report and the current
+source inventory. An
 incomplete source remains explicitly incomplete even if every discovered item
 is recorded. Preserve previous results; reconcile repeated evidence by source
 message identity and distinguish genuinely new or changed findings. Report

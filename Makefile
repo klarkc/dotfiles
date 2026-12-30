@@ -150,6 +150,7 @@ smoke.lockTest:
 .PHONY: optmem.reviewTest
 optmem.reviewTest:
 	@python3 -B .agents/skills/optmem-review/tests/test_ledger.py
+	@python3 -B .agents/skills/optmem-review/tests/test_collect.py
 
 .PHONY: vast.emergencyTest
 vast.emergencyTest:
