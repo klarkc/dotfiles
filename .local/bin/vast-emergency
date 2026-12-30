@@ -49,14 +49,23 @@ LABEL_PREFIX = "opencode-pilot-"
 TUNNEL_LOCAL_PORT = 18991
 TUNNEL_REMOTE_PORT = 8000
 TRANSFER_TB = {"download": 0.060, "upload": 0.002}
+# Conservative planning assumptions, not measured throughput or a billing cap.
+DOWNLOAD_SPEED_FRACTION = 0.10
+STARTUP_HOURS = 10 / 60
+# Bump note: remeasure Qwen3.8 checkpoint size on model changes; the 60 GB
+# allowance includes other initial downloads. Qwen4's pinned weights total
+# 43.66 GiB; recheck the shard sizes when QWEN4_REVISION changes.
+QWEN38_DOWNLOAD_BYTES = 60_000_000_000
+QWEN4_DOWNLOAD_BYTES = 43.66 * 1024**3
 TUNNEL_UNIT = "vast-emergency-tunnel.service"
 STATE_DIR = os.path.join("~", ".local", "state", "vast-emergency")
 KNOWN_HOSTS = "vast-pilot-known-hosts"  # inside $XDG_RUNTIME_DIR
 FINGERPRINT_FILE = "vast-pilot-hostkey"
 MODEL_REF = "vast-emergency/qwen"
 QWEN4 = False
-QWEN4_CONTEXT = 65536
+QWEN4_CONTEXT = 262144
 QWEN4_MAX_FIRST_HOUR = 1.0
+MAX_FIRST_USEFUL_HOUR = None
 QWEN4_MIN_CUDA = 13.2  # image manifest NVIDIA_REQUIRE_CUDA; review with image bumps
 # Bump note: verify the Qwen4 vLLM recipe, NVFP4 QSA support on SM120, image
 # manifest and model revision together; rerun the two-session capacity test.
@@ -71,7 +80,7 @@ QWEN4_ONSTART = (
     + QWEN4_MODEL + " --revision " + QWEN4_REVISION
     + " --tokenizer-revision " + QWEN4_REVISION
     + " --host 127.0.0.1 --port 8000 --trust-remote-code --tensor-parallel-size 1"
-    " --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens 4096"
+    " --max-model-len 262144 --max-num-seqs 2 --max-num-batched-tokens 4096"
     " --gpu-memory-utilization 0.90 --kv-cache-dtype nvfp4"
     " --attention-config.indexer_kv_dtype fp8"
     " --engram-config '{\"cpu_offload\":true}' --language-model-only"
@@ -85,7 +94,7 @@ def use_qwen4():
     """Select a completely separate lifecycle namespace before any I/O."""
     global QWEN4, IMAGE_UUID, MODEL, GPU_NAME, MIN_VRAM_MIB, DISK_GB, ONSTART
     global LABEL_PREFIX, TUNNEL_LOCAL_PORT, TUNNEL_UNIT, STATE_DIR, KNOWN_HOSTS
-    global FINGERPRINT_FILE, MODEL_REF
+    global FINGERPRINT_FILE, MODEL_REF, MAX_FIRST_USEFUL_HOUR
     QWEN4 = True
     IMAGE_UUID, MODEL, GPU_NAME = QWEN4_IMAGE, QWEN4_MODEL, "RTX PRO 5000"
     MIN_VRAM_MIB, DISK_GB, ONSTART = 31000, 100, QWEN4_ONSTART
@@ -96,14 +105,7 @@ def use_qwen4():
     KNOWN_HOSTS = "vast-qwen4-known-hosts"
     FINGERPRINT_FILE = "vast-qwen4-hostkey"
     MODEL_REF = "vast-emergency/qwen4"
-
-
-def use_qwen4_long_context():
-    global QWEN4_CONTEXT, ONSTART, MODEL_REF
-    QWEN4_CONTEXT = 262144
-    ONSTART = QWEN4_ONSTART.replace("--max-model-len 65536",
-                                   "--max-model-len 262144")
-    MODEL_REF = "vast-emergency/qwen4-256k"
+    MAX_FIRST_USEFUL_HOUR = QWEN4_MAX_FIRST_HOUR
 
 
 def cost_estimate(elapsed_hours, first_hour, hourly):
@@ -130,19 +132,33 @@ def price_of(offer):
     return value if math.isfinite(value) and value > 0 else None
 
 
-def first_hour_estimate(offer):
+def offer_estimate(offer):
     price = price_of(offer)
     down = offer.get("internet_down_cost_per_tb")
     up = offer.get("internet_up_cost_per_tb")
+    speed = offer.get("inet_down")
     if price is None or any(isinstance(v, bool) or not isinstance(v, (int, float))
                             or not math.isfinite(v) or v < 0 for v in
-                            (down, up)):
+                            (down, up)) or isinstance(speed, bool) \
+            or not isinstance(speed, (int, float)) or not math.isfinite(speed) or speed <= 0:
         return None
-    return price + TRANSFER_TB["download"] * down + TRANSFER_TB["upload"] * up
+    size = QWEN4_DOWNLOAD_BYTES if QWEN4 else QWEN38_DOWNLOAD_BYTES
+    download_hours = size * 8 / (speed * 1_000_000 * DOWNLOAD_SPEED_FRACTION * 3600)
+    transfer = TRANSFER_TB["download"] * down + TRANSFER_TB["upload"] * up
+    useful_hour = price * (1 + STARTUP_HOURS + download_hours) + transfer
+    if not math.isfinite(useful_hour):
+        return None
+    return {"download_hours": download_hours, "transfer": transfer,
+            "useful_hour": useful_hour}
+
+
+def first_hour_estimate(offer):
+    estimate = offer_estimate(offer)
+    return estimate["useful_hour"] if estimate else None
 
 
 def select_l40s(offers):
-    """Cheapest verified, rentable single-L40S offer; empty list if none."""
+    """Lowest estimated first-useful-hour cost for a verified L40S."""
     best = None
     for offer in offers if isinstance(offers, list) else []:
         if not isinstance(offer, dict):
@@ -164,15 +180,17 @@ def select_l40s(offers):
         if isinstance(disk, bool) or not isinstance(disk, (int, float)) \
                 or not math.isfinite(disk) or disk < DISK_GB:
             continue
-        if first_hour_estimate(offer) is None:
+        estimate = first_hour_estimate(offer)
+        if estimate is None or (MAX_FIRST_USEFUL_HOUR is not None
+                                and estimate > MAX_FIRST_USEFUL_HOUR):
             continue
-        if best is None or price_of(offer) < price_of(best):
+        if best is None or first_hour_estimate(offer) < first_hour_estimate(best):
             best = offer
     return [best] if best else []
 
 
 def select_qwen4(offers):
-    """Screen unproven candidates, preferring 48 GB before 32 GB."""
+    """Screen candidates for the tested 48 GB long-context GPU."""
     selected = []
     for offer in offers if isinstance(offers, list) else []:
         if not isinstance(offer, dict):
@@ -189,9 +207,7 @@ def select_qwen4(offers):
         if any(isinstance(n, bool) or not isinstance(n, (int, float))
                or not math.isfinite(n) for n in numbers):
             continue
-        tier = 0 if gpu == "RTX PRO 5000" and 48000 <= vram <= 52000 else (
-            1 if QWEN4_CONTEXT == 65536 and gpu == "RTX 5090"
-            and 31000 <= vram <= 35000 else None)
+        tier = 0 if gpu == "RTX PRO 5000" and 48000 <= vram <= 52000 else None
         first, hourly = first_hour_estimate(offer), price_of(offer)
         if (tier is None or host < 65536 or cuda < QWEN4_MIN_CUDA or disk < DISK_GB
                 or reliability < 0.985 or ports <= 2
@@ -199,7 +215,8 @@ def select_qwen4(offers):
                 or offer.get("num_gpus") != 1 or offer.get("rentable") is not True
                 or offer.get("verification") != "verified"
                 or isinstance(offer_id, bool) or not isinstance(offer_id, int) or offer_id <= 0
-                or first is None or hourly is None or first > QWEN4_MAX_FIRST_HOUR):
+                or first is None or hourly is None
+                or (MAX_FIRST_USEFUL_HOUR is not None and first > MAX_FIRST_USEFUL_HOUR)):
             continue
         selected.append((tier, first, hourly, offer_id, offer))
     return [item[-1] for item in sorted(selected, key=lambda item: item[:-1])]
@@ -231,10 +248,11 @@ def search_query():
         "order": [["dph_total", "asc"]],
     }
     if QWEN4:
-        query.update({"gpu_name": {"in": ["RTX PRO 5000", "RTX 5090"]},
+        query.update({"gpu_name": {"eq": "RTX PRO 5000"},
                       "cpu_ram": {"gte": 65536},
-                      "cuda_max_good": {"gte": QWEN4_MIN_CUDA},
-                      "dph_total": {"lte": QWEN4_MAX_FIRST_HOUR}, "limit": 500})
+                      "cuda_max_good": {"gte": QWEN4_MIN_CUDA}, "limit": 500})
+    if MAX_FIRST_USEFUL_HOUR is not None:
+        query["dph_total"] = {"lte": MAX_FIRST_USEFUL_HOUR}
     return query
 
 
@@ -287,7 +305,7 @@ def write_launch_intent(data):
     write_private_json("launch-intent.json", data)
 
 
-def create_once(key, offer_id, body, first_hour, hourly, identity):
+def create_once(key, offer_id, body, first_hour, hourly, identity, transfer_estimate=None):
     """Persist the intent before renting; preserve it on every uncertain outcome."""
     label = body.get("label")
     if not isinstance(label, str) or not label.startswith(LABEL_PREFIX):
@@ -297,6 +315,10 @@ def create_once(key, offer_id, body, first_hour, hourly, identity):
     if not os.path.isfile(identity):
         raise ValueError("SSH identity is unavailable")
     cost_estimate(0, first_hour, hourly)
+    if transfer_estimate is not None and (isinstance(transfer_estimate, bool)
+            or not isinstance(transfer_estimate, (int, float))
+            or not math.isfinite(transfer_estimate) or transfer_estimate < 0):
+        raise ValueError("invalid transfer estimate")
     created = time.time()
     directory = os.path.expanduser(STATE_DIR)
     os.makedirs(directory, mode=0o700, exist_ok=True)
@@ -317,6 +339,8 @@ def create_once(key, offer_id, body, first_hour, hourly, identity):
     intent = {"label": label, "created": created, "status": "requesting",
               "first_hour_estimate": first_hour, "hourly": hourly,
               "identity": identity}
+    if transfer_estimate is not None:
+        intent["transfer_estimate"] = transfer_estimate
     write_launch_intent(intent)
     response = api(key, "PUT", "/asks/%d/" % offer_id, body)
     if not isinstance(response, dict) or response.get("success") is not True:
@@ -324,9 +348,11 @@ def create_once(key, offer_id, body, first_hour, hourly, identity):
     instance_id = response.get("new_contract")
     if isinstance(instance_id, bool) or not isinstance(instance_id, int) or instance_id <= 0:
         raise ValueError("creation response lacks instance id; reconcile label before retry")
-    write_state({"id": instance_id, "label": label, "created": created,
-                 "first_hour_estimate": first_hour, "hourly": hourly,
-                 "identity": identity})
+    state = {"id": instance_id, "label": label, "created": created,
+             "first_hour_estimate": first_hour, "hourly": hourly, "identity": identity}
+    if transfer_estimate is not None:
+        state["transfer_estimate"] = transfer_estimate
+    write_state(state)
     return response
 
 
@@ -589,6 +615,12 @@ def spend_report(state, now=None):
     start = state.get("created")
     if start and first and hourly:
         elapsed = max(0.0, ((now or time.time()) - start) / 3600)
+        if "transfer_estimate" in state:
+            transfer = state["transfer_estimate"]
+            if isinstance(transfer, bool) or not isinstance(transfer, (int, float)) \
+                    or not math.isfinite(transfer) or transfer < 0:
+                raise ValueError("invalid stored transfer estimate")
+            return (elapsed, cost_estimate(elapsed, hourly + transfer, hourly))
         return (elapsed, cost_estimate(elapsed, first, hourly))
     return (None, None)
 
@@ -639,8 +671,12 @@ def cmd_check(args):
     offer = picked[0]
     price = price_of(offer)
     first = first_hour_estimate(offer)
-    print("%s eligible offer %d: $%.4f/hour, first hour ~$%.4f"
-          % ("preferred" if QWEN4 else "cheapest", offer["id"], price, first))
+    estimate = offer_estimate(offer)
+    print("%s eligible offer %d: $%.4f/hour, first useful hour ~$%.4f, "
+          "advertised download %.1f Mbit/s, estimated download %.1f min "
+          "(10%% of advertised), startup 10 min, transfer ~$%.4f"
+          % ("preferred" if QWEN4 else "cheapest", offer["id"], price, first,
+             offer["inet_down"], estimate["download_hours"] * 60, estimate["transfer"]))
     print("   reliability %.3f, %s" % (offer.get("reliability", 0),
                                        offer.get("geolocation", "?")))
     body = launch_body("<new label>")
@@ -718,6 +754,8 @@ def existing_state(key):
              "identity": identity, "created": intent.get("created"),
              "hourly": intent.get("hourly"),
              "first_hour_estimate": intent.get("first_hour_estimate")}
+    if "transfer_estimate" in intent:
+        state["transfer_estimate"] = intent["transfer_estimate"]
     write_state(state)
     return state
 
@@ -736,11 +774,8 @@ def compatible(detail, state):
         raise ValueError("recorded instance is incompatible; no replacement was rented")
     if QWEN4 and not (
         detail.get("gpu_name") == "RTX PRO 5000" and 48000 <= detail["gpu_ram"] <= 52000
-        or detail.get("gpu_name") == "RTX 5090" and 31000 <= detail["gpu_ram"] <= 35000
     ):
         raise ValueError("recorded Qwen4 GPU is incompatible; no replacement was rented")
-    if QWEN4 and QWEN4_CONTEXT == 262144 and detail.get("gpu_name") != "RTX PRO 5000":
-        raise ValueError("262144 context requires RTX PRO 5000; no replacement was rented")
 
 
 def cmd_up(_args):
@@ -758,12 +793,16 @@ def cmd_up(_args):
             raise ValueError("no eligible offer; nothing rented")
         offer = offers[0]
         hourly, first = price_of(offer), first_hour_estimate(offer)
+        estimate = offer_estimate(offer)
         label = make_label()
-        print("Renting offer %s: $%.4f/hour, first hour ~$%.4f."
-              % (offer["id"], hourly, first), flush=True)
+        print("Renting offer %s: $%.4f/hour, first useful hour ~$%.4f, "
+              "advertised download %.1f Mbit/s, estimated download %.1f min "
+              "(10%% of advertised), startup 10 min, transfer ~$%.4f."
+              % (offer["id"], hourly, first, offer["inet_down"],
+                 estimate["download_hours"] * 60, estimate["transfer"]), flush=True)
         print("No automatic expiry; billing continues until down.", flush=True)
         create_once(key, offer["id"], launch_body(label),
-                    first, hourly, identity)
+                    first, hourly, identity, estimate["transfer"])
         state = existing_state(key)
     print("Resuming instance %d; billing continues until down." % state["id"], flush=True)
     detail = wait_running(key, state["id"])
@@ -834,7 +873,18 @@ def cmd_down(_args):
     print("Vast confirms instance %d is absent; tunnel stopped and state cleared." % instance_id)
 
 
+def positive_budget(value):
+    try:
+        result = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("budget must be a positive finite number") from None
+    if not math.isfinite(result) or result <= 0:
+        raise argparse.ArgumentTypeError("budget must be a positive finite number")
+    return result
+
+
 def main(argv=None):
+    global MAX_FIRST_USEFUL_HOUR
     parser = argparse.ArgumentParser(
         prog="vast-emergency",
         description="Self-service lifecycle for the Vast.ai emergency "
@@ -851,15 +901,18 @@ def main(argv=None):
             command.add_argument("--accept-host-key-change", action="store_true",
                                  help="explicitly replace the existing pinned SSH host key")
         if name in ("up", "check"):
-            command.add_argument("--context", type=int, choices=(65536, 262144),
-                                 default=65536, help="Qwen4 context length")
+            command.add_argument("--context", type=int, choices=(262144,),
+                                 help="Qwen4 context length (default: 262144)")
+            command.add_argument("--max-first-hour", type=positive_budget,
+                                 help="maximum estimated cost in USD through the first "
+                                      "useful hour (Qwen4 default: 1.00)")
     args = parser.parse_args(argv)
-    if getattr(args, "context", 65536) != 65536 and not args.qwen4:
+    if getattr(args, "context", None) is not None and not args.qwen4:
         parser.error("--context 262144 requires --qwen4")
     if args.qwen4:
         use_qwen4()
-        if getattr(args, "context", 65536) == 262144:
-            use_qwen4_long_context()
+    if getattr(args, "max_first_hour", None) is not None:
+        MAX_FIRST_USEFUL_HOUR = args.max_first_hour
     handlers = {"status": cmd_status, "check": cmd_check, "up": cmd_up, "down": cmd_down}
     if args.command in ("up", "down"):
         directory = os.path.expanduser(STATE_DIR)

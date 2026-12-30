@@ -33,14 +33,14 @@ class LifecycleTest(unittest.TestCase):
         names = ("QWEN4", "IMAGE_UUID", "MODEL", "GPU_NAME", "MIN_VRAM_MIB",
                  "DISK_GB", "ONSTART", "LABEL_PREFIX", "TUNNEL_LOCAL_PORT",
                  "TUNNEL_UNIT", "STATE_DIR", "KNOWN_HOSTS", "FINGERPRINT_FILE", "MODEL_REF",
-                 "QWEN4_CONTEXT")
+                 "QWEN4_CONTEXT", "MAX_FIRST_USEFUL_HOUR")
         with patch.multiple(vast, **{name: getattr(vast, name) for name in names}):
             vast.use_qwen4()
             yield
 
     def qwen4_offer(self, **changes):
         offer = {"id": 10, "gpu_name": "RTX PRO 5000", "gpu_ram": 48935,
-                 "cpu_ram": 65536, "cuda_max_good": 13.2, "disk_space": 100,
+                 "cpu_ram": 65536, "cuda_max_good": 13.2, "disk_space": 100, "inet_down": 10000,
                  "reliability": 0.99, "direct_port_count": 3, "cpu_arch": "amd64",
                  "num_gpus": 1, "rentable": True, "verification": "verified",
                  "search": {"totalHour": 0.7}, "internet_down_cost_per_tb": 1,
@@ -57,7 +57,7 @@ class LifecycleTest(unittest.TestCase):
                 self.assertNotEqual(new, old)
             self.assertEqual(vast.MODEL_REF, "vast-emergency/qwen4")
             self.assertIn("--kv-cache-dtype nvfp4", vast.ONSTART)
-            self.assertIn("--max-model-len 65536 --max-num-seqs 2", vast.ONSTART)
+            self.assertIn("--max-model-len 262144 --max-num-seqs 2", vast.ONSTART)
             self.assertIn("--revision " + vast.QWEN4_REVISION, vast.ONSTART)
 
     def test_qwen4_model_endpoint_is_separate_from_default(self):
@@ -67,20 +67,16 @@ class LifecycleTest(unittest.TestCase):
         model = provider["models"]["qwen4"]
         self.assertEqual(model["settings"]["baseURL"], "http://127.0.0.1:18992/v1")
         self.assertEqual(model["modelID"], vast.QWEN4_MODEL)
-        self.assertEqual(model["limit"]["context"], 65536)
-        long_model = provider["models"]["qwen4-256k"]
-        self.assertEqual(long_model["settings"], model["settings"])
-        self.assertEqual(long_model["modelID"], model["modelID"])
-        self.assertEqual(long_model["limit"]["context"], 262144)
+        self.assertEqual(model["limit"]["context"], 262144)
+        self.assertNotIn("qwen4-256k", provider["models"])
 
     def test_long_context_restricts_gpu_and_sets_launch(self):
         with self.qwen4():
-            vast.use_qwen4_long_context()
             pro = self.qwen4_offer()
             other = self.qwen4_offer(id=11, gpu_name="RTX 5090", gpu_ram=32768)
             self.assertEqual(vast.select_qwen4([other, pro]), [pro])
             self.assertIn("--max-model-len 262144", vast.launch_body("x")["onstart"])
-            self.assertEqual(vast.MODEL_REF, "vast-emergency/qwen4-256k")
+            self.assertEqual(vast.MODEL_REF, "vast-emergency/qwen4")
 
     def test_wait_running_absent_fails(self):
         with patch.object(vast, "instance_detail", side_effect=ValueError("not found")), \
@@ -100,7 +96,6 @@ class LifecycleTest(unittest.TestCase):
     def test_qwen4_endpoint_requires_matching_context(self):
         with self.qwen4(), patch.object(vast, "http_json", return_value={
                 "data": [{"id": vast.QWEN4_MODEL, "max_model_len": 65536}]}):
-            vast.use_qwen4_long_context()
             with self.assertRaisesRegex(RuntimeError, "context does not match"):
                 vast.wait_endpoint()
 
@@ -115,15 +110,97 @@ class LifecycleTest(unittest.TestCase):
                         self.qwen4_offer(id=15, gpu_name="RTX PRO 6000", gpu_ram=96000),
                         self.qwen4_offer(id=16, gpu_ram=True)]
             self.assertEqual([o["id"] for o in vast.select_qwen4(
-                [cheaper_5090, *rejected, pro])], [10, 11])
+                [cheaper_5090, *rejected, pro])], [10])
             self.assertEqual(vast.search_query()["allocated_storage"], 100)
+            self.assertNotIn("inet_down", vast.search_query())
+
+    def test_download_speed_is_required_for_both_offer_selectors(self):
+        l40s = {"id": 1, "gpu_name": "L40S", "num_gpus": 1, "rentable": True,
+                "verification": "verified", "reliability": .99,
+                "gpu_ram": 46068, "disk_space": 80, "search": {"totalHour": 1},
+                "internet_down_cost_per_tb": 1, "internet_up_cost_per_tb": 1}
+        for bad in (None, 0, -1, True, "1000", float("nan"), float("inf")):
+            with self.subTest(speed=bad):
+                self.assertEqual(vast.select_l40s([dict(l40s, inet_down=bad)]), [])
+                with self.qwen4():
+                    self.assertEqual(vast.select_qwen4([self.qwen4_offer(inet_down=bad)]), [])
+        self.assertEqual(vast.select_l40s([dict(l40s, inet_down=100)]),
+                         [dict(l40s, inet_down=100)])
+        with self.qwen4():
+            slow = self.qwen4_offer(inet_down=100, search={"totalHour": .01})
+            self.assertEqual(vast.select_qwen4([slow]), [slow])
+
+    def test_first_useful_hour_includes_download_startup_usage_and_transfer(self):
+        with self.qwen4():
+            offer = self.qwen4_offer(inet_down=347.6, search={"totalHour": .5519},
+                                     internet_down_cost_per_tb=2.8,
+                                     internet_up_cost_per_tb=0)
+            result = vast.offer_estimate(offer)
+            self.assertAlmostEqual(result["download_hours"] * 60, 179.8, delta=.2)
+            self.assertAlmostEqual(result["transfer"], .168)
+            self.assertAlmostEqual(result["useful_hour"], 2.4657, places=3)
+            self.assertEqual(vast.select_qwen4([offer]), [])
+            with patch.object(vast, "MAX_FIRST_USEFUL_HOUR", 2.50):
+                self.assertEqual(vast.select_qwen4([offer]), [offer])
+                self.assertEqual(vast.search_query()["dph_total"], {"lte": 2.50})
+
+    def test_spend_report_does_not_count_future_useful_hour(self):
+        state = {"created": 3600, "hourly": .5, "first_hour_estimate": 3,
+                 "transfer_estimate": .2}
+        self.assertEqual(vast.spend_report(state, now=7200), (1, .7))
+        del state["transfer_estimate"]
+        self.assertEqual(vast.spend_report(state, now=7200), (1, 3))
+
+    def test_l40s_rank_uses_first_useful_hour_not_hourly_rate(self):
+        base = {"id": 1, "gpu_name": "L40S", "num_gpus": 1, "rentable": True,
+                "verification": "verified", "reliability": .99, "gpu_ram": 46068,
+                "disk_space": 80, "internet_down_cost_per_tb": 1,
+                "internet_up_cost_per_tb": 1}
+        slow = dict(base, inet_down=100, search={"totalHour": .4})
+        fast = dict(base, id=2, inet_down=10000, search={"totalHour": .6})
+        self.assertEqual(vast.select_l40s([slow, fast]), [fast])
+        with patch.object(vast, "MAX_FIRST_USEFUL_HOUR", .1):
+            self.assertEqual(vast.select_l40s([slow, fast]), [])
+
+    def test_budget_argument_is_validated_and_applied(self):
+        for value in ("0", "-1", "nan", "inf", "abc"):
+            with self.subTest(value=value), contextlib.redirect_stderr(io.StringIO()), \
+                 self.assertRaises(SystemExit):
+                vast.main(["check", "--qwen4", "--max-first-hour", value])
+        with self.qwen4(), patch.object(vast, "cmd_check") as check:
+            vast.main(["check", "--qwen4", "--max-first-hour", "2.5"])
+            self.assertEqual(vast.MAX_FIRST_USEFUL_HOUR, 2.5)
+            check.assert_called_once()
+        with patch.object(vast, "MAX_FIRST_USEFUL_HOUR", None), \
+             patch.object(vast, "cmd_check") as check:
+            vast.main(["check", "--max-first-hour", "3"])
+            self.assertEqual(vast.MAX_FIRST_USEFUL_HOUR, 3)
+            check.assert_called_once()
+        with self.qwen4(), patch.object(vast, "STATE_DIR", self.temp.name), \
+             patch.object(vast, "cmd_up") as up:
+            with patch.object(vast, "use_qwen4"):
+                vast.main(["up", "--qwen4", "--max-first-hour", "2.75"])
+            self.assertEqual(vast.MAX_FIRST_USEFUL_HOUR, 2.75)
+            up.assert_called_once()
+
+    def test_create_and_reconcile_preserve_transfer_estimate(self):
+        identity = os.path.join(self.temp.name, "identity")
+        Path(identity).touch()
+        body = vast.launch_body(self.state["label"])
+        with patch.object(vast, "api", return_value={"success": True, "new_contract": 42}):
+            vast.create_once("key", 99, body, 3, .5, identity, .2)
+        self.assertEqual(vast.read_state()["transfer_estimate"], .2)
+        os.unlink(vast.state_path("instance.json"))
+        with patch.object(vast, "reconcile_launch", return_value={
+                "status": "found", "id": 42, "label": self.state["label"]}):
+            self.assertEqual(vast.existing_state("key")["transfer_estimate"], .2)
 
     def test_qwen4_unsupported_gpu_fails_closed(self):
         with self.qwen4():
             state = {"id": 42, "label": "opencode-qwen4-example"}
             detail = dict(state, gpu_name="RTX PRO 6000", num_gpus=1, gpu_ram=96000,
                           image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
-                          onstart=vast.ONSTART)
+                          onstart=vast.ONSTART, inet_down=1000)
             with self.assertRaisesRegex(ValueError, "incompatible"):
                 vast.compatible(detail, state)
 
@@ -146,7 +223,7 @@ class LifecycleTest(unittest.TestCase):
             state = {"id": 42, "label": "opencode-qwen4-example", "identity": identity}
             detail = dict(state, gpu_name="RTX PRO 5000", num_gpus=1, gpu_ram=48935,
                           image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
-                          onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22)
+                          onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22, inet_down=1000)
             with patch.object(vast, "require_key", return_value="key"), \
                  patch.object(vast, "existing_state", return_value=state), \
                  patch.object(vast, "api") as api, \
@@ -227,7 +304,7 @@ class LifecycleTest(unittest.TestCase):
         state = dict(self.state, identity=identity)
         detail = dict(state, gpu_name=vast.GPU_NAME, num_gpus=1, gpu_ram=46068,
                       image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
-                      onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22)
+                      onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22, inet_down=1000)
         vast.write_state(state)
         with patch.object(vast, "require_key", return_value="key"), \
              patch.object(vast, "api") as api, \
@@ -375,7 +452,7 @@ class LifecycleTest(unittest.TestCase):
         state = dict(self.state, identity=identity)
         detail = dict(state, gpu_name=vast.GPU_NAME, num_gpus=1, gpu_ram=46068,
                       image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
-                      onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22)
+                      onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22, inet_down=1000)
         with patch.object(vast, "require_key", return_value="key"), \
              patch.object(vast, "existing_state", return_value=state), \
              patch.object(vast, "wait_running", return_value=detail), \
@@ -428,7 +505,7 @@ class LifecycleTest(unittest.TestCase):
     def test_invalid_numeric_offer_is_not_selected(self):
         offer = {"id": 1, "gpu_name": "L40S", "num_gpus": 1, "rentable": True,
                  "verification": "verified", "reliability": float("nan"),
-                 "gpu_ram": 46068, "disk_space": 80, "search": {"totalHour": 1},
+                 "gpu_ram": 46068, "disk_space": 80, "inet_down": 1000, "search": {"totalHour": 1},
                  "internet_down_cost_per_tb": 1, "internet_up_cost_per_tb": 1}
         self.assertEqual(vast.select_l40s([offer]), [])
         offer["reliability"] = 1.0
@@ -438,7 +515,7 @@ class LifecycleTest(unittest.TestCase):
     def test_offer_requires_80gb_and_query_prices_80gb(self):
         offer = {"id": 1, "gpu_name": "L40S", "num_gpus": 1, "rentable": True,
                  "verification": "verified", "reliability": .99,
-                 "gpu_ram": 46068, "disk_space": 79, "search": {"totalHour": 1},
+                 "gpu_ram": 46068, "disk_space": 79, "inet_down": 1000, "search": {"totalHour": 1},
                  "internet_down_cost_per_tb": 1, "internet_up_cost_per_tb": 1}
         self.assertEqual(vast.select_l40s([offer]), [])
         offer["disk_space"] = 80
@@ -449,11 +526,19 @@ class LifecycleTest(unittest.TestCase):
     def test_compatibility_does_not_allow_smaller_context(self):
         detail = dict(self.state, gpu_name=vast.GPU_NAME, num_gpus=1, gpu_ram=46068,
                       image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
-                      onstart=vast.ONSTART)
+                      onstart=vast.ONSTART, inet_down=1000)
         vast.compatible(detail, self.state)
         detail["onstart"] = detail["onstart"].replace("65536", "32768")
         with self.assertRaisesRegex(ValueError, "incompatible"):
             vast.compatible(detail, self.state)
+
+    def test_recorded_instance_does_not_require_network_speed(self):
+        detail = dict(self.state, gpu_name=vast.GPU_NAME, num_gpus=1, gpu_ram=46068,
+                      image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
+                      onstart=vast.ONSTART, inet_down=999)
+        vast.compatible(detail, self.state)
+        detail.pop("inet_down")
+        vast.compatible(detail, self.state)
 
     def test_inference_uses_archived_opencode_and_checks_output(self):
         with patch.object(vast.subprocess, "run") as run:
