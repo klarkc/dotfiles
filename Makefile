@@ -128,8 +128,7 @@ endif
 
 # `make test` is the mandatory Git-hook verification entrypoint.
 # It always runs `nix flake check` (static config + offline self-tests).
-# Network-dependent live smokes are explicitly opt-in because Atlassian
-# and other external services can block commits regardless of local quality.
+# Network-dependent live smokes are enabled by the mandatory commit hook.
 #
 # Usage:
 #   make test                           Deterministic checks (default).
@@ -139,11 +138,14 @@ endif
 # E2E/integration smoke tests that need live services/secrets/network
 # MUST live as `.local/bin/*-smoke-test` scripts. They are out-of-band
 # and must never be added to `nix flake check`.
-# `make test` always runs the deterministic Nix checks; live smoke tests
-# require `SMOKE_TESTS_ENABLED=true make test` to prevent an unrelated
-# network service from blocking every Git commit.
+# `make test` always runs the deterministic Nix checks; the commit hook
+# explicitly enables live smoke tests and fails if they fail.
 .PHONY: test
-test: flake.check bashrc.test firefox.RecurrenceTest opencode.efficientRouterTest optmem.reviewTest vast.qwen4CheckTest vast.emergencyTest smoke
+test: flake.check bashrc.test firefox.RecurrenceTest opencode.efficientRouterTest optmem.reviewTest vast.qwen4CheckTest vast.emergencyTest smoke.lockTest smoke
+
+.PHONY: smoke.lockTest
+smoke.lockTest:
+	@python3 -B .nix/tests/smoke-lock.py
 
 .PHONY: optmem.reviewTest
 optmem.reviewTest:
@@ -217,6 +219,17 @@ smoke:
 	if [ "$$smoke_enabled" != "1" ]; then \
 		echo "smoke: skipped (SMOKE_TESTS_ENABLED=$${SMOKE_TESTS_ENABLED:-false} SKIP_SMOKE=$${SKIP_SMOKE:-})"; \
 		exit 0; \
+	fi; \
+	if [ -z "$${XDG_RUNTIME_DIR:-}" ] || [ ! -d "$$XDG_RUNTIME_DIR" ]; then \
+		echo "smoke: XDG_RUNTIME_DIR must name the shared user runtime directory" >&2; exit 1; \
+	fi; \
+	umask 077; \
+	exec 9>"$$XDG_RUNTIME_DIR/dotfiles-smoke.lock"; \
+	if ! flock -n 9; then \
+		echo "smoke: another suite is running; waiting up to 3600 seconds"; \
+		if ! flock -w 3600 9; then \
+			echo "smoke: could not acquire the lock within 3600 seconds" >&2; exit 1; \
+		fi; \
 	fi; \
 	for t in .local/bin/*-smoke-test; do \
 		[ -x "$$t" ] || continue; \

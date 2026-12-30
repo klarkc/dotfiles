@@ -138,13 +138,15 @@ On every Arch profile, generate both UTF-8 locales, set the host default to Engl
 
 #### Verification (`make test`)
 
-`make test` is the standard verification entrypoint for this repo. It runs `nix flake check` (static config + no-network self-tests) followed by every `.local/bin/*-smoke-test` script (out-of-band live checks that require network and user secrets).
+`make test` is the standard verification entrypoint for this repo. It runs `nix flake check` (static config + no-network self-tests), other local checks, and every `.local/bin/*-smoke-test` script (out-of-band live checks that require network and user secrets). The commit hook enables the live checks and runs the full suite, so do not run a separate `make test` immediately before a routine commit.
 
-Smoke tests are enabled by default and can be disabled with `SMOKE_TESTS_ENABLED=false` (or the legacy `SKIP_SMOKE=1` alias) so static checks can run without sourcing `~/.profile_override`.
+Live smoke suites from different worktrees sharing the same user `XDG_RUNTIME_DIR` acquire one `flock` lock; a competing suite waits up to one hour and fails closed if it cannot acquire the lock. The runtime directory and `flock` must be available. Offline checks can run concurrently, but do not run heavy builds alongside `make test`.
+
+Smoke tests are disabled by default for manual runs and enabled by the commit hook. For a manual full run, set `SMOKE_TESTS_ENABLED=true`; offline-only runs do not source `~/.profile_override`.
 
 ```bash
 # Local developer: full run with smoke tests
-make test
+SMOKE_TESTS_ENABLED=true make test
 
 # CI / static-only run
 SMOKE_TESTS_ENABLED=false make test
