@@ -49,11 +49,15 @@ rule alone does not prove reproducibility. Treat paths as data, not shell code.
 Review discovery errors, nested repositories, excluded paths, skipped targets
 and registered worktrees outside the roots; disclose gaps.
 
-The current classifier cannot prove the complete contents of any candidate
-reproducible: names, tracked build rules and generated headers are insufficient
-to exclude local additions. It therefore relocates otherwise safe candidates
-and reports zero classified removable bytes; relocation does not free space.
-Do not claim these candidates are deletable or override the classification.
+Names, tracked build rules and generated headers alone are insufficient to
+exclude local additions. The classifier can prove only a narrow case: a
+top-level `.devenv.flake.nix` or `.pre-commit-config.yaml` regular file whose
+exact bytes and mode match the same tracked blob in both HEAD and the Git
+index. It also checks ownership, link count, extended attributes and stable
+file metadata; the plan records the source path, commit and blob. All other
+otherwise safe candidates are relocated, not counted as removable; relocation
+does not free space.
+Do not claim unproved candidates are deletable or override the classification.
 Preserve writable Android SDK additions, AVD data, environment
 files, local overrides, database and service state, non-seed storage,
 credentials, non-regenerable evidence, and anything not positively classified.

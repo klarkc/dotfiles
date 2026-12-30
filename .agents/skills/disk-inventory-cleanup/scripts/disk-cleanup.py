@@ -79,6 +79,63 @@ def fingerprint(path):
     return hashlib.sha256(json.dumps(sorted(fingerprint_entries(path))).encode()).hexdigest()
 
 
+def indexed_copy_evidence(repo, rel):
+    """Prove a config copy matches a blob in both the index and HEAD."""
+    if rel not in (".devenv.flake.nix", ".pre-commit-config.yaml"):
+        return None
+    path = repo / rel
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            before = os.fstat(fd)
+            mode = stat.S_IMODE(before.st_mode)
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or before.st_uid != os.geteuid() or before.st_gid != os.getegid()
+                    or mode not in (0o644, 0o755) or before.st_size > 16 * 1024 * 1024
+                    or os.listxattr(fd)):
+                return None
+            with os.fdopen(os.dup(fd), "rb") as source:
+                data = source.read(16 * 1024 * 1024 + 1)
+            after = os.fstat(fd)
+            if (len(data) != before.st_size or
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                    != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                return None
+        finally:
+            os.close(fd)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        env.update(GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0", GIT_NO_LAZY_FETCH="1",
+                   GIT_NO_REPLACE_OBJECTS="1", GIT_CONFIG_NOSYSTEM="1",
+                   GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C")
+        def git(*args, data_in=None):
+            return subprocess.run(["git", "-C", str(repo), *args], input=data_in,
+                                  capture_output=True, check=True, timeout=120, env=env).stdout
+        oid = git("hash-object", "--no-filters", "--stdin", data_in=data).strip()
+        entries = git("ls-files", "--stage", "-z").split(b"\0")
+        expected_mode = b"100755" if mode == 0o755 else b"100644"
+        matches = []
+        for entry in entries:
+            if not entry:
+                continue
+            fields, name = entry.split(b"\t", 1)
+            index_mode, index_oid, stage = fields.split(b" ")
+            if index_mode == expected_mode and index_oid == oid and stage == b"0":
+                matches.append(name)
+        if not matches or git("cat-file", "blob", oid.decode("ascii")) != data:
+            return None
+        commit = git("rev-parse", "--verify", "HEAD").strip()
+        prefix = expected_mode + b" blob " + oid + b"\t"
+        committed = {entry[len(prefix):] for entry in git("ls-tree", "-r", "-z", commit.decode("ascii")).split(b"\0")
+                     if entry.startswith(prefix)}
+        shared = set(matches) & committed
+        if not shared:
+            return None
+        return {"kind": "exact_committed_blob", "tracked_path": os.fsdecode(min(shared)),
+                "blob": oid.decode("ascii"), "commit": commit.decode("ascii"), "mode": oct(mode)}
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return None
+
+
 def classify(repo, rel, repositories):
     """Classify all pieces of a Git candidate using the executor's rules."""
     path = repo / rel
@@ -95,11 +152,16 @@ def classify(repo, rel, repositories):
         return result
     try:
         size = measure(path)
-        # Names, tracked build rules and generated headers do not prove that
-        # every current byte can be reconstructed or contains no local data.
-        # Until a verifier establishes that, retain the candidate.
-        return [{"path": rel, "operation": "relocate", "bytes": size,
-                 "fingerprint": fingerprint(path)}]
+        before = fingerprint(path)
+        evidence = indexed_copy_evidence(repo, rel)
+        after = fingerprint(path)
+        if before != after:
+            raise ValueError("candidate changed during classification")
+        result = {"path": rel, "operation": "delete_reproducible" if evidence else "relocate",
+                  "bytes": size, "fingerprint": after}
+        if evidence:
+            result["evidence"] = evidence
+        return [result]
     except (OSError, ValueError) as exc:
         return [{"path": rel, "operation": "block", "reason": str(exc)}]
 

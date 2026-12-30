@@ -73,6 +73,89 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(plan.classify(repo, ".devenv/state/runtime.env", [repo])[0]["operation"],
                              "relocate")
 
+    def test_exact_indexed_blob_proves_only_whitelisted_regular_copy(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            source = repo / "tracked-source"
+            source.write_bytes(b"reconstructable fixture\n")
+            subprocess.run(["git", "-C", str(repo), "add", "tracked-source"], check=True)
+            env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fixture"], env=env, check=True)
+            candidate = repo / ".devenv.flake.nix"
+            candidate.write_bytes(source.read_bytes())
+            result = plan.classify(repo, candidate.name, [repo])[0]
+            self.assertEqual(result["operation"], "delete_reproducible")
+            self.assertEqual(result["evidence"]["tracked_path"], "tracked-source")
+            self.assertEqual(result["bytes"], candidate.stat().st_size)
+            candidate.write_bytes(b"local changes\n")
+            self.assertEqual(plan.classify(repo, candidate.name, [repo])[0]["operation"], "relocate")
+            candidate.write_bytes(source.read_bytes())
+            candidate.chmod(0o600)
+            self.assertEqual(plan.classify(repo, candidate.name, [repo])[0]["operation"], "relocate")
+            private = repo / ".env.local"
+            private.write_bytes(source.read_bytes())
+            self.assertEqual(plan.classify(repo, private.name, [repo])[0]["operation"], "relocate")
+            candidate.chmod(0o644)
+            alias = repo / "hardlink"
+            os.link(candidate, alias)
+            self.assertEqual(plan.classify(repo, candidate.name, [repo])[0]["operation"], "relocate")
+            alias.unlink()
+            source.write_bytes(b"changed tracked source\n")
+            subprocess.run(["git", "-C", str(repo), "add", "tracked-source"], check=True)
+            self.assertEqual(plan.classify(repo, candidate.name, [repo])[0]["operation"], "relocate")
+
+    def test_classification_blocks_candidate_changed_during_evidence_check(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            candidate = repo / ".devenv.flake.nix"
+            candidate.write_text("first")
+            def change(*args):
+                candidate.write_text("changed")
+                return {"kind": "fabricated"}
+            with mock.patch.object(plan, "indexed_copy_evidence", side_effect=change):
+                result = plan.classify(repo, candidate.name, [repo])[0]
+            self.assertEqual(result["operation"], "block")
+            self.assertIn("changed during classification", result["reason"])
+
+    def test_approved_indexed_copy_is_deleted_in_synthetic_repository(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / "home"
+            repo = home / "Sources/project"
+            repo.mkdir(parents=True)
+            env = dict(os.environ, HOME=str(home), GIT_CONFIG_NOSYSTEM="1",
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME="Test",
+                       GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_NAME="Test",
+                       GIT_COMMITTER_EMAIL="test@example.invalid")
+            def git(*args):
+                subprocess.run(["git", "-C", str(repo), *args], env=env, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            git("init")
+            (repo / ".gitignore").write_text(".devenv.flake.nix\n")
+            source = repo / "source.nix"
+            source.write_text("synthetic tracked source\n")
+            git("add", ".")
+            git("commit", "-m", "fixture")
+            copy = repo / ".devenv.flake.nix"
+            copy.write_text(source.read_text())
+            planfile = home / "plan.json"
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(plan.Path, "home", return_value=home), \
+                 mock.patch.object(plan.clean, "H", home), \
+                 mock.patch.object(plan.clean, "process_activity", return_value=None), \
+                 mock.patch.object(plan.clean, "recent", return_value=None):
+                payload = plan.make_plan([home / "Sources"], home / "state")
+                self.assertEqual(payload["estimated_removable_logical_bytes"], copy.stat().st_size)
+                self.assertEqual(payload["repositories"][0]["candidates"][0]["evidence"]["tracked_path"],
+                                 "source.nix")
+                raw = json.dumps(payload).encode()
+                planfile.write_bytes(raw)
+                result = plan.apply_plan(planfile, hashlib.sha256(raw).hexdigest(), home / "state")
+                self.assertEqual(result[0]["result"], "cleaned")
+                self.assertFalse(copy.exists())
+                self.assertEqual(source.read_text(), "synthetic tracked source\n")
+
     def test_verify_rejects_hash_and_repository_changes(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "root"
