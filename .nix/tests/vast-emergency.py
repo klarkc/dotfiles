@@ -8,6 +8,7 @@ import os
 import contextlib
 from pathlib import Path
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -297,17 +298,67 @@ class LifecycleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "could not verify"):
                 vast.stop_units([vast.TUNNEL_UNIT])
 
-    def test_rejected_tofu_does_not_create_known_hosts(self):
+    def test_first_host_key_is_automatically_pinned_without_prompt(self):
         with patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.temp.name}), \
              patch.object(vast.subprocess, "run") as run, \
-             patch("builtins.input", return_value="no"):
+             patch("builtins.input", side_effect=AssertionError("unexpected prompt")):
             run.side_effect = [
                 unittest.mock.Mock(stdout="[example.org]:22 ssh-ed25519 AAAA\n"),
                 unittest.mock.Mock(stdout="256 SHA256:test host (ED25519)\n"),
             ]
-            with self.assertRaisesRegex(ValueError, "not approved"):
-                vast.accept_host_key("example.org", 22)
-        self.assertFalse(Path(self.temp.name, vast.KNOWN_HOSTS).exists())
+            known = vast.accept_host_key("example.org", 22)
+        self.assertEqual(Path(known).read_text(), "[example.org]:22 ssh-ed25519 AAAA\n")
+        self.assertEqual(Path(known).stat().st_mode & 0o777, 0o600)
+
+    def test_pinned_key_is_bound_to_label_and_strictly_checked(self):
+        known = Path(self.temp.name, "first-key")
+        known.write_text("[example.org]:22 ssh-ed25519 AAAA\n")
+        vast.store_pinned_host_key(self.state["label"], str(known))
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.temp.name}):
+            with self.assertRaisesRegex(ValueError, "mismatched"):
+                vast.recover_pinned_host_key("opencode-pilot-other")
+            restored = vast.recover_pinned_host_key(self.state["label"])
+        self.assertEqual(Path(restored).read_text(), known.read_text())
+        with patch.object(vast, "stop_units"), patch.object(vast.subprocess, "run") as run:
+            vast.start_tunnel("example.org", 22, "/identity", restored)
+            command = run.call_args_list[0].args[0]
+            self.assertIn("StrictHostKeyChecking=yes", command)
+            self.assertIn("UserKnownHostsFile=" + restored, command)
+
+    def test_accept_change_never_rents_a_new_instance(self):
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "existing_state", return_value=None), \
+             patch.object(vast, "create_once") as create:
+            with self.assertRaisesRegex(ValueError, "refusing to rent"):
+                vast.cmd_up(types.SimpleNamespace(accept_host_key_change=True))
+            create.assert_not_called()
+
+    def test_accept_change_requires_existing_pin_and_replaces_only_when_explicit(self):
+        identity = os.path.join(self.temp.name, "identity")
+        Path(identity).touch()
+        state = dict(self.state, identity=identity)
+        detail = dict(state, gpu_name=vast.GPU_NAME, num_gpus=1, gpu_ram=46068,
+                      image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
+                      onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22)
+        with patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "existing_state", return_value=state), \
+             patch.object(vast, "wait_running", return_value=detail), \
+             patch.object(vast, "recover_pinned_host_key") as recover, \
+             patch.object(vast, "accept_host_key", return_value="/new") as accept, \
+             patch.object(vast, "store_pinned_host_key") as store, \
+             patch.object(vast, "start_tunnel"), \
+             patch.object(vast, "wait_endpoint"), patch.object(vast, "validate_inference"):
+            recover.side_effect = FileNotFoundError
+            with self.assertRaisesRegex(ValueError, "no pinned host key"):
+                vast.cmd_up(types.SimpleNamespace(accept_host_key_change=True))
+            accept.assert_not_called()
+            recover.side_effect = None
+            recover.return_value = "/old"
+            vast.cmd_up(types.SimpleNamespace(accept_host_key_change=False))
+            accept.assert_not_called()
+            vast.cmd_up(types.SimpleNamespace(accept_host_key_change=True))
+            accept.assert_called_once_with("example.org", 22, replacing=True)
+            store.assert_called_once_with(state["label"], "/new")
 
     def test_host_key_wait_retries_unavailable_ssh(self):
         failure = vast.subprocess.CalledProcessError(1, ["ssh-keyscan"])

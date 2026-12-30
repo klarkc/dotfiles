@@ -415,8 +415,8 @@ def wait_host_key(host, port, timeout_s=1200, poll_s=10):
         time.sleep(min(poll_s, remaining))
 
 
-def accept_host_key(host, port):
-    """Ask the operator to trust the first observed SSH host key."""
+def accept_host_key(host, port, replacing=False):
+    """Trust the observed SSH host key and pin it for subsequent use."""
     known = os.path.join(runtime_dir(), KNOWN_HOSTS)
     lines = wait_host_key(host, port)
     if len(lines) != 1:
@@ -432,11 +432,11 @@ def accept_host_key(host, port):
     if len(fingerprint) < 2:
         raise SystemExit("could not derive host key fingerprint")
     digest = fingerprint[1]
-    print("First SSH connection to %s:%s; host key fingerprint: %s"
-          % (host, port, digest), flush=True)
-    print("This fingerprint has not been authenticated independently.")
-    if input("Trust this host key? Type yes to continue: ").strip() != "yes":
-        raise ValueError("SSH host key was not approved; instance remains rented")
+    print("%s SSH host key for %s:%s; fingerprint: %s"
+          % ("Replacement" if replacing else "First", host, port, digest), flush=True)
+    print("%s this key; it has not been authenticated independently."
+          % ("Explicitly accepting" if replacing else "Automatically trusting on first use"),
+          flush=True)
     with open(known, "w") as f:
         f.write(line + "\n")
     os.chmod(known, 0o600)
@@ -716,6 +716,9 @@ def compatible(detail, state):
 def cmd_up(_args):
     key = require_key()
     state = existing_state(key)
+    accept_change = getattr(_args, "accept_host_key_change", False)
+    if state is None and accept_change:
+        raise ValueError("no recorded instance; refusing to rent when accepting a host key change")
     if state is None:
         identity = os.path.expanduser("~/.ssh/id_ed25519")
         raw = api(key, "POST", "/bundles/", search_query())
@@ -745,8 +748,14 @@ def cmd_up(_args):
     try:
         known = recover_pinned_host_key(state["label"])
     except FileNotFoundError:
+        if accept_change:
+            raise ValueError("no pinned host key exists to replace") from None
         known = accept_host_key(host, port)
         store_pinned_host_key(state["label"], known)
+    else:
+        if accept_change:
+            known = accept_host_key(host, port, replacing=True)
+            store_pinned_host_key(state["label"], known)
     start_tunnel(host, port, identity, known)
     wait_endpoint()
     validate_inference()
@@ -806,8 +815,11 @@ def main(argv=None):
             ("check", "cheapest L40S offer and launch body; spends nothing"),
             ("up", "resume or rent the pilot and test inference"),
             ("down", "delete the recorded pilot and confirm absence")):
-        sub.add_parser(name, help=help_text).add_argument(
-            "--qwen4", action="store_true", help="use the isolated Qwen4 pilot")
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument("--qwen4", action="store_true", help="use the isolated Qwen4 pilot")
+        if name == "up":
+            command.add_argument("--accept-host-key-change", action="store_true",
+                                 help="explicitly replace the existing pinned SSH host key")
     args = parser.parse_args(argv)
     if args.qwen4:
         use_qwen4()
