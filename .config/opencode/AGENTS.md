@@ -77,3 +77,14 @@ tool's native memory what only matters there: a project's context and
 conventions, task and session state, tool-specific procedures and short-lived
 operational notes. Test: if another tool, in another project, would benefit
 from knowing it tomorrow, it belongs in OptMem. Never store secrets in either.
+
+When a user approves a reusable procedure, establishes a cross-project
+preference or constraint, or a completed validation proves a reusable
+lesson, evaluate whether another agent in another project would need it.
+If so, search OptMem and store the new fact with its scope.
+
+Do not promote questions, tentative proposals, rejected options, or
+project-only state to global memory. When the user explicitly asks to
+remember something, record it in the appropriate memory and report the
+confirmed outcome; search alone is not a successful store. If a write
+fails, say it was not saved.
