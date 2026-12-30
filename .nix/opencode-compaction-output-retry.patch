@@ -1,0 +1,97 @@
+--- a/packages/core/src/session/compaction.ts
++++ b/packages/core/src/session/compaction.ts
+@@ -551,7 +551,30 @@
+             context.model.limit,
+             size && { ...size, estimated: size.estimated + Token.estimate(prompt) },
+           )
+-          const reply = yield* stream(context, prompted, prepared, background)
++          const first = yield* Effect.result(stream(context, prompted, prepared, background))
++          // A truncated summary is unusable. Retry once with the same history and a stricter size instruction;
++          // never feed the incomplete text back into the request or save it as a checkpoint.
++          const reply = Result.isSuccess(first)
++            ? first.success
++            : first.failure instanceof AIError ||
++                first.failure.error.type !== "compaction.failed" ||
++                first.failure.error.message !== "Compaction summary reached the output token limit"
++              ? yield* Effect.fail(first.failure)
++              : yield* stream(
++                  context,
++                  fitOutput(
++                    {
++                      ...prompted,
++                      messages: [
++                        ...prompted.messages,
++                        Message.user("The previous summary exceeded the output limit. Write a much shorter summary: prioritize active work, blockers, next steps, and essential identifiers. Omit recoverable detail. Complete every section within the available output."),
++                      ],
++                    },
++                    context.model.limit,
++                  ),
++                  prepared,
++                  background,
++                )
+           if (filled(reply.text)) return reply
+ 
+           const nudged = fitOutput(
+--- a/packages/core/test/session-compaction.test.ts
++++ b/packages/core/test/session-compaction.test.ts
+@@ -48,6 +48,7 @@
+ import { languageModel } from "../../ai/test/lib/model"
+ 
+ let requests: TextRequest[] = []
++let truncatedResponses = 0
+ /** Runs before a request's response streams; tests hold it back to keep a background summary in flight. */
+ let beforeResponse: Effect.Effect<void> = Effect.void
+ let reject: ((request: TextRequest) => boolean) | undefined
+@@ -76,13 +77,15 @@
+         }),
+       )
+     }
++    const truncated = truncatedResponses > 0
++    if (truncated) truncatedResponses--
+     return Stream.fromEffect(beforeResponse).pipe(
+       Stream.drain,
+       Stream.concat(
+         Stream.make(
+-          StreamEvent.textDelta({ id: "summary", text: "## Objective\n- manual summary" }),
++          StreamEvent.textDelta({ id: "summary", text: truncated ? "## Objective\n- INCOMPLETE" : "## Objective\n- manual summary" }),
+           StreamEvent.finish({
+-            reason: "stop",
++            reason: truncated ? "length" : "stop",
+             usage: {
+               inputTokens: 15,
+               outputTokens: 6,
+@@ -661,6 +664,34 @@
+     const stored = (yield* store.context(id))[0]
+     return stored?.type === "compaction" && stored.status === "completed" ? stored.metadata?.recent : ""
+   })
++
++for (const failures of [1, 2]) {
++  it.effect(`truncated summary retries once without saving partial text (${failures} truncations)`, () =>
++    Effect.gen(function* () {
++      requests = []
++      truncatedResponses = failures
++      const session = yield* insertSession(Session.ID.create())
++      const messages = [textUser("Important work to preserve")]
++      yield* storeMessages(session.id, messages)
++      const outcome = yield* compactManually(session, messages)
++      expect(outcome.status).toBe(failures === 1 ? "completed" : "failed")
++      expect(requests).toHaveLength(2)
++      expect(JSON.stringify(requests[1].messages)).toContain("Write a much shorter summary")
++      expect(JSON.stringify(requests[1].messages)).not.toContain("INCOMPLETE")
++      const store = yield* SessionStore.Service
++      const stored = yield* store.messages({ sessionID: session.id, order: "asc" })
++      expect(JSON.stringify(stored)).not.toContain("INCOMPLETE")
++      const checkpoint = stored.find((message) => message.type === "compaction")
++      expect(checkpoint).toMatchObject({
++        type: "compaction",
++        status: failures === 1 ? "completed" : "failed",
++        tokens: { input: 20, output: 8, reasoning: 4, cache: { read: 6, write: 4 } },
++      })
++      if (failures === 1) expect(checkpoint).toMatchObject({ summary: "## Objective\n- manual summary" })
++      truncatedResponses = 0
++    }),
++  )
++}
+ 
+ it.effect("manual compaction summarizes short context instead of no-op", () =>
+   Effect.gen(function* () {

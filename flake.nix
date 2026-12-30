@@ -242,6 +242,9 @@
                   # reasoning lowering on OpenCode upgrades, then rerun the
                   # session-compaction and configuration normalization tests.
                   ./.nix/opencode-compaction-disable-reasoning.patch
+                  # Bump note: recheck the bounded output-length retry and its
+                  # accounting tests against upstream compaction on upgrades.
+                  ./.nix/opencode-compaction-output-retry.patch
                   # Bump note: upstream PR #69553 commit 51616d5c only (lets
                   # `opencode acp` reuse the background service instead of a
                   # private server per client); drop once #69553 is merged.
