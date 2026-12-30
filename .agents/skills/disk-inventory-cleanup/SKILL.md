@@ -5,6 +5,12 @@ description: Inventory Linux disk usage, diagnose full filesystems and oversized
 
 # Disk inventory and authorized cleanup
 
+**Repository cleanup is disabled.** A new candidate can appear between the
+last revalidation and `git clean -fdx` and be deleted without approval. The
+executor blocks before relocating or deleting repository data. Do not bypass
+this safeguard with an older executor, manual Git commands or ad-hoc scripts.
+Recovery-tree deletion also remains disabled.
+
 ## Inventory and plan
 
 Use the designated Linux terminal or remote connector on the intended machine;
@@ -59,8 +65,8 @@ prove a flat top-level `coverage` directory containing only `lcov.info`,
 `coverage-final.json`, `clover.xml` or `cobertura-coverage.xml`, provided every
 file meets the same proof and the directory passes its own checks. An extra
 entry, subdirectory or unproved file preserves the entire directory. All other
-otherwise safe candidates are relocated, not counted as removable; relocation
-does not free space.
+otherwise safe candidates are classified for preservation. Classification is
+not authorization or proof that application is currently available.
 Do not claim unproved candidates are deletable or override the classification.
 Preserve writable Android SDK additions, AVD data, environment
 files, local overrides, database and service state, non-seed storage,
@@ -81,6 +87,9 @@ repositories, recovery decisions and any collectors. Include the private plan
 path and SHA-256. **Stop and obtain separate explicit approval of that exact
 plan before applying it.** A general cleanup request, prior approval or an
 inventory is not approval of a new plan.
+`estimated_removable_logical_bytes` is zero while repository cleanup is
+disabled; `potential_reproducible_logical_bytes` is an informational
+classification, not currently actionable savings.
 
 To include collectors, add `--gc-project <discovered-devenv-project>` to the
 dry-run. This explicitly proposes both `devenv gc` and `nix-collect-garbage -d`,
@@ -109,18 +118,18 @@ repository. Process visibility can be incomplete; skip uncertain targets.
 
 Preserve staged and tracked work and all existing stash recovery refs. Never
 stash, reset, remove branches, remove or prune worktrees, or rewrite history.
-The executor journals and relocates approved unique candidates into a private
-same-filesystem recovery tree without overwriting, then executes exactly
-`git clean -fdx` for each eligible repository. Never use `-ff`, shell-expand
-candidate names, or substitute a manual selective clean. Check results and
-the private fsync'd journal; reconcile partial outcomes before any retry.
-The executor skips a repository with an existing cleanup evidence note rather
-than risk losing it.
+Currently, apply reports repositories with candidates as blocked and performs
+neither relocation nor `git clean`. It keeps a private fsync'd journal; check
+the results and reconcile partial outcomes before any retry. A planned
+collector is skipped when repository cleanup is blocked. The executor also
+skips a repository with an existing cleanup evidence note rather than risk
+losing it.
 
-Each touched repository receives an exclusively created evidence note listing
-deleted reproducible entries, relocated entries, recovery location and report.
-It states that recovery is eligible for deletion after the stated date only
-in an approved plan. Keep reports and stash recovery refs indefinitely.
+If repository mutation is safely re-enabled in the future, each touched
+repository must receive an exclusively created evidence note listing deleted
+and relocated entries, recovery location and report. It must state that
+recovery is eligible for deletion after the stated date only in an approved
+plan. Keep reports and stash recovery refs indefinitely.
 Fifteen days is a minimum retention threshold, not automatic authorization.
 Trees expiring after planning are not approved by that plan; unverifiable
 exclusive access blocks deletion regardless of age or approval.

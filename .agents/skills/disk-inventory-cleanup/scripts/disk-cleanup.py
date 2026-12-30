@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clean
 import inventory
 
+CLEAN_BLOCK_REASON = "repository cleanup disabled: new candidates can appear after revalidation"
+
 
 def measure(path):
     """Count logical file bytes without following links or crossing mounts."""
@@ -326,7 +328,9 @@ def make_plan(roots, state, gc_project=None):
             "manifest_sha256": hashlib.sha256(json.dumps(manifest, sort_keys=True,
                                            ensure_ascii=True).encode()).hexdigest(),
             "repositories": rows, "recovery": recovery, "collectors": collectors,
-            "estimated_removable_logical_bytes": sum(
+            "repository_cleanup_available": False, "repository_cleanup_block_reason": CLEAN_BLOCK_REASON,
+            "estimated_removable_logical_bytes": 0,
+            "potential_reproducible_logical_bytes": sum(
                 c["bytes"] for row in rows if not row["skip_reason"] for c in row["candidates"]
                 if c["operation"] == "delete_reproducible")}
 
@@ -599,60 +603,17 @@ def apply_recovery(approved, state, run, journal):
 
 
 def apply_repositories(approved, plan_path, expected_sha256, state, run, journal, results):
+    """Block repository mutation until late candidates can be excluded atomically."""
     for row in approved["repositories"]:
         if row["skip_reason"] is not None:
             results.append({"repo": row["repo"], "result": "skipped", "reason": row["skip_reason"]})
             continue
-        if any(c["operation"] not in ("delete_reproducible", "relocate") for c in row["candidates"]):
-            results.append({"repo": row["repo"], "result": "blocked",
-                            "reason": "blocked candidate"})
-            continue
         if not row["git_candidates"]:
             results.append({"repo": row["repo"], "result": "unchanged"})
             continue
-        repo = Path(row["repo"])
-        if existing_notes(repo, socket.gethostname()):
-            results.append({"repo": row["repo"], "result": "blocked",
-                            "reason": "existing cleanup note requires safe preservation"})
-            continue
-        relocated = []
-        journal.record({"event": "repo_begin", "repo": str(repo)})
-        for candidate in row["candidates"]:
-            if candidate["operation"] != "relocate":
-                continue
-            rel = Path(candidate["path"])
-            if rel.is_absolute() or ".." in rel.parts or not rel.parts:
-                raise ValueError("unsafe approved candidate path")
-            dest = run / "recovery" / "repos" / repo.relative_to(Path.home().resolve()) / rel.parent
-            dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-            relocate_verified(repo, candidate["path"], dest, candidate["fingerprint"], journal,
-                              lambda: verify_plan(plan_path, expected_sha256, state,
-                                                  target=str(repo), relocated=relocated))
-            relocated.append(candidate["path"])
-            verify_plan(plan_path, expected_sha256, state, target=str(repo), relocated=relocated)
-        verify_plan(plan_path, expected_sha256, state, target=str(repo), relocated=relocated)
-        journal.record({"event": "clean_intent", "repo": str(repo)})
-        verify_plan(plan_path, expected_sha256, state, target=str(repo), relocated=relocated)
-        result = clean.git(repo, "clean", "-fdx", t=3600)
-        if result.returncode:
-            raise RuntimeError("git clean failed for " + str(repo))
-        remaining, nested = clean.dry(repo)
-        after = clean.git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=no", t=1800)
-        head = clean.git(repo, "rev-parse", "--verify", "-q", "HEAD", t=30)
-        after_diffs = []
-        for extra in ([], ["--cached"]):
-            diff = clean.git(repo, "diff", "--no-ext-diff", "--binary", *extra, t=1800)
-            if diff.returncode:
-                raise RuntimeError("post-clean diff failed for " + str(repo))
-            after_diffs.append(hashlib.sha256(diff.stdout.encode()).hexdigest())
-        if (remaining or after.returncode or after.stdout != row["tracked_status"]
-                or head.returncode not in (0, 1) or after_diffs != row["tracked_diff_sha256"]
-                or (head.stdout.strip() if head.returncode == 0 else None) != row["head"]):
-            raise RuntimeError("post-clean verification failed for " + str(repo))
-        write_new_note(repo, row, relocated, run, journal)
-        results.append({"repo": row["repo"], "result": "cleaned", "nested": nested,
-                        "clean_output": result.stdout, "journal": str(journal.path)})
-        journal.record({"event": "repo_finished", "repo": str(repo), "result": "cleaned"})
+        reason = CLEAN_BLOCK_REASON
+        journal.record({"event": "clean_blocked", "repo": row["repo"], "reason": reason})
+        results.append({"repo": row["repo"], "result": "blocked", "reason": reason})
     return results
 
 

@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 from types import SimpleNamespace
 from unittest import mock
 import subprocess
@@ -153,7 +152,7 @@ class PlanTest(unittest.TestCase):
             report.symlink_to(source)
             self.assertEqual(plan.classify(repo, "coverage", [repo])[0]["operation"], "relocate")
 
-    def test_approved_indexed_copy_is_deleted_in_synthetic_repository(self):
+    def test_approved_indexed_copy_is_preserved_while_clean_is_blocked(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp) / "home"
             repo = home / "Sources/project"
@@ -189,7 +188,9 @@ class PlanTest(unittest.TestCase):
                     planfile.write_bytes(raw)
                     return payload, hashlib.sha256(raw).hexdigest()
                 payload, sha = write_plan()
-                self.assertEqual(payload["estimated_removable_logical_bytes"],
+                self.assertFalse(payload["repository_cleanup_available"])
+                self.assertEqual(payload["estimated_removable_logical_bytes"], 0)
+                self.assertEqual(payload["potential_reproducible_logical_bytes"],
                                  copy.stat().st_size + report.stat().st_size)
                 candidates = {row["path"]: row for row in payload["repositories"][0]["candidates"]}
                 self.assertEqual(candidates[copy.name]["evidence"]["tracked_path"], "source.nix")
@@ -203,10 +204,61 @@ class PlanTest(unittest.TestCase):
                 extra.unlink()
                 _, sha = write_plan()
                 result = plan.apply_plan(planfile, sha, home / "state")
-                self.assertEqual(result[0]["result"], "cleaned")
-                self.assertFalse(copy.exists())
-                self.assertFalse(coverage.exists())
+                self.assertEqual(result[0]["result"], "blocked")
+                self.assertTrue(copy.exists())
+                self.assertTrue(coverage.exists())
                 self.assertEqual(source.read_text(), "synthetic tracked source\n")
+
+    def test_candidate_created_after_final_revalidation_is_never_deleted(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp) / "home"
+            repo = home / "Sources/project"
+            repo.mkdir(parents=True)
+            env = dict(os.environ, HOME=str(home), GIT_CONFIG_NOSYSTEM="1",
+                       GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME="Test",
+                       GIT_AUTHOR_EMAIL="test@example.invalid", GIT_COMMITTER_NAME="Test",
+                       GIT_COMMITTER_EMAIL="test@example.invalid")
+            def git(*args):
+                subprocess.run(["git", "-C", str(repo), *args], env=env, check=True,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            git("init")
+            (repo / ".gitignore").write_text(".devenv.flake.nix\n")
+            (repo / "source.nix").write_text("reproducible fixture\n")
+            git("add", ".")
+            git("commit", "-m", "fixture")
+            (repo / ".devenv.flake.nix").write_text("reproducible fixture\n")
+            late = repo / "late-unique-data"
+            planfile = home / "plan.json"
+            armed = False
+            original_record = plan.Journal.record
+            original_verify = plan.verify_plan
+            def record(journal, event):
+                nonlocal armed
+                original_record(journal, event)
+                if event["event"] == "clean_intent":
+                    armed = True
+                if event["event"] == "clean_blocked":
+                    late.write_text("must survive")
+            def verify(*args, **kwargs):
+                result = original_verify(*args, **kwargs)
+                if armed and kwargs.get("target") == str(repo):
+                    late.write_text("must survive")
+                return result
+            with mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(plan.Path, "home", return_value=home), \
+                 mock.patch.object(plan.clean, "H", home), \
+                 mock.patch.object(plan.clean, "process_activity", return_value=None), \
+                 mock.patch.object(plan.clean, "recent", return_value=None):
+                payload = plan.make_plan([home / "Sources"], home / "state")
+                raw = json.dumps(payload).encode()
+                planfile.write_bytes(raw)
+                with mock.patch.object(plan.Journal, "record", record), \
+                     mock.patch.object(plan, "verify_plan", verify):
+                    results = plan.apply_plan(planfile, hashlib.sha256(raw).hexdigest(), home / "state")
+                self.assertTrue(late.exists(), "candidate created after verification was deleted")
+                self.assertEqual(late.read_text(), "must survive")
+                self.assertEqual(results[0]["result"], "blocked")
+                self.assertTrue((repo / ".devenv.flake.nix").exists())
 
     def test_verify_rejects_hash_and_repository_changes(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -542,8 +594,8 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(planned_gc["collectors"], [{
                     "project": str(repo),
                     "commands": [["devenv", "gc"], ["nix-collect-garbage", "-d"]]}])
-                def write_plan():
-                    payload = plan.make_plan([home / "Sources"], home / "state")
+                def write_plan(gc_project=None):
+                    payload = plan.make_plan([home / "Sources"], home / "state", gc_project)
                     raw = json.dumps(payload).encode()
                     planfile.write_bytes(raw)
                     return hashlib.sha256(raw).hexdigest()
@@ -558,44 +610,26 @@ class PlanTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed or became active"):
                     plan.apply_plan(planfile, sha, home / "state")
                 self.assertTrue(data.exists())
-                sha = write_plan()
-                note = repo / ("." + plan.socket.gethostname() + "-cleanup.md")
-                original_record = plan.Journal.record
-                def record_with_concurrent_note(journal, event):
-                    original_record(journal, event)
-                    if event["event"] == "clean_intent":
-                        note.write_text("concurrent evidence")
-                with mock.patch.object(plan.Journal, "record", record_with_concurrent_note):
-                    with self.assertRaisesRegex(RuntimeError, "changed or became active"):
-                        plan.apply_plan(planfile, sha, home / "state")
-                self.assertEqual(note.read_text(), "concurrent evidence")
-                reports = sorted((home / "state").glob("cleanup-*/report.jsonl"),
-                                 key=lambda p: p.stat().st_mtime_ns)
-                partial = [json.loads(line) for line in reports[-1].read_text().splitlines()]
-                saved = next(item for item in partial if item["event"] == "relocated")
-                self.assertEqual((Path(saved["backup"]) / "data").read_text(), "different")
-                shutil.copytree(saved["backup"], repo / "node_modules")
-                note.unlink()
-                sha = write_plan()
-                result = plan.apply_plan(planfile, sha, home / "state")
-                self.assertEqual(result[0]["result"], "cleaned")
-                self.assertFalse(data.exists())
-                events = [json.loads(line) for line in Path(result[0]["journal"]).read_text().splitlines()]
-                saved = next(item for item in events if item["event"] == "relocated")
-                self.assertEqual((Path(saved["backup"]) / "data").read_text(), "different")
+                unique = repo / ".env.local"
+                unique.write_text("unique")
+                sha = write_plan(repo)
+                with mock.patch.object(plan, "relocate_verified") as relocate, \
+                     mock.patch.object(plan, "apply_collectors") as collectors, \
+                     mock.patch.object(plan.clean, "git", wraps=plan.clean.git) as calls:
+                    result = plan.apply_plan(planfile, sha, home / "state")
+                self.assertEqual(result[0]["result"], "blocked")
+                relocate.assert_not_called()
+                collectors.assert_not_called()
+                self.assertFalse(any(call.args[1:3] == ("clean", "-fdx") for call in calls.call_args_list))
+                self.assertEqual(data.read_text(), "different")
+                self.assertEqual(unique.read_text(), "unique")
                 self.assertEqual((repo / "tracked").read_text(), "staged work")
                 self.assertIn("M  tracked", git("status", "--porcelain"))
                 self.assertIn("preserve-feature", git("branch", "--list"))
                 self.assertIn(str(linked_worktree), git("worktree", "list"))
                 self.assertTrue((linked_worktree / "tracked").is_file())
-                original_note = note.read_text()
-                self.assertIn("eligible for deletion after", original_note)
-                self.assertIn("in an approved plan", original_note)
-                self.assertIn(result[0]["journal"], original_note)
-
-                (repo / "node_modules").mkdir()
-                data.write_text("generated")
-                (repo / ".env.local").write_text("unique")
+                note = repo / ("." + plan.socket.gethostname() + "-cleanup.md")
+                note.write_text("existing evidence")
                 sha = write_plan()
                 planned = json.loads(planfile.read_text())["repositories"][0]
                 self.assertIn(note.name, planned["existing_notes"])
@@ -604,39 +638,8 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(note_candidate["operation"], "block")
                 blocked = plan.apply_plan(planfile, sha, home / "state")
                 self.assertEqual(blocked[0]["result"], "skipped")
-                self.assertEqual(note.read_text(), original_note)
+                self.assertEqual(note.read_text(), "existing evidence")
                 self.assertTrue(data.exists())
-                note.unlink()
-                sha = write_plan()
-                original_relocate = plan.relocate_verified
-                def relocate_then_change(*args):
-                    original_relocate(*args)
-                    (repo / "unexpected").write_text("new candidate")
-                with mock.patch.object(plan, "relocate_verified", side_effect=relocate_then_change):
-                    with self.assertRaisesRegex(RuntimeError, "changed or became active"):
-                        plan.apply_plan(planfile, sha, home / "state")
-                self.assertTrue(data.exists())
-                reports = sorted((home / "state").glob("cleanup-*/report.jsonl"),
-                                 key=lambda p: p.stat().st_mtime_ns)
-                partial = [json.loads(line) for line in reports[-1].read_text().splitlines()]
-                saved = next(item for item in partial if item["event"] == "relocated")
-                self.assertEqual(Path(saved["backup"]).read_text(), "unique")
-                self.assertFalse(any(item["event"] == "clean_intent" for item in partial))
-                self.assertEqual(partial[-1]["event"], "failure")
-                (repo / "unexpected").unlink()
-                (repo / ".env.local").write_text(Path(saved["backup"]).read_text())
-                sha = write_plan()
-                result = plan.apply_plan(planfile, sha, home / "state")
-                self.assertEqual(result[0]["result"], "cleaned")
-                self.assertFalse(data.exists())
-                self.assertFalse((repo / ".env.local").exists())
-                journal = Path(result[0]["journal"])
-                events = [json.loads(line) for line in journal.read_text().splitlines()]
-                relocated = next(row for row in events if row["event"] == "relocated")
-                self.assertEqual(Path(relocated["backup"]).read_text(), "unique")
-                self.assertIn(".env.local", note.read_text())
-                self.assertIn(str(journal), note.read_text())
-                self.assertEqual(git("status", "--porcelain", "--untracked-files=no").strip(), "M  tracked")
 
 
 if __name__ == "__main__":
