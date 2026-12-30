@@ -30,6 +30,14 @@ MAX_ENTRY_BYTES=280
 RISK=re.compile(r"(?i)(password|private.key|access.token|bearer|authorization|secret|api.key|sk-[A-Za-z0-9]{10,})")
 AGENT_RISK=re.compile(r"(?i)\b(?:token|password|secret|bearer|authorization|private.key|api.key)\b")
 
+
+class SensitiveContentError(ValueError):
+    """Entry matches a content risk filter; callers must never echo it."""
+
+
+class InvalidInputError(ValueError):
+    """Entry violates structural, type, length or provenance constraints."""
+
 def checksum(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -283,20 +291,22 @@ def verify_bindings(memory: Path, con: sqlite3.Connection) -> int:
 def safe_input(source_key: str, entry: str, source_context: dict):
     if isinstance(source_context,dict) and source_context.get("source")=="agent-explicit-store":
         if set(source_context)!={"source","harness","memory_key","normalized_sha256"}:
-            raise ValueError("Unexpected agent provenance fields")
+            raise InvalidInputError("Unexpected agent provenance fields")
         key=source_context["memory_key"]
         if not isinstance(key,str) or not re.fullmatch(r"[a-z0-9][a-z0-9._/-]{2,89}",key):
-            raise ValueError("Invalid stable agent memory key")
+            raise InvalidInputError("Invalid stable agent memory key")
         if source_key!="agent-memory:"+key:
-            raise ValueError("Agent source key differs from stable logical identity")
+            raise InvalidInputError("Agent source key differs from stable logical identity")
         if source_context["harness"] not in ("opencode","zeroclaw"):
-            raise ValueError("Unrecognized authorized agent")
+            raise InvalidInputError("Unrecognized authorized agent")
         if source_context["normalized_sha256"]!=checksum(
                 normalized_memory_text(entry).encode()):
-            raise ValueError("Agent normalized content digest mismatch")
+            raise InvalidInputError("Agent normalized content digest mismatch")
         if (not isinstance(entry,str) or "\n" in entry or "\r" in entry
-                or RISK.search(entry) or AGENT_RISK.search(entry) or not 12<=len(entry.encode())<=MAX_ENTRY_BYTES):
-            raise ValueError("Invalid or sensitive agent memory")
+                or not 12<=len(entry.encode())<=MAX_ENTRY_BYTES):
+            raise InvalidInputError("Invalid agent memory input")
+        if RISK.search(entry) or AGENT_RISK.search(entry):
+            raise SensitiveContentError("Sensitive agent memory content")
         return
     if not re.fullmatch(r"bash-observation:[a-z0-9_-]+(?: [a-z0-9_-]+)?",source_key):
         raise ValueError("Unsupported source key")

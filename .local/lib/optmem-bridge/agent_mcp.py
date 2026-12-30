@@ -210,6 +210,7 @@ class StageAgentMCP:
                     "result":{"tools":[*readonly_mcp.SCHEMAS,SEARCH_SCHEMA,LOOKUP_SCHEMA,STORE_SCHEMA,NAP_SCHEMA]}}
         if method=="tools/call":
             params=request.get("params")
+            name=None
             try:
                 # MCP clients may attach protocol-owned _meta to tools/call.
                 # It is never forwarded to the writer or treated as authority.
@@ -258,10 +259,33 @@ class StageAgentMCP:
                         raise ValueError("optmem_nap takes no arguments, or block and one line")
                 else:
                     content=self.reader.read(name,args)
-            except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired,TypeError):
+            except agent_store.Conflict:
                 return {"jsonrpc":"2.0","id":ident,"result":{
-                    "content":[{"type":"text","text":"OptMem operation refused by stage safety gate"}],
+                    "content":[{"type":"text","text":(
+                        "OptMem refused: memory key conflict; the existing "+
+                        "memory with different content is unchanged")}],
                     "isError":True}}
+            except w.SensitiveContentError:
+                return {"jsonrpc":"2.0","id":ident,"result":{
+                    "content":[{"type":"text","text":(
+                        "OptMem refused: sensitive content is not allowed in "+
+                        "memory; rephrase without secrets")}],
+                    "isError":True}}
+            except w.InvalidInputError:
+                return {"jsonrpc":"2.0","id":ident,"result":{
+                    "content":[{"type":"text","text":(
+                        "OptMem refused: invalid input; one single line of "+
+                        "12-280 bytes with a valid stable key is required")}],
+                    "isError":True}}
+            except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired,TypeError):
+                # Operational failure. For a store call the upstream write may
+                # or may not have happened, so say "unconfirmed" instead of
+                # claiming a result. Internal exception data is never echoed.
+                text=("OptMem store write unconfirmed: operational failure; "+
+                      "the memory was not confirmed saved") if name=="optmem_store" else \
+                     "OptMem operation refused by stage safety gate"
+                return {"jsonrpc":"2.0","id":ident,"result":{
+                    "content":[{"type":"text","text":text}],"isError":True}}
             return {"jsonrpc":"2.0","id":ident,"result":{
                 "content":[{"type":"text","text":content}],"isError":False}}
         return {"jsonrpc":"2.0","id":ident,

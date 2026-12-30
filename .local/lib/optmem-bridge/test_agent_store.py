@@ -232,6 +232,28 @@ class AgentStoreTests(unittest.TestCase):
                             "request-00000001")
         self.assertEqual(self.count(),0)
 
+    def test_safe_input_agent_categories_are_typed(self):
+        entry="Synthetic credential rotation procedure"
+        ctx={"source":"agent-explicit-store","harness":"opencode",
+             "memory_key":"synthetic.categorised",
+             "normalized_sha256":a.normalized_digest(entry)}
+        # Valid input passes through unchanged.
+        w.safe_input("agent-memory:synthetic.categorised",entry,ctx)
+        # Sensitive content is a typed refusal that never includes the entry.
+        sensitive="Synthetic password value 7d1f9a2c"
+        with self.assertRaises(w.SensitiveContentError) as raised:
+            w.safe_input("agent-memory:synthetic.categorised",sensitive,
+                         {**ctx,"normalized_sha256":a.normalized_digest(sensitive)})
+        self.assertNotIn("7d1f9a2c",str(raised.exception))
+        # Structural violations are typed invalid input, still ValueError.
+        with self.assertRaises(w.InvalidInputError):
+            w.safe_input("agent-memory:synthetic.categorised","short",
+                         {**ctx,"normalized_sha256":a.normalized_digest("short")})
+        multiline="Synthetic two\nlines entry"
+        with self.assertRaises(w.InvalidInputError):
+            w.safe_input("agent-memory:synthetic.categorised",multiline,
+                         {**ctx,"normalized_sha256":a.normalized_digest(multiline)})
+
     def test_manual_out_of_band_log_change_fails_closed(self):
         self.store()
         with (self.memory/"LOG.txt").open("r+b") as f:

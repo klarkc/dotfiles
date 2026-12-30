@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+from unittest import mock
 import uuid
 
 import agent_mcp as m
@@ -109,6 +110,46 @@ class AgentMCPTests(unittest.TestCase):
         bad=self.store(a,text="Always modify the main home tree directly")
         self.assertTrue(bad["result"]["isError"])
         self.assertEqual(w.log_count(self.memory),1)
+
+    def test_store_refusal_categories_are_distinct_and_never_echo(self):
+        a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
+        marker="9f4c2e7ab3"
+        sensitive=self.store(a,"synthetic.credential",
+                             "Use password synthetic-marker-"+marker+" for access")
+        self.assertTrue(sensitive["result"]["isError"])
+        text=sensitive["result"]["content"][0]["text"]
+        self.assertIn("sensitive",text)
+        self.assertNotIn(marker,text)
+        self.assertNotIn("password",text)
+        invalid=self.store(a,"synthetic.invalid","Synthetic two\nlines entry")
+        self.assertTrue(invalid["result"]["isError"])
+        text=invalid["result"]["content"][0]["text"]
+        self.assertIn("invalid input",text)
+        self.assertNotIn("lines entry",text)
+        short=self.store(a,"synthetic.short","tiny")
+        self.assertTrue(short["result"]["isError"])
+        self.assertIn("invalid input",short["result"]["content"][0]["text"])
+        # Conflict keeps the existing memory untouched and says so.
+        self.store(a,"synthetic.conflict","First synthetic conflict fact")
+        conflict=self.store(a,"synthetic.conflict","Second synthetic conflict fact")
+        self.assertTrue(conflict["result"]["isError"])
+        self.assertIn("conflict",conflict["result"]["content"][0]["text"])
+        self.assertEqual(w.log_count(self.memory),1)
+        found=a.dispatch(rpc("optmem_lookup_key",{"memory_key":"synthetic.conflict"}))
+        self.assertIn("First synthetic conflict fact",
+                      found["result"]["content"][0]["text"])
+        self.assertEqual(w.log_count(self.memory),1)
+
+    def test_store_operational_failure_reports_unconfirmed_write(self):
+        a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
+        with mock.patch.object(m.agent_store,"request_store",
+                               side_effect=OSError("synthetic disk failure")):
+            out=self.store(a,"synthetic.unconfirmed","Synthetic unconfirmed write fact")
+        self.assertTrue(out["result"]["isError"])
+        text=out["result"]["content"][0]["text"]
+        self.assertIn("unconfirmed",text)
+        self.assertNotIn("synthetic disk failure",text)
+        self.assertEqual(w.log_count(self.memory),0)
 
     def test_alias_and_normalized_text(self):
         a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
