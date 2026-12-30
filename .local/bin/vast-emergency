@@ -55,6 +55,7 @@ KNOWN_HOSTS = "vast-pilot-known-hosts"  # inside $XDG_RUNTIME_DIR
 FINGERPRINT_FILE = "vast-pilot-hostkey"
 MODEL_REF = "vast-emergency/qwen"
 QWEN4 = False
+QWEN4_CONTEXT = 65536
 QWEN4_MAX_FIRST_HOUR = 1.0
 QWEN4_MIN_CUDA = 13.2  # image manifest NVIDIA_REQUIRE_CUDA; review with image bumps
 # Bump note: verify the Qwen4 vLLM recipe, NVFP4 QSA support on SM120, image
@@ -95,6 +96,14 @@ def use_qwen4():
     KNOWN_HOSTS = "vast-qwen4-known-hosts"
     FINGERPRINT_FILE = "vast-qwen4-hostkey"
     MODEL_REF = "vast-emergency/qwen4"
+
+
+def use_qwen4_long_context():
+    global QWEN4_CONTEXT, ONSTART, MODEL_REF
+    QWEN4_CONTEXT = 262144
+    ONSTART = QWEN4_ONSTART.replace("--max-model-len 65536",
+                                   "--max-model-len 262144")
+    MODEL_REF = "vast-emergency/qwen4-256k"
 
 
 def cost_estimate(elapsed_hours, first_hour, hourly):
@@ -181,7 +190,8 @@ def select_qwen4(offers):
                or not math.isfinite(n) for n in numbers):
             continue
         tier = 0 if gpu == "RTX PRO 5000" and 48000 <= vram <= 52000 else (
-            1 if gpu == "RTX 5090" and 31000 <= vram <= 35000 else None)
+            1 if QWEN4_CONTEXT == 65536 and gpu == "RTX 5090"
+            and 31000 <= vram <= 35000 else None)
         first, hourly = first_hour_estimate(offer), price_of(offer)
         if (tier is None or host < 65536 or cuda < QWEN4_MIN_CUDA or disk < DISK_GB
                 or reliability < 0.985 or ports <= 2
@@ -372,6 +382,14 @@ def wait_running(key, instance_id, poll_s=20):
             detail = instance_detail(key, instance_id)
         except (urllib.error.URLError, OSError, ValueError):
             detail = None
+            try:
+                rows = complete_listing(key)
+            except (urllib.error.URLError, OSError, ValueError):
+                rows = None
+            if rows is not None and not any(row["id"] == instance_id for row in rows):
+                raise RuntimeError(
+                    "Recorded instance %d is absent from the complete Vast listing; "
+                    "state retained, no replacement rented." % instance_id)
         if detail and detail.get("intended_status") == "stopped" \
                 and detail.get("cur_state") == "stopped":
             raise RuntimeError(
@@ -540,8 +558,13 @@ def wait_endpoint():
     while True:
         try:
             models = http_json("GET", "/models")
-            ids = [m.get("id") for m in models.get("data", [])]
+            entries = models.get("data", [])
+            ids = [m.get("id") for m in entries]
             if MODEL in ids:
+                if QWEN4 and next(m for m in entries if m.get("id") == MODEL).get(
+                        "max_model_len") != QWEN4_CONTEXT:
+                    raise RuntimeError("vLLM context does not match requested Qwen4 context; "
+                                       "instance retained, no replacement rented")
                 return
             last = "model %s not in %r" % (MODEL, ids)
         except (urllib.error.URLError, OSError, ValueError) as err:
@@ -716,6 +739,8 @@ def compatible(detail, state):
         or detail.get("gpu_name") == "RTX 5090" and 31000 <= detail["gpu_ram"] <= 35000
     ):
         raise ValueError("recorded Qwen4 GPU is incompatible; no replacement was rented")
+    if QWEN4 and QWEN4_CONTEXT == 262144 and detail.get("gpu_name") != "RTX PRO 5000":
+        raise ValueError("262144 context requires RTX PRO 5000; no replacement was rented")
 
 
 def cmd_up(_args):
@@ -825,9 +850,16 @@ def main(argv=None):
         if name == "up":
             command.add_argument("--accept-host-key-change", action="store_true",
                                  help="explicitly replace the existing pinned SSH host key")
+        if name in ("up", "check"):
+            command.add_argument("--context", type=int, choices=(65536, 262144),
+                                 default=65536, help="Qwen4 context length")
     args = parser.parse_args(argv)
+    if getattr(args, "context", 65536) != 65536 and not args.qwen4:
+        parser.error("--context 262144 requires --qwen4")
     if args.qwen4:
         use_qwen4()
+        if getattr(args, "context", 65536) == 262144:
+            use_qwen4_long_context()
     handlers = {"status": cmd_status, "check": cmd_check, "up": cmd_up, "down": cmd_down}
     if args.command in ("up", "down"):
         directory = os.path.expanduser(STATE_DIR)

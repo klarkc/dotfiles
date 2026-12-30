@@ -244,6 +244,26 @@
 				"baseURL": "http://127.0.0.1:18991/v1"
 			},
 			"models": {
+				"qwen4-256k": {
+					"modelID": "RadixArk/Qwen4-35B-A3B-NVFP4",
+					"settings": {
+						"baseURL": "http://127.0.0.1:18992/v1"
+					},
+					"compatibility": {
+						"disableReasoningBody": {
+							"chat_template_kwargs": { "enable_thinking": false }
+						}
+					},
+					"capabilities": {
+						"tools": true,
+						"input": ["text"],
+						"output": ["text"]
+					},
+					"limit": {
+						"context": 262144,
+						"output": 4096
+					}
+				},
 				"qwen4": {
 					"modelID": "RadixArk/Qwen4-35B-A3B-NVFP4",
 					"settings": {

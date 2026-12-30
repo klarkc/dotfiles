@@ -32,7 +32,8 @@ class LifecycleTest(unittest.TestCase):
     def qwen4(self):
         names = ("QWEN4", "IMAGE_UUID", "MODEL", "GPU_NAME", "MIN_VRAM_MIB",
                  "DISK_GB", "ONSTART", "LABEL_PREFIX", "TUNNEL_LOCAL_PORT",
-                 "TUNNEL_UNIT", "STATE_DIR", "KNOWN_HOSTS", "FINGERPRINT_FILE", "MODEL_REF")
+                 "TUNNEL_UNIT", "STATE_DIR", "KNOWN_HOSTS", "FINGERPRINT_FILE", "MODEL_REF",
+                 "QWEN4_CONTEXT")
         with patch.multiple(vast, **{name: getattr(vast, name) for name in names}):
             vast.use_qwen4()
             yield
@@ -67,6 +68,41 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(model["settings"]["baseURL"], "http://127.0.0.1:18992/v1")
         self.assertEqual(model["modelID"], vast.QWEN4_MODEL)
         self.assertEqual(model["limit"]["context"], 65536)
+        long_model = provider["models"]["qwen4-256k"]
+        self.assertEqual(long_model["settings"], model["settings"])
+        self.assertEqual(long_model["modelID"], model["modelID"])
+        self.assertEqual(long_model["limit"]["context"], 262144)
+
+    def test_long_context_restricts_gpu_and_sets_launch(self):
+        with self.qwen4():
+            vast.use_qwen4_long_context()
+            pro = self.qwen4_offer()
+            other = self.qwen4_offer(id=11, gpu_name="RTX 5090", gpu_ram=32768)
+            self.assertEqual(vast.select_qwen4([other, pro]), [pro])
+            self.assertIn("--max-model-len 262144", vast.launch_body("x")["onstart"])
+            self.assertEqual(vast.MODEL_REF, "vast-emergency/qwen4-256k")
+
+    def test_wait_running_absent_fails(self):
+        with patch.object(vast, "instance_detail", side_effect=ValueError("not found")), \
+             patch.object(vast, "complete_listing", return_value=[]):
+            with self.assertRaisesRegex(RuntimeError, "absent.*state retained"):
+                vast.wait_running("key", 42)
+
+    def test_wait_running_retries_if_listing_unavailable(self):
+        detail = {"id": 42, "actual_status": "running",
+                  "ssh_host": "example.org", "ssh_port": 22}
+        with patch.object(vast, "instance_detail", side_effect=[ValueError(), detail]), \
+             patch.object(vast, "complete_listing", side_effect=OSError()), \
+             patch.object(vast.time, "sleep") as sleep:
+            self.assertEqual(vast.wait_running("key", 42), detail)
+            sleep.assert_called_once()
+
+    def test_qwen4_endpoint_requires_matching_context(self):
+        with self.qwen4(), patch.object(vast, "http_json", return_value={
+                "data": [{"id": vast.QWEN4_MODEL, "max_model_len": 65536}]}):
+            vast.use_qwen4_long_context()
+            with self.assertRaisesRegex(RuntimeError, "context does not match"):
+                vast.wait_endpoint()
 
     def test_qwen4_budget_gpu_and_priority_screen(self):
         with self.qwen4():
