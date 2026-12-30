@@ -5,6 +5,8 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
+import sys
 import contextlib
 from pathlib import Path
 import tempfile
@@ -101,9 +103,11 @@ class LifecycleTest(unittest.TestCase):
 
     def test_download_progress_uses_pinned_ssh_and_formats_estimate(self):
         with self.qwen4(), patch.object(vast.subprocess, "run") as run:
-            run.return_value.stdout = str(int(vast.QWEN4_DOWNLOAD_BYTES / 2)) + "\t/path\n"
+            run.return_value.stdout = json.dumps({"bytes": int(vast.QWEN4_DOWNLOAD_BYTES / 2),
+                                                 "incomplete": 3, "large_blobs": 4})
             amount = vast.download_progress("example.org", 22, "/identity", "/known")
             self.assertIn("approximately 50.0%", vast.format_download_progress(amount))
+            self.assertIn("incomplete files: 3", vast.format_download_progress(amount))
             args = run.call_args.args[0]
             self.assertIn("StrictHostKeyChecking=yes", args)
             self.assertIn("UserKnownHostsFile=/known", args)
@@ -119,14 +123,68 @@ class LifecycleTest(unittest.TestCase):
             run.return_value.stdout = "not-a-number"
             self.assertIsNone(vast.download_progress("example.org", 22, "/identity", "/known"))
 
+    def test_cache_measurement_follows_and_deduplicates_shared_blobs(self):
+        root = Path(self.temp.name)
+        cache = root / "cache"
+        cache.mkdir()
+        blob = root / "shared-blob"
+        blob.write_bytes(b"x" * 8192)
+        (cache / ("a" * 64)).symlink_to(blob)
+        (cache / ("b" * 64)).symlink_to(blob)
+        (cache / "partial.incomplete").write_bytes(b"x" * 4096)
+        (cache / "missing").symlink_to(root / "not-yet-present")
+        output = subprocess.run([sys.executable, "-c", vast.cache_progress_script(str(cache))],
+                                check=True, capture_output=True, text=True)
+        sample = json.loads(output.stdout)
+        self.assertEqual(sample["incomplete"], 1)
+        self.assertEqual(sample["bytes"], blob.stat().st_blocks * 512
+                         + (cache / "partial.incomplete").stat().st_blocks * 512)
+
+    def test_download_progress_separates_download_from_readiness_stages(self):
+        with self.qwen4():
+            total = int(vast.QWEN4_DOWNLOAD_BYTES)
+            for size, incomplete, stage in ((total // 2, 1, "downloading"),
+                                            (total, 1, "downloading"),
+                                            (total, 0, "weights cached")):
+                with self.subTest(size=size, incomplete=incomplete):
+                    sample = {"bytes": size, "incomplete": incomplete, "large_blobs": 11}
+                    output = vast.format_download_progress(sample)
+                    self.assertIn("incomplete files: %d" % incomplete, output)
+                    self.assertIn("stage: " + stage, output)
+                    self.assertIn("not a readiness check", output)
+            sample = {"bytes": 0, "incomplete": 0, "large_blobs": 0}
+            self.assertIn("stage: waiting for download or initialization",
+                          vast.format_download_progress(sample))
+        with patch.object(vast, "QWEN4", False):
+            self.assertNotIn("stage:", vast.format_download_progress(
+                {"bytes": 1024**3, "incomplete": 0, "large_blobs": 0}))
+
     def test_wait_endpoint_reports_progress_without_hiding_readiness(self):
         unavailable = OSError("not ready")
         model = {"data": [{"id": vast.MODEL}]}
         with patch.object(vast, "http_json", side_effect=[unavailable, model]), \
              patch.object(vast.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as out:
-            vast.wait_endpoint(lambda: 1024**3)
+            sample = {"bytes": 1024**3, "incomplete": 1, "large_blobs": 2}
+            vast.wait_endpoint(lambda: vast.format_download_progress(sample))
         self.assertIn("model blob cache: 1.00 GiB", out.getvalue())
         self.assertIn("not a readiness check", out.getvalue())
+
+    def test_download_reporter_growth_elapsed_eta_and_cost(self):
+        state = {"created": 3600, "hourly": .5, "first_hour_estimate": 3,
+                 "transfer_estimate": .2}
+        samples = [{"bytes": 1024**3, "incomplete": 3, "large_blobs": 2},
+                   {"bytes": 2 * 1024**3, "incomplete": 2, "large_blobs": 3}]
+        with self.qwen4(), patch.object(vast, "download_progress", side_effect=samples), \
+             patch.object(vast.time, "monotonic", side_effect=[10, 20]), \
+             patch.object(vast.time, "time", return_value=7200):
+            reporter = vast.DownloadReporter("example.org", 22, "/identity", "/known", state)
+            first = reporter()
+            second = reporter()
+        self.assertNotIn("cache growth", first)
+        self.assertIn("elapsed since rental: 60.0 min", second)
+        self.assertIn("observed cache growth: 102.40 MiB/s", second)
+        self.assertIn("estimated remaining:", second)
+        self.assertIn("estimated spend so far: $0.70", second)
 
     def test_qwen4_budget_gpu_and_priority_screen(self):
         with self.qwen4():

@@ -580,32 +580,92 @@ def http_json(method, path, body=None):
         return json.load(response)
 
 
+def cache_progress_script(cache):
+    return (
+        "import json,os,re,stat\n"
+        "p=" + repr(cache) + "\n"
+        "entries=list(os.scandir(p))\n"
+        "seen=set(); size=0; incomplete=0; large=0\n"
+        "for e in entries:\n"
+        " try: s=e.stat(follow_symlinks=True)\n"
+        " except FileNotFoundError: continue\n"
+        " if not stat.S_ISREG(s.st_mode): continue\n"
+        " incomplete+=e.name.endswith('.incomplete')\n"
+        " large+=bool(re.fullmatch('[0-9a-f]{64}',e.name)) and s.st_size>=512*1024**2\n"
+        " key=(s.st_dev,s.st_ino)\n"
+        " if key not in seen: seen.add(key); size+=s.st_blocks*512\n"
+        "print(json.dumps({'bytes':size,'incomplete':incomplete,'large_blobs':large}))"
+    )
+
+
 def download_progress(host, port, identity, known):
-    """Measure allocated model blob cache bytes over pinned SSH, without modifying it."""
+    """Measure allocated model blob cache and file counts over pinned SSH."""
     cache = "/workspace/hf/hub/models--" + MODEL.replace("/", "--") + "/blobs"
+    script = cache_progress_script(cache)
     command = ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes",
                "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
                "-o", "UserKnownHostsFile=" + known, "-i", identity, "-p", str(port),
-               "root@" + host, "du -sB1 -- " + shlex.quote(cache)]
+               "root@" + host, "python3 -c " + shlex.quote(script)]
     try:
         result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=10)
-        raw = result.stdout.split(None, 1)[0]
-        if not raw.isascii() or not raw.isdecimal():
+        data = json.loads(result.stdout)
+        if not isinstance(data, dict) or any(isinstance(data.get(k), bool)
+                or not isinstance(data.get(k), int) or data[k] < 0
+                for k in ("bytes", "incomplete", "large_blobs")):
             return None
-        return int(raw)
-    except (OSError, subprocess.SubprocessError, IndexError):
+        return data
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
 
 
-def format_download_progress(size):
-    if size is None:
+def format_download_progress(sample, elapsed=None, rate=None, rate_label="observed"):
+    if sample is None:
         return "download progress unavailable (instance remains rented)"
+    size = sample["bytes"]
     gib = size / 1024**3
+    output = ("model blob cache: %.2f GiB; incomplete files: %d; completed large blobs: %d"
+              % (gib, sample["incomplete"], sample["large_blobs"]))
     if QWEN4:
         percent = min(100.0, 100 * size / QWEN4_DOWNLOAD_BYTES)
-        return ("model blob cache: %.2f GiB (approximately %.1f%% of %.2f GiB weights; "
-                "not a readiness check)" % (gib, percent, QWEN4_DOWNLOAD_BYTES / 1024**3))
-    return "model blob cache: %.2f GiB (not a readiness check)" % gib
+        output += "; approximately %.1f%% of %.2f GiB weights" % (
+            percent, QWEN4_DOWNLOAD_BYTES / 1024**3)
+        if sample["incomplete"]:
+            output += "; stage: downloading"
+        elif size >= QWEN4_DOWNLOAD_BYTES * .98:
+            output += "; stage: weights cached, vLLM may still initialize"
+        else:
+            output += "; stage: waiting for download or initialization"
+    if elapsed is not None and elapsed >= 0:
+        output += "; elapsed since rental: %.1f min" % (elapsed / 60)
+    if rate is not None and rate >= 0:
+        output += "; %s cache growth: %.2f MiB/s" % (rate_label, rate / 1024**2)
+        if QWEN4 and rate >= 1024**2 and size < QWEN4_DOWNLOAD_BYTES:
+            output += "; estimated remaining: %.1f min" % (
+                (QWEN4_DOWNLOAD_BYTES - size) / rate / 60)
+    return output + " (cache estimate, not a readiness check)"
+
+
+class DownloadReporter:
+    def __init__(self, host, port, identity, known, state):
+        self.host, self.port, self.identity, self.known = host, port, identity, known
+        self.state = state
+        self.previous = None
+
+    def __call__(self):
+        sample = download_progress(self.host, self.port, self.identity, self.known)
+        now = time.monotonic()
+        rate = None
+        if sample is not None and self.previous is not None:
+            old_time, old_size = self.previous
+            if now > old_time and sample["bytes"] >= old_size:
+                rate = (sample["bytes"] - old_size) / (now - old_time)
+        if sample is not None:
+            self.previous = (now, sample["bytes"])
+        elapsed, spent = spend_report(self.state)
+        report = format_download_progress(sample, None if elapsed is None else elapsed * 3600, rate)
+        if spent is not None:
+            report += "; estimated spend so far: $%.2f" % spent
+        return report
 
 
 def wait_endpoint(progress=None):
@@ -624,7 +684,7 @@ def wait_endpoint(progress=None):
             last = "model %s not in %r" % (MODEL, ids)
         except (urllib.error.URLError, OSError, ValueError) as err:
             last = str(err)
-        suffix = "; " + format_download_progress(progress()) if progress else ""
+        suffix = "; " + progress() if progress else ""
         print("waiting for vLLM: " + last + suffix, flush=True)
         time.sleep(15)
 
@@ -692,7 +752,10 @@ def cmd_status(_args):
         known = os.path.join(runtime_dir(), KNOWN_HOSTS)
         if not os.path.isfile(known):
             raise ValueError("pinned SSH host key not available")
-        print(format_download_progress(download_progress(host, port, identity, known)))
+        sample = download_progress(host, port, identity, known)
+        seconds = None if elapsed is None else elapsed * 3600
+        average = None if sample is None or not seconds else sample["bytes"] / seconds
+        print(format_download_progress(sample, seconds, average, "average since rental"))
     except (OSError, ValueError, SystemExit, urllib.error.URLError):
         print("download progress unavailable (instance may still be billing)")
     for unit in (TUNNEL_UNIT,):
@@ -871,7 +934,7 @@ def cmd_up(_args):
             known = accept_host_key(host, port, replacing=True)
             store_pinned_host_key(state["label"], known)
     start_tunnel(host, port, identity, known)
-    wait_endpoint(lambda: download_progress(host, port, identity, known))
+    wait_endpoint(DownloadReporter(host, port, identity, known, state))
     validate_inference()
     print("OK: instance %d ready at 127.0.0.1:%d" % (state["id"], TUNNEL_LOCAL_PORT))
 
