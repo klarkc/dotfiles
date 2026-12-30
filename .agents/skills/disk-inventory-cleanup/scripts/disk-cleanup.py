@@ -79,13 +79,13 @@ def fingerprint(path):
     return hashlib.sha256(json.dumps(sorted(fingerprint_entries(path))).encode()).hexdigest()
 
 
-def indexed_copy_evidence(repo, rel):
+def indexed_copy_evidence(repo, rel, *, directory_fd=None):
     """Prove a config copy matches a blob in both the index and HEAD."""
-    if rel not in (".devenv.flake.nix", ".pre-commit-config.yaml"):
+    if directory_fd is None and rel not in (".devenv.flake.nix", ".pre-commit-config.yaml"):
         return None
-    path = repo / rel
+    path = repo / rel if directory_fd is None else rel
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
         try:
             before = os.fstat(fd)
             mode = stat.S_IMODE(before.st_mode)
@@ -136,6 +136,47 @@ def indexed_copy_evidence(repo, rel):
         return None
 
 
+def coverage_tree_evidence(repo, rel):
+    """Prove every entry in a small, flat coverage directory."""
+    if rel != "coverage":
+        return None
+    allowed = {"lcov.info", "coverage-final.json", "clover.xml", "cobertura-coverage.xml"}
+    try:
+        if (repo / rel).is_mount():
+            return None
+        fd = os.open(repo / rel, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            root = os.fstat(fd)
+            if (root.st_dev != repo.stat().st_dev or root.st_uid != os.geteuid() or root.st_gid != os.getegid()
+                    or stat.S_IMODE(root.st_mode) != 0o755 or os.listxattr(fd)):
+                return None
+            with os.scandir(fd) as entries:
+                names = sorted(entry.name for entry in entries)
+            if not names or len(names) > len(allowed) or any(name not in allowed for name in names):
+                return None
+            files = []
+            total = 0
+            for name in names:
+                child = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if not stat.S_ISREG(child.st_mode) or child.st_dev != root.st_dev:
+                    return None
+                total += child.st_size
+                if total > 16 * 1024 * 1024:
+                    return None
+                evidence = indexed_copy_evidence(repo, name, directory_fd=fd)
+                if not evidence:
+                    return None
+                files.append({"path": name, **evidence})
+            if len({item["commit"] for item in files}) != 1:
+                return None
+            return {"kind": "exact_committed_coverage_tree", "directory_mode": "0o755",
+                    "files": files}
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return None
+
+
 def classify(repo, rel, repositories):
     """Classify all pieces of a Git candidate using the executor's rules."""
     path = repo / rel
@@ -153,7 +194,7 @@ def classify(repo, rel, repositories):
     try:
         size = measure(path)
         before = fingerprint(path)
-        evidence = indexed_copy_evidence(repo, rel)
+        evidence = indexed_copy_evidence(repo, rel) or coverage_tree_evidence(repo, rel)
         after = fingerprint(path)
         if before != after:
             raise ValueError("candidate changed during classification")

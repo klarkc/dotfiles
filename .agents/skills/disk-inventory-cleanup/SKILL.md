@@ -54,7 +54,11 @@ exclude local additions. The classifier can prove only a narrow case: a
 top-level `.devenv.flake.nix` or `.pre-commit-config.yaml` regular file whose
 exact bytes and mode match the same tracked blob in both HEAD and the Git
 index. It also checks ownership, link count, extended attributes and stable
-file metadata; the plan records the source path, commit and blob. All other
+file metadata; the plan records the source path, commit and blob. It can also
+prove a flat top-level `coverage` directory containing only `lcov.info`,
+`coverage-final.json`, `clover.xml` or `cobertura-coverage.xml`, provided every
+file meets the same proof and the directory passes its own checks. An extra
+entry, subdirectory or unproved file preserves the entire directory. All other
 otherwise safe candidates are relocated, not counted as removable; relocation
 does not free space.
 Do not claim unproved candidates are deletable or override the classification.

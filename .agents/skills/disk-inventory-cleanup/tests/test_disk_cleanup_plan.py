@@ -119,6 +119,40 @@ class PlanTest(unittest.TestCase):
             self.assertEqual(result["operation"], "block")
             self.assertIn("changed during classification", result["reason"])
 
+    def test_coverage_tree_requires_proof_for_every_entry(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            source = repo / "tracked-report"
+            source.write_bytes(b"synthetic coverage\n")
+            subprocess.run(["git", "-C", str(repo), "add", "tracked-report"], check=True)
+            env = dict(os.environ, GIT_AUTHOR_NAME="Test", GIT_AUTHOR_EMAIL="test@example.invalid",
+                       GIT_COMMITTER_NAME="Test", GIT_COMMITTER_EMAIL="test@example.invalid")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qm", "fixture"], env=env, check=True)
+            coverage = repo / "coverage"
+            coverage.mkdir(mode=0o755)
+            report = coverage / "lcov.info"
+            report.write_bytes(source.read_bytes())
+            row = plan.classify(repo, "coverage", [repo])[0]
+            self.assertEqual(row["operation"], "delete_reproducible")
+            self.assertEqual(row["evidence"]["files"][0]["path"], "lcov.info")
+            self.assertEqual(row["evidence"]["files"][0]["tracked_path"], "tracked-report")
+            report.write_bytes(b"not reproducible")
+            self.assertEqual(plan.classify(repo, "coverage", [repo])[0]["operation"], "relocate")
+            report.write_bytes(source.read_bytes())
+            coverage.chmod(0o700)
+            self.assertEqual(plan.classify(repo, "coverage", [repo])[0]["operation"], "relocate")
+            coverage.chmod(0o755)
+            (coverage / "nested").mkdir()
+            self.assertEqual(plan.classify(repo, "coverage", [repo])[0]["operation"], "relocate")
+            (coverage / "nested").rmdir()
+            (coverage / ".env.local").write_bytes(source.read_bytes())
+            self.assertEqual(plan.classify(repo, "coverage", [repo])[0]["operation"], "relocate")
+            (coverage / ".env.local").unlink()
+            report.unlink()
+            report.symlink_to(source)
+            self.assertEqual(plan.classify(repo, "coverage", [repo])[0]["operation"], "relocate")
+
     def test_approved_indexed_copy_is_deleted_in_synthetic_repository(self):
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp) / "home"
@@ -132,28 +166,46 @@ class PlanTest(unittest.TestCase):
                 subprocess.run(["git", "-C", str(repo), *args], env=env, check=True,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             git("init")
-            (repo / ".gitignore").write_text(".devenv.flake.nix\n")
+            (repo / ".gitignore").write_text(".devenv.flake.nix\ncoverage\n")
             source = repo / "source.nix"
             source.write_text("synthetic tracked source\n")
             git("add", ".")
             git("commit", "-m", "fixture")
             copy = repo / ".devenv.flake.nix"
             copy.write_text(source.read_text())
+            coverage = repo / "coverage"
+            coverage.mkdir(mode=0o755)
+            report = coverage / "lcov.info"
+            report.write_text(source.read_text())
             planfile = home / "plan.json"
             with mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.object(plan.Path, "home", return_value=home), \
                  mock.patch.object(plan.clean, "H", home), \
                  mock.patch.object(plan.clean, "process_activity", return_value=None), \
                  mock.patch.object(plan.clean, "recent", return_value=None):
-                payload = plan.make_plan([home / "Sources"], home / "state")
-                self.assertEqual(payload["estimated_removable_logical_bytes"], copy.stat().st_size)
-                self.assertEqual(payload["repositories"][0]["candidates"][0]["evidence"]["tracked_path"],
-                                 "source.nix")
-                raw = json.dumps(payload).encode()
-                planfile.write_bytes(raw)
-                result = plan.apply_plan(planfile, hashlib.sha256(raw).hexdigest(), home / "state")
+                def write_plan():
+                    payload = plan.make_plan([home / "Sources"], home / "state")
+                    raw = json.dumps(payload).encode()
+                    planfile.write_bytes(raw)
+                    return payload, hashlib.sha256(raw).hexdigest()
+                payload, sha = write_plan()
+                self.assertEqual(payload["estimated_removable_logical_bytes"],
+                                 copy.stat().st_size + report.stat().st_size)
+                candidates = {row["path"]: row for row in payload["repositories"][0]["candidates"]}
+                self.assertEqual(candidates[copy.name]["evidence"]["tracked_path"], "source.nix")
+                self.assertEqual(candidates["coverage"]["evidence"]["files"][0]["tracked_path"], "source.nix")
+                extra = coverage / "private"
+                extra.write_text("preserve")
+                with self.assertRaisesRegex(ValueError, "changed or became active"):
+                    plan.apply_plan(planfile, sha, home / "state")
+                self.assertEqual(extra.read_text(), "preserve")
+                self.assertTrue(report.exists())
+                extra.unlink()
+                _, sha = write_plan()
+                result = plan.apply_plan(planfile, sha, home / "state")
                 self.assertEqual(result[0]["result"], "cleaned")
                 self.assertFalse(copy.exists())
+                self.assertFalse(coverage.exists())
                 self.assertEqual(source.read_text(), "synthetic tracked source\n")
 
     def test_verify_rejects_hash_and_repository_changes(self):
