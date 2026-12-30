@@ -1,12 +1,5 @@
 #!/usr/bin/env python3
-"""Execute an operator-approved cleanup plan (see SKILL.md section 2).
-
-Recovery mutation is disabled pending a race-safe implementation. For every
-approved repository skip work in progress, stash local changes, relocate only
-unique ignored data, run
-the exact `git clean -fdx`, and rewrite the cumulative evidence note.
-Optionally run the authorized collectors. Never run on HOME or its ancestors.
-"""
+"""Internal helpers for disk-cleanup.py; direct CLI execution is disabled."""
 import argparse
 import concurrent.futures
 import datetime
@@ -31,7 +24,7 @@ DEVENV_GENERATED = {
     'run', 'tasks.db', 'tasks.db-shm', 'tasks.db-wal', 'logs', 'processes', 'processes.log',
     'processes.pid'}
 GENERATED_NAMES = {'node_modules', 'coverage', '__pycache__', '.expo', '.cache'}
-GENERATED_FILES = {'.devenv.flake.nix', '.devenv-test-ports', 'local.properties', '.pre-commit-config.yaml'}
+GENERATED_FILES = {'.devenv.flake.nix', '.devenv-test-ports', '.pre-commit-config.yaml'}
 RUNTIME_ENV_HEADER = '# Generated runtime environment'
 IN_PROGRESS = ('MERGE_HEAD', 'rebase-merge', 'rebase-apply', 'CHERRY_PICK_HEAD', 'REVERT_HEAD',
                'BISECT_LOG', 'sequencer')
@@ -629,7 +622,7 @@ def section(ctx, rec):
         lines += ['', 'Relocated unique ignored data (restore to the same relative path):', '']
         lines += ['- ' + b['path'] for b in rec['backup_paths']]
         lines += ['', 'Recovery directory: ' + str(ctx.recovery / 'repos' / pathlib.Path(rec['repo']).relative_to(H)),
-                  'Recovery data expires and is deleted on or after ' + ctx.expires + '.']
+                  'Recovery data is eligible for deletion after ' + ctx.expires + ' in an approved plan.']
     lines += ['', 'Report: ' + str(ctx.log)]
     return '\n'.join(lines) + '\n'
 
@@ -797,4 +790,4 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    sys.exit('This helper is not a CLI; use disk-cleanup.py --dry-run or --apply.')

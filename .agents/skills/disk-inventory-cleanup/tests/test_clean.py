@@ -104,7 +104,8 @@ class CleanTest(unittest.TestCase):
         self.assertEqual(self.git(repo, "rev-parse", res["stash_ref"]).strip(), stash)
         note = (repo / self.note).read_text()
         self.assertIn(stash, note)
-        self.assertIn("expires and is deleted on or after", note)
+        self.assertIn("eligible for deletion after", note)
+        self.assertIn("in an approved plan", note)
         self.assertIn(".env.local", note)
         self.assertEqual((self.home / "precious.txt").read_text(), "home data")
 
