@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 import time
@@ -579,7 +580,35 @@ def http_json(method, path, body=None):
         return json.load(response)
 
 
-def wait_endpoint():
+def download_progress(host, port, identity, known):
+    """Measure allocated model blob cache bytes over pinned SSH, without modifying it."""
+    cache = "/workspace/hf/hub/models--" + MODEL.replace("/", "--") + "/blobs"
+    command = ["ssh", "-F", "/dev/null", "-o", "BatchMode=yes",
+               "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes",
+               "-o", "UserKnownHostsFile=" + known, "-i", identity, "-p", str(port),
+               "root@" + host, "du -sB1 -- " + shlex.quote(cache)]
+    try:
+        result = subprocess.run(command, check=True, capture_output=True, text=True, timeout=10)
+        raw = result.stdout.split(None, 1)[0]
+        if not raw.isascii() or not raw.isdecimal():
+            return None
+        return int(raw)
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return None
+
+
+def format_download_progress(size):
+    if size is None:
+        return "download progress unavailable (instance remains rented)"
+    gib = size / 1024**3
+    if QWEN4:
+        percent = min(100.0, 100 * size / QWEN4_DOWNLOAD_BYTES)
+        return ("model blob cache: %.2f GiB (approximately %.1f%% of %.2f GiB weights; "
+                "not a readiness check)" % (gib, percent, QWEN4_DOWNLOAD_BYTES / 1024**3))
+    return "model blob cache: %.2f GiB (not a readiness check)" % gib
+
+
+def wait_endpoint(progress=None):
     last = "no response yet"
     while True:
         try:
@@ -595,7 +624,8 @@ def wait_endpoint():
             last = "model %s not in %r" % (MODEL, ids)
         except (urllib.error.URLError, OSError, ValueError) as err:
             last = str(err)
-        print("waiting for vLLM: " + last)
+        suffix = "; " + format_download_progress(progress()) if progress else ""
+        print("waiting for vLLM: " + last + suffix, flush=True)
         time.sleep(15)
 
 
@@ -650,6 +680,21 @@ def cmd_status(_args):
         print("estimated spend so far: $%.2f after %.2fh" % (spent, elapsed))
     else:
         print("no price/start data in state; check Vast billing")
+    try:
+        detail = instance_detail(require_key(), state["id"])
+        if detail.get("label") != state["label"]:
+            raise ValueError("instance identity mismatch")
+        host, port, identity = detail.get("ssh_host"), detail.get("ssh_port"), state.get("identity")
+        if not isinstance(host, str) or not host or isinstance(port, bool) \
+                or not isinstance(port, int) or not 1 <= port <= 65535 \
+                or not isinstance(identity, str) or not os.path.isfile(identity):
+            raise ValueError("SSH endpoint not ready")
+        known = os.path.join(runtime_dir(), KNOWN_HOSTS)
+        if not os.path.isfile(known):
+            raise ValueError("pinned SSH host key not available")
+        print(format_download_progress(download_progress(host, port, identity, known)))
+    except (OSError, ValueError, SystemExit, urllib.error.URLError):
+        print("download progress unavailable (instance may still be billing)")
     for unit in (TUNNEL_UNIT,):
         print(unit + ": " + unit_state(unit))
     try:
@@ -826,7 +871,7 @@ def cmd_up(_args):
             known = accept_host_key(host, port, replacing=True)
             store_pinned_host_key(state["label"], known)
     start_tunnel(host, port, identity, known)
-    wait_endpoint()
+    wait_endpoint(lambda: download_progress(host, port, identity, known))
     validate_inference()
     print("OK: instance %d ready at 127.0.0.1:%d" % (state["id"], TUNNEL_LOCAL_PORT))
 

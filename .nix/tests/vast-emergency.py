@@ -99,6 +99,35 @@ class LifecycleTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "context does not match"):
                 vast.wait_endpoint()
 
+    def test_download_progress_uses_pinned_ssh_and_formats_estimate(self):
+        with self.qwen4(), patch.object(vast.subprocess, "run") as run:
+            run.return_value.stdout = str(int(vast.QWEN4_DOWNLOAD_BYTES / 2)) + "\t/path\n"
+            amount = vast.download_progress("example.org", 22, "/identity", "/known")
+            self.assertIn("approximately 50.0%", vast.format_download_progress(amount))
+            args = run.call_args.args[0]
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertIn("UserKnownHostsFile=/known", args)
+            self.assertIn("-F", args)
+            self.assertEqual(run.call_args.kwargs["timeout"], 10)
+
+    def test_download_progress_unavailable_is_not_readiness(self):
+        with patch.object(vast.subprocess, "run", side_effect=OSError("offline")):
+            amount = vast.download_progress("example.org", 22, "/identity", "/known")
+            self.assertIsNone(amount)
+            self.assertIn("unavailable", vast.format_download_progress(amount))
+        with patch.object(vast.subprocess, "run") as run:
+            run.return_value.stdout = "not-a-number"
+            self.assertIsNone(vast.download_progress("example.org", 22, "/identity", "/known"))
+
+    def test_wait_endpoint_reports_progress_without_hiding_readiness(self):
+        unavailable = OSError("not ready")
+        model = {"data": [{"id": vast.MODEL}]}
+        with patch.object(vast, "http_json", side_effect=[unavailable, model]), \
+             patch.object(vast.time, "sleep"), contextlib.redirect_stdout(io.StringIO()) as out:
+            vast.wait_endpoint(lambda: 1024**3)
+        self.assertIn("model blob cache: 1.00 GiB", out.getvalue())
+        self.assertIn("not a readiness check", out.getvalue())
+
     def test_qwen4_budget_gpu_and_priority_screen(self):
         with self.qwen4():
             pro = self.qwen4_offer()
