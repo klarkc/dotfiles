@@ -370,6 +370,15 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(run.call_count, 2)
         sleep.assert_called_once()
 
+    def test_wait_running_fails_early_if_provider_stopped_instance(self):
+        detail = {"actual_status": "loading", "cur_state": "stopped",
+                  "intended_status": "stopped", "status_msg": "provider error"}
+        with patch.object(vast, "instance_detail", return_value=detail), \
+             patch.object(vast.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "recorded instance stopped"):
+                vast.wait_running("key", 42)
+            sleep.assert_not_called()
+
     def test_host_key_wait_times_out_without_trusting_or_replacing(self):
         failure = vast.subprocess.CalledProcessError(1, ["ssh-keyscan"])
         with patch.object(vast.subprocess, "run", side_effect=failure), \

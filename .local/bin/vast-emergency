@@ -372,6 +372,11 @@ def wait_running(key, instance_id, poll_s=20):
             detail = instance_detail(key, instance_id)
         except (urllib.error.URLError, OSError, ValueError):
             detail = None
+        if detail and detail.get("intended_status") == "stopped" \
+                and detail.get("cur_state") == "stopped":
+            raise RuntimeError(
+                "Vast reports the recorded instance stopped; inspect its provider status. "
+                "No restart or replacement was attempted; storage may still be billed.")
         state = (detail or {}).get("actual_status") \
             or (detail or {}).get("cur_state")
         if (detail and state == "running"
