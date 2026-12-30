@@ -202,6 +202,26 @@ class LifecycleTest(unittest.TestCase):
                 vast.accept_host_key("example.org", 22)
         self.assertFalse(Path(self.temp.name, vast.KNOWN_HOSTS).exists())
 
+    def test_host_key_wait_retries_unavailable_ssh(self):
+        failure = vast.subprocess.CalledProcessError(1, ["ssh-keyscan"])
+        success = unittest.mock.Mock(stdout="[example.org]:22 ssh-ed25519 AAAA\n")
+        with patch.object(vast.subprocess, "run", side_effect=[failure, success]) as run, \
+             patch.object(vast.time, "sleep") as sleep:
+            self.assertEqual(vast.wait_host_key("example.org", 22),
+                             ["[example.org]:22 ssh-ed25519 AAAA"])
+        self.assertEqual(run.call_count, 2)
+        sleep.assert_called_once()
+
+    def test_host_key_wait_times_out_without_trusting_or_replacing(self):
+        failure = vast.subprocess.CalledProcessError(1, ["ssh-keyscan"])
+        with patch.object(vast.subprocess, "run", side_effect=failure), \
+             patch.object(vast.time, "monotonic", side_effect=[0, 20]), \
+             patch.object(vast.time, "sleep") as sleep:
+            with self.assertRaisesRegex(TimeoutError, "instance remains rented"):
+                vast.wait_host_key("example.org", 22, timeout_s=10)
+        sleep.assert_not_called()
+        self.assertFalse(Path(self.temp.name, vast.KNOWN_HOSTS).exists())
+
     def test_invalid_numeric_offer_is_not_selected(self):
         offer = {"id": 1, "gpu_name": "L40S", "num_gpus": 1, "rentable": True,
                  "verification": "verified", "reliability": float("nan"),

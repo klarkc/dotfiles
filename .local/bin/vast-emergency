@@ -310,13 +310,33 @@ def destroy_instance(key, state):
     print("destroyed instance %d (%s)" % (state["id"], label))
 
 
+def wait_host_key(host, port, timeout_s=1200, poll_s=10):
+    """Wait for SSH to serve a key; a running instance may still be starting."""
+    deadline = time.monotonic() + timeout_s
+    print("Waiting for SSH host key; the instance remains rented and billing continues.",
+          flush=True)
+    while True:
+        try:
+            scan = subprocess.run(
+                ["ssh-keyscan", "-T", "20", "-t", "ed25519", "-p", str(port), host],
+                capture_output=True, text=True, check=True)
+            lines = [l for l in scan.stdout.splitlines() if l and not l.startswith("#")]
+            if lines:
+                return lines
+        except subprocess.CalledProcessError:
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(
+                "SSH host key not available within the startup timeout; instance remains "
+                "rented. Check Vast status and retry up; no replacement was created.")
+        time.sleep(min(poll_s, remaining))
+
+
 def accept_host_key(host, port):
     """Ask the operator to trust the first observed SSH host key."""
     known = os.path.join(runtime_dir(), KNOWN_HOSTS)
-    scan = subprocess.run(
-        ["ssh-keyscan", "-T", "20", "-t", "ed25519", "-p", str(port), host],
-        capture_output=True, text=True, check=True)
-    lines = [l for l in scan.stdout.splitlines() if l and not l.startswith("#")]
+    lines = wait_host_key(host, port)
     if len(lines) != 1:
         raise SystemExit("expected exactly one host key, got %d" % len(lines))
     line = lines[0]
