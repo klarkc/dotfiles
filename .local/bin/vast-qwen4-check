@@ -53,10 +53,13 @@ def select(offers, max_first_hour, monthly_budget, hours_per_month, starts_per_m
         ask_id = offer.get("id")
         # Reject offers whose advertised memory is implausible for their model.
         # This is a screening range, not a proof of model/runtime capacity.
-        maximum_ram = 52000 if gpu == "RTX PRO 5000" else 102400
+        plausible_ram = (
+            ram is not None
+            and ((48000 <= ram <= 52000 or 70000 <= ram <= 76000)
+                 if gpu == "RTX PRO 5000" else 90000 <= ram <= 102400)
+        )
         if (
-            gpu not in GPU_NAMES or ram is None or not MIN_VRAM_MIB <= ram <= maximum_ram
-            or (gpu != "RTX PRO 5000" and ram < 90000)
+            gpu not in GPU_NAMES or not plausible_ram
             or host_ram is None or host_ram < MIN_HOST_RAM_MIB
             or reliability is None or reliability < 0.985
             or cuda is None or cuda < 13.0 or disk is None or disk < DISK_GB
@@ -133,7 +136,7 @@ def main():
     print(json.dumps({
         "read_only": True,
         "model": MODEL,
-        "engine": "sglang",
+        "engine": "vllm",
         "preferred_context_per_sequence": 262144,
         "minimum_context_per_sequence": 65536,
         "required_simultaneous_sequences": 2,

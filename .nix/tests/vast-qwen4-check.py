@@ -39,7 +39,8 @@ class Offers(unittest.TestCase):
     def test_blackwell_48gb_is_unverified_candidate(self):
         row = self.choose([offer(gpu_name="RTX PRO 5000", gpu_ram=48935)])[0]
         self.assertEqual(row["vram_mib"], 48935)
-        self.assertEqual(self.choose([offer(gpu_name="RTX PRO 5000", gpu_ram=73415)]), [])
+        self.assertEqual(self.choose([offer(gpu_name="RTX PRO 5000", gpu_ram=73415)])[0]["vram_mib"], 73415)
+        self.assertEqual(self.choose([offer(gpu_name="RTX PRO 5000", gpu_ram=62000)]), [])
 
     def test_unknown_or_expensive_cost_fails_closed(self):
         for value in (None, -1, float("nan"), "1"):

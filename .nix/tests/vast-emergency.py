@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import contextlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -25,6 +26,112 @@ class LifecycleTest(unittest.TestCase):
         self.state_dir.start()
         self.addCleanup(self.state_dir.stop)
         self.state = {"id": 42, "label": "opencode-pilot-example"}
+
+    @contextlib.contextmanager
+    def qwen4(self):
+        names = ("QWEN4", "IMAGE_UUID", "MODEL", "GPU_NAME", "MIN_VRAM_MIB",
+                 "DISK_GB", "ONSTART", "LABEL_PREFIX", "TUNNEL_LOCAL_PORT",
+                 "TUNNEL_UNIT", "STATE_DIR", "KNOWN_HOSTS", "FINGERPRINT_FILE", "MODEL_REF")
+        with patch.multiple(vast, **{name: getattr(vast, name) for name in names}):
+            vast.use_qwen4()
+            yield
+
+    def qwen4_offer(self, **changes):
+        offer = {"id": 10, "gpu_name": "RTX PRO 5000", "gpu_ram": 48935,
+                 "cpu_ram": 65536, "cuda_max_good": 13.2, "disk_space": 100,
+                 "reliability": 0.99, "direct_port_count": 3, "cpu_arch": "amd64",
+                 "num_gpus": 1, "rentable": True, "verification": "verified",
+                 "search": {"totalHour": 0.7}, "internet_down_cost_per_tb": 1,
+                 "internet_up_cost_per_tb": 1}
+        offer.update(changes)
+        return offer
+
+    def test_qwen4_namespace_never_uses_default_state_or_tunnel(self):
+        original = (vast.STATE_DIR, vast.TUNNEL_UNIT, vast.TUNNEL_LOCAL_PORT,
+                    vast.KNOWN_HOSTS, vast.LABEL_PREFIX, vast.MODEL_REF)
+        with self.qwen4():
+            for new, old in zip((vast.STATE_DIR, vast.TUNNEL_UNIT, vast.TUNNEL_LOCAL_PORT,
+                                 vast.KNOWN_HOSTS, vast.LABEL_PREFIX, vast.MODEL_REF), original):
+                self.assertNotEqual(new, old)
+            self.assertEqual(vast.MODEL_REF, "vast-emergency/qwen4")
+            self.assertIn("--kv-cache-dtype nvfp4", vast.ONSTART)
+            self.assertIn("--max-model-len 65536 --max-num-seqs 2", vast.ONSTART)
+            self.assertIn("--revision " + vast.QWEN4_REVISION, vast.ONSTART)
+
+    def test_qwen4_model_endpoint_is_separate_from_default(self):
+        config = json.loads((ROOT / ".config/opencode/opencode.json").read_text())
+        provider = config["providers"]["vast-emergency"]
+        self.assertEqual(provider["settings"]["baseURL"], "http://127.0.0.1:18991/v1")
+        model = provider["models"]["qwen4"]
+        self.assertEqual(model["settings"]["baseURL"], "http://127.0.0.1:18992/v1")
+        self.assertEqual(model["modelID"], vast.QWEN4_MODEL)
+        self.assertEqual(model["limit"]["context"], 65536)
+
+    def test_qwen4_budget_gpu_and_priority_screen(self):
+        with self.qwen4():
+            pro = self.qwen4_offer()
+            cheaper_5090 = self.qwen4_offer(id=11, gpu_name="RTX 5090", gpu_ram=32768,
+                                            search={"totalHour": 0.3})
+            rejected = [self.qwen4_offer(id=12, search={"totalHour": 0.95}),
+                        self.qwen4_offer(id=13, cpu_ram=64000),
+                        self.qwen4_offer(id=14, cuda_max_good=13.0),
+                        self.qwen4_offer(id=15, gpu_name="RTX PRO 6000", gpu_ram=96000),
+                        self.qwen4_offer(id=16, gpu_ram=True)]
+            self.assertEqual([o["id"] for o in vast.select_qwen4(
+                [cheaper_5090, *rejected, pro])], [10, 11])
+            self.assertEqual(vast.search_query()["allocated_storage"], 100)
+
+    def test_qwen4_unsupported_gpu_fails_closed(self):
+        with self.qwen4():
+            state = {"id": 42, "label": "opencode-qwen4-example"}
+            detail = dict(state, gpu_name="RTX PRO 6000", num_gpus=1, gpu_ram=96000,
+                          image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
+                          onstart=vast.ONSTART)
+            with self.assertRaisesRegex(ValueError, "incompatible"):
+                vast.compatible(detail, state)
+
+    def test_qwen4_over_budget_never_rents(self):
+        with self.qwen4(), \
+             patch.object(vast, "STATE_DIR", self.temp.name), \
+             patch.object(vast, "require_key", return_value="key"), \
+             patch.object(vast, "existing_state", return_value=None), \
+             patch.object(vast, "api", return_value={"offers": [
+                 self.qwen4_offer(search={"totalHour": 0.95})]}), \
+             patch.object(vast, "create_once") as create:
+            with self.assertRaisesRegex(ValueError, "nothing rented"):
+                vast.cmd_up(None)
+            create.assert_not_called()
+
+    def test_qwen4_resumes_without_creating_or_touching_default_tunnel(self):
+        with self.qwen4(), patch.object(vast, "STATE_DIR", self.temp.name):
+            identity = os.path.join(self.temp.name, "identity")
+            Path(identity).touch()
+            state = {"id": 42, "label": "opencode-qwen4-example", "identity": identity}
+            detail = dict(state, gpu_name="RTX PRO 5000", num_gpus=1, gpu_ram=48935,
+                          image_uuid=vast.IMAGE_UUID, image_runtype=vast.IMAGE_RUNTYPE,
+                          onstart=vast.ONSTART, ssh_host="example.org", ssh_port=22)
+            with patch.object(vast, "require_key", return_value="key"), \
+                 patch.object(vast, "existing_state", return_value=state), \
+                 patch.object(vast, "api") as api, \
+                 patch.object(vast, "wait_running", return_value=detail), \
+                 patch.object(vast, "recover_pinned_host_key", return_value="/known"), \
+                 patch.object(vast, "start_tunnel") as tunnel, \
+                 patch.object(vast, "wait_endpoint"), \
+                 patch.object(vast, "validate_inference"):
+                vast.cmd_up(None)
+                api.assert_not_called()
+                tunnel.assert_called_once()
+                self.assertEqual(vast.TUNNEL_UNIT, "vast-emergency-qwen4-tunnel.service")
+
+    def test_qwen4_down_only_stops_qwen4_unit(self):
+        with self.qwen4(), patch.object(vast, "STATE_DIR", self.temp.name):
+            state = {"id": 42, "label": "opencode-qwen4-example"}
+            vast.write_state(state)
+            with patch.object(vast, "require_key", return_value="key"), \
+                 patch.object(vast, "complete_listing", return_value=[]), \
+                 patch.object(vast, "stop_units") as stop:
+                vast.cmd_down(None)
+                stop.assert_called_once_with(["vast-emergency-qwen4-tunnel.service"])
 
     def test_uncertain_create_blocks_duplicate(self):
         identity = os.path.join(self.temp.name, "identity")

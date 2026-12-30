@@ -52,6 +52,49 @@ TRANSFER_TB = {"download": 0.060, "upload": 0.002}
 TUNNEL_UNIT = "vast-emergency-tunnel.service"
 STATE_DIR = os.path.join("~", ".local", "state", "vast-emergency")
 KNOWN_HOSTS = "vast-pilot-known-hosts"  # inside $XDG_RUNTIME_DIR
+FINGERPRINT_FILE = "vast-pilot-hostkey"
+MODEL_REF = "vast-emergency/qwen"
+QWEN4 = False
+QWEN4_MAX_FIRST_HOUR = 1.0
+QWEN4_MIN_CUDA = 13.2  # image manifest NVIDIA_REQUIRE_CUDA; review with image bumps
+# Bump note: verify the Qwen4 vLLM recipe, NVFP4 QSA support on SM120, image
+# manifest and model revision together; rerun the two-session capacity test.
+QWEN4_MODEL = "RadixArk/Qwen4-35B-A3B-NVFP4"
+QWEN4_REVISION = "b5e5f103d0413640b83981af5b9cb932fd0e6d53"
+QWEN4_IMAGE = (
+    "vllm/vllm-openai:nightly"
+    "@sha256:ce45dd793a54d8e74a5ff4d705ec2ae56017f310834156f297318d966d821cec"
+)
+QWEN4_ONSTART = (
+    "mkdir -p /workspace; export HF_HOME=/workspace/hf; nohup vllm serve "
+    + QWEN4_MODEL + " --revision " + QWEN4_REVISION
+    + " --tokenizer-revision " + QWEN4_REVISION
+    + " --host 127.0.0.1 --port 8000 --trust-remote-code --tensor-parallel-size 1"
+    " --max-model-len 65536 --max-num-seqs 2 --max-num-batched-tokens 4096"
+    " --gpu-memory-utilization 0.90 --kv-cache-dtype nvfp4"
+    " --attention-config.indexer_kv_dtype fp8"
+    " --engram-config '{\"cpu_offload\":true}' --language-model-only"
+    " --enable-prefix-caching --enable-auto-tool-choice"
+    " --tool-call-parser qwen4 --reasoning-parser qwen4"
+    " > /workspace/vllm.log 2>&1 </dev/null &"
+)
+
+
+def use_qwen4():
+    """Select a completely separate lifecycle namespace before any I/O."""
+    global QWEN4, IMAGE_UUID, MODEL, GPU_NAME, MIN_VRAM_MIB, DISK_GB, ONSTART
+    global LABEL_PREFIX, TUNNEL_LOCAL_PORT, TUNNEL_UNIT, STATE_DIR, KNOWN_HOSTS
+    global FINGERPRINT_FILE, MODEL_REF
+    QWEN4 = True
+    IMAGE_UUID, MODEL, GPU_NAME = QWEN4_IMAGE, QWEN4_MODEL, "RTX PRO 5000"
+    MIN_VRAM_MIB, DISK_GB, ONSTART = 31000, 100, QWEN4_ONSTART
+    LABEL_PREFIX = "opencode-qwen4-"
+    TUNNEL_LOCAL_PORT = 18992
+    TUNNEL_UNIT = "vast-emergency-qwen4-tunnel.service"
+    STATE_DIR = os.path.join("~", ".local", "state", "vast-emergency-qwen4")
+    KNOWN_HOSTS = "vast-qwen4-known-hosts"
+    FINGERPRINT_FILE = "vast-qwen4-hostkey"
+    MODEL_REF = "vast-emergency/qwen4"
 
 
 def cost_estimate(elapsed_hours, first_hour, hourly):
@@ -119,6 +162,39 @@ def select_l40s(offers):
     return [best] if best else []
 
 
+def select_qwen4(offers):
+    """Screen unproven candidates, preferring 48 GB before 32 GB."""
+    selected = []
+    for offer in offers if isinstance(offers, list) else []:
+        if not isinstance(offer, dict):
+            continue
+        gpu = offer.get("gpu_name")
+        vram = offer.get("gpu_ram")
+        host = offer.get("cpu_ram")
+        cuda = offer.get("cuda_max_good")
+        disk = offer.get("disk_space")
+        reliability = offer.get("reliability")
+        ports = offer.get("direct_port_count")
+        offer_id = offer.get("id")
+        numbers = (vram, host, cuda, disk, reliability, ports)
+        if any(isinstance(n, bool) or not isinstance(n, (int, float))
+               or not math.isfinite(n) for n in numbers):
+            continue
+        tier = 0 if gpu == "RTX PRO 5000" and 48000 <= vram <= 52000 else (
+            1 if gpu == "RTX 5090" and 31000 <= vram <= 35000 else None)
+        first, hourly = first_hour_estimate(offer), price_of(offer)
+        if (tier is None or host < 65536 or cuda < QWEN4_MIN_CUDA or disk < DISK_GB
+                or reliability < 0.985 or ports <= 2
+                or offer.get("cpu_arch") not in ("amd64", "x86_64")
+                or offer.get("num_gpus") != 1 or offer.get("rentable") is not True
+                or offer.get("verification") != "verified"
+                or isinstance(offer_id, bool) or not isinstance(offer_id, int) or offer_id <= 0
+                or first is None or hourly is None or first > QWEN4_MAX_FIRST_HOUR):
+            continue
+        selected.append((tier, first, hourly, offer_id, offer))
+    return [item[-1] for item in sorted(selected, key=lambda item: item[:-1])]
+
+
 def launch_body(label):
     return {
         "image": IMAGE_UUID,
@@ -130,7 +206,7 @@ def launch_body(label):
 
 
 def search_query():
-    return {
+    query = {
         "type": "ondemand",
         "num_gpus": {"eq": 1},
         "rentable": {"eq": True},
@@ -144,6 +220,12 @@ def search_query():
         "limit": 100,
         "order": [["dph_total", "asc"]],
     }
+    if QWEN4:
+        query.update({"gpu_name": {"in": ["RTX PRO 5000", "RTX 5090"]},
+                      "cpu_ram": {"gte": 65536},
+                      "cuda_max_good": {"gte": QWEN4_MIN_CUDA},
+                      "dph_total": {"lte": QWEN4_MAX_FIRST_HOUR}, "limit": 500})
+    return query
 
 
 def state_path(name):
@@ -340,7 +422,7 @@ def accept_host_key(host, port):
     if len(lines) != 1:
         raise SystemExit("expected exactly one host key, got %d" % len(lines))
     line = lines[0]
-    fingerprint_file = os.path.join(runtime_dir(), "vast-pilot-hostkey")
+    fingerprint_file = os.path.join(runtime_dir(), FINGERPRINT_FILE)
     with open(fingerprint_file, "w") as f:
         f.write(line + "\n")
     os.chmod(fingerprint_file, 0o600)
@@ -465,7 +547,7 @@ def wait_endpoint():
 
 def validate_inference():
     result = subprocess.run(
-        ["opencode", "run", "--archived", "-m", "vast-emergency/qwen",
+        ["opencode", "run", "--archived", "-m", MODEL_REF,
          "Reply with the single word READY."],
         capture_output=True, text=True, check=True)
     if not re.search(r"\bREADY\b", result.stdout):
@@ -522,15 +604,15 @@ def cmd_check(args):
     key = require_key()
     raw = api(key, "POST", "/bundles/", search_query())
     offers = raw.get("offers") if isinstance(raw, dict) else None
-    picked = select_l40s(offers)
+    picked = select_qwen4(offers) if QWEN4 else select_l40s(offers)
     if not picked:
-        raise SystemExit("no eligible single-L40S offer matched the pinned "
-                         "requirements right now; try again later")
+        raise SystemExit("no eligible offer matched the pinned requirements and budget; "
+                         "nothing rented")
     offer = picked[0]
     price = price_of(offer)
     first = first_hour_estimate(offer)
-    print("cheapest eligible offer %d: $%.4f/hour, first hour ~$%.4f"
-          % (offer["id"], price, first))
+    print("%s eligible offer %d: $%.4f/hour, first hour ~$%.4f"
+          % ("preferred" if QWEN4 else "cheapest", offer["id"], price, first))
     print("   reliability %.3f, %s" % (offer.get("reliability", 0),
                                        offer.get("geolocation", "?")))
     body = launch_body("<new label>")
@@ -616,12 +698,19 @@ def compatible(detail, state):
     if detail.get("id") != state["id"] or detail.get("label") != state["label"] \
             or not state["label"].startswith(LABEL_PREFIX):
         raise ValueError("instance identity mismatch")
-    expected = {"gpu_name": GPU_NAME, "num_gpus": 1, "image_uuid": IMAGE_UUID,
+    expected = {"num_gpus": 1, "image_uuid": IMAGE_UUID,
                 "image_runtype": IMAGE_RUNTYPE, "onstart": ONSTART}
+    if not QWEN4:
+        expected["gpu_name"] = GPU_NAME
     if any(detail.get(k) != value for k, value in expected.items()) \
             or not isinstance(detail.get("gpu_ram"), (int, float)) \
             or detail["gpu_ram"] < MIN_VRAM_MIB:
         raise ValueError("recorded instance is incompatible; no replacement was rented")
+    if QWEN4 and not (
+        detail.get("gpu_name") == "RTX PRO 5000" and 48000 <= detail["gpu_ram"] <= 52000
+        or detail.get("gpu_name") == "RTX 5090" and 31000 <= detail["gpu_ram"] <= 35000
+    ):
+        raise ValueError("recorded Qwen4 GPU is incompatible; no replacement was rented")
 
 
 def cmd_up(_args):
@@ -630,9 +719,10 @@ def cmd_up(_args):
     if state is None:
         identity = os.path.expanduser("~/.ssh/id_ed25519")
         raw = api(key, "POST", "/bundles/", search_query())
-        offers = select_l40s(raw.get("offers") if isinstance(raw, dict) else None)
+        rows = raw.get("offers") if isinstance(raw, dict) else None
+        offers = select_qwen4(rows) if QWEN4 else select_l40s(rows)
         if not offers:
-            raise ValueError("no eligible L40S offer; nothing rented")
+            raise ValueError("no eligible offer; nothing rented")
         offer = offers[0]
         hourly, first = price_of(offer), first_hour_estimate(offer)
         label = make_label()
@@ -716,8 +806,11 @@ def main(argv=None):
             ("check", "cheapest L40S offer and launch body; spends nothing"),
             ("up", "resume or rent the pilot and test inference"),
             ("down", "delete the recorded pilot and confirm absence")):
-        sub.add_parser(name, help=help_text)
+        sub.add_parser(name, help=help_text).add_argument(
+            "--qwen4", action="store_true", help="use the isolated Qwen4 pilot")
     args = parser.parse_args(argv)
+    if args.qwen4:
+        use_qwen4()
     handlers = {"status": cmd_status, "check": cmd_check, "up": cmd_up, "down": cmd_down}
     if args.command in ("up", "down"):
         directory = os.path.expanduser(STATE_DIR)
