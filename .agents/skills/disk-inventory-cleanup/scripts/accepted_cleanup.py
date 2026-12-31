@@ -1,0 +1,259 @@
+"""Approved repository cleanup and separately approved legacy recovery purge."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+from types import SimpleNamespace
+
+import clean
+import inventory
+
+POLICY = "Repository paths and contents are not revalidated; data may be irrecoverably deleted."
+
+
+def recovery_row(tree, timestamp):
+    """Record metadata of one recovery tree; never read the recovered contents."""
+    tree = Path(tree)
+    entries = []
+    size = 0
+    evidence = []
+    device = tree.lstat().st_dev
+
+    def visit(path):
+        nonlocal size, evidence
+        st = path.lstat()
+        if (stat.S_ISLNK(st.st_mode) or st.st_dev != device or path.is_mount() or
+                (stat.S_ISDIR(st.st_mode) and st.st_ino == 256)):
+            raise ValueError("recovery contains symlink, mount or possible Btrfs subvolume")
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise ValueError("recovery contains unsupported file type")
+        rel = path.relative_to(tree).as_posix()
+        if stat.S_ISREG(st.st_mode):
+            size += st.st_size
+            name = path.name.lower()
+            if ("cleanup" in name and name.endswith(".md")) or name.endswith((".jsonl", ".log")):
+                evidence.append(rel)
+        entries.append([rel, st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink, st.st_size,
+                        st.st_mtime_ns, st.st_ctime_ns])
+
+    visit(tree)
+    for directory, dirs, files in os.walk(tree, followlinks=False,
+                                          onerror=lambda error: (_ for _ in ()).throw(error)):
+        dirs.sort()
+        parent = Path(directory)
+        for name in sorted(dirs + files):
+            visit(parent / name)
+    fingerprint = hashlib.sha256(json.dumps(entries, ensure_ascii=True).encode()).hexdigest()
+    return {"path": str(tree), "timestamp": timestamp,
+            "expired": time.time() >= timestamp + 15 * 86400,
+            "logical_bytes": size, "fingerprint": fingerprint, "evidence": evidence}
+
+
+def preserve_evidence(tree, paths, run):
+    """Copy evidence out of an approved tree, verifying source stability."""
+    if not paths:
+        return None
+    destination = Path(tempfile.mkdtemp(prefix="evidence-", dir=run))
+    for name in paths:
+        relative = Path(name)
+        if relative.is_absolute() or any(part in ("", ".", "..") for part in relative.parts):
+            raise ValueError("invalid evidence path")
+        source = tree / relative
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        source_fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            before = os.fstat(source_fd)
+            if not stat.S_ISREG(before.st_mode):
+                raise ValueError("evidence is not a regular file")
+            out_fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(os.dup(source_fd), "rb") as inp, os.fdopen(out_fd, "wb") as out:
+                source_hash = hashlib.sha256()
+                while chunk := inp.read(1024 * 1024):
+                    source_hash.update(chunk)
+                    out.write(chunk)
+                out.flush()
+                os.fsync(out.fileno())
+            after = os.fstat(source_fd)
+            if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise ValueError("evidence changed while copying")
+            if target.stat().st_size != before.st_size:
+                raise ValueError("evidence copy has wrong size")
+            with target.open("rb") as copied:
+                if hashlib.file_digest(copied, "sha256").digest() != source_hash.digest():
+                    raise ValueError("evidence copy differs")
+            parent = target.parent
+            while parent.is_relative_to(destination):
+                parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    os.fsync(parent_fd)
+                finally:
+                    os.close(parent_fd)
+                if parent == destination:
+                    break
+                parent = parent.parent
+        finally:
+            os.close(source_fd)
+    return str(destination)
+
+
+def make_plan(roots, recovery_roots, gc_project):
+    home = Path.home().resolve()
+    repos, excluded, outside, errors = inventory.discover(roots, home)
+    recovery = []
+    for root in recovery_roots:
+        ctx = SimpleNamespace(state=root, run=root / ".never-the-current-run")
+        for tree, timestamp in clean.recovery_trees(ctx):
+            try:
+                recovery.append({**recovery_row(tree, timestamp), "root": str(root)})
+            except (OSError, ValueError) as exc:
+                recovery.append({"path": str(tree), "blocked": str(exc)})
+    collectors = []
+    if gc_project:
+        if gc_project not in repos or not (gc_project / "devenv.nix").is_file():
+            raise ValueError("collector project must be a discovered devenv repository")
+        collectors = [{"project": str(gc_project),
+                       "commands": [["devenv", "gc"], ["nix-collect-garbage", "-d"]]}]
+    return {"version": 2, "risk": POLICY, "repositories": [str(p) for p in repos],
+            "recovery": recovery, "collectors": collectors, "discovery_errors": errors,
+            "excluded": excluded, "worktrees_outside_scope": outside}
+
+
+def apply(plan, state):
+    if plan.get("version") != 2:
+        raise ValueError("unsupported plan version")
+    if plan.get("discovery_errors"):
+        raise ValueError("plan has discovery errors")
+    state = state.expanduser().absolute()
+    if state.resolve() != state:
+        raise ValueError("state directory contains a symlink")
+    for target in list(plan["repositories"]) + [row["path"] for row in plan["recovery"]]:
+        target = Path(target).absolute()
+        if state == target or state.is_relative_to(target) or target.is_relative_to(state):
+            raise ValueError("state directory overlaps a cleanup target")
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    mode = state.lstat()
+    if not stat.S_ISDIR(mode.st_mode) or mode.st_uid != os.getuid() or stat.S_IMODE(mode.st_mode) & 0o077:
+        raise ValueError("state directory is not private")
+    run = Path(tempfile.mkdtemp(prefix="cleanup-", dir=state))
+    results = []
+    fd = os.open(run / "report.jsonl", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as journal:
+        def record(row):
+            journal.write(json.dumps(row, ensure_ascii=True) + "\n")
+            journal.flush()
+            os.fsync(journal.fileno())
+
+        record({"event": "start", "risk": POLICY})
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        for repo in plan["repositories"]:
+            command = ["git", "clean", "-fdx", "-e", ".env.local"]
+            record({"event": "clean_begin", "repo": repo, "command": command})
+            try:
+                proc = subprocess.run(command, cwd=repo, env=env, capture_output=True, text=True,
+                                      errors="replace", check=False)
+                row = {"repo": repo, "result": "cleaned" if proc.returncode == 0 else "failed",
+                       "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+            except OSError as exc:
+                row = {"repo": repo, "result": "failed", "error": str(exc)}
+            record({"event": "clean_finish", **row})
+            results.append({k: v for k, v in row.items() if k not in ("stdout", "stderr")})
+        for item in plan["recovery"]:
+            path = Path(item["path"])
+            record({"event": "purge_begin", "path": str(path)})
+            try:
+                if "blocked" in item:
+                    raise ValueError(item["blocked"])
+                root = Path(item["root"])
+                if (not root.is_absolute() or root.resolve() != root or
+                        not path.is_absolute() or path.resolve() != path or
+                        path == root or not path.is_relative_to(root) or
+                        not path.name.startswith(("recovery", "full-clean-recovery")) or
+                        not (path / "repos").is_dir()):
+                    raise ValueError("recovery target outside approved root")
+                current = recovery_row(path, item["timestamp"])
+                if current["fingerprint"] != item["fingerprint"]:
+                    raise ValueError("recovery changed after planning")
+                evidence = preserve_evidence(path, current["evidence"], run)
+                if recovery_row(path, item["timestamp"])["fingerprint"] != item["fingerprint"]:
+                    raise ValueError("recovery changed while preserving evidence")
+                if evidence:
+                    record({"event": "evidence_preserved", "tree": str(path), "destination": evidence})
+                shutil.rmtree(path)
+                row = {"tree": str(path), "result": "purged", "evidence": evidence}
+            except (OSError, ValueError, KeyError) as exc:
+                row = {"tree": str(path), "result": "skipped", "reason": str(exc)}
+            record({"event": "purge_finish", **row})
+            results.append(row)
+        for collector in plan["collectors"]:
+            project = Path(collector["project"])
+            commands = [["devenv", "gc"], ["nix-collect-garbage", "-d"]]
+            if (collector["commands"] != commands or str(project) not in plan["repositories"] or
+                    any(row["result"] in ("failed", "skipped") for row in results) or
+                    clean.active_builds() or clean.process_activity(project)):
+                row = {"result": "skipped", "reason": "collector blocked by plan or activity"}
+                record({"event": "collectors_skipped", **row})
+                results.append(row)
+                continue
+            for command in commands:
+                record({"event": "collector_begin", "project": str(project), "command": command})
+                try:
+                    proc = subprocess.run(command, cwd=project, env=env, capture_output=True, text=True,
+                                          errors="replace", check=False)
+                    row = {"collector": command, "result": "completed" if proc.returncode == 0 else "failed",
+                           "returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+                except OSError as exc:
+                    row = {"collector": command, "result": "failed", "error": str(exc)}
+                record({"event": "collector_finish", **row})
+                results.append({k: v for k, v in row.items() if k not in ("stdout", "stderr")})
+                if row["result"] != "completed":
+                    break
+        record({"event": "finish", "results": results})
+    results.append({"result": "report", "path": str(run / "report.jsonl")})
+    return results
+
+
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    parser.add_argument("--root", action="append", type=Path)
+    parser.add_argument("--recovery-root", action="append", type=Path)
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--gc-project", type=Path)
+    parser.add_argument("--state-dir", type=Path, default=Path(os.environ.get(
+        "XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "disk-inventory-cleanup" / "cleanup")
+    args = parser.parse_args(argv)
+    try:
+        if args.apply:
+            if not args.plan or args.root or args.recovery_root or args.gc_project:
+                parser.error("--apply requires --plan and does not accept planning options")
+            plan = json.loads(args.plan.read_bytes())
+            result = apply(plan, args.state_dir.expanduser())
+            print(json.dumps({"results": result}, ensure_ascii=True))
+            return 2 if any(row["result"] in ("failed", "skipped") for row in result) else 0
+        if args.plan:
+            parser.error("--plan is only valid with --apply")
+        home = Path.home().resolve()
+        roots = args.root or [p for p in (home / "Sources", home / "Documents") if p.is_dir()]
+        roots = [p.expanduser().absolute() for p in roots]
+        if not roots or any(not p.is_dir() or p.resolve() != p or p == home or home not in p.parents
+                            or p.is_mount() for p in roots):
+            raise ValueError("root must be a real, non-mounted directory below HOME")
+        recovery_roots = [p.expanduser().absolute() for p in (args.recovery_root or [])]
+        if any(not p.is_dir() or p.resolve() != p or p == home or home not in p.parents
+               or p.is_mount() for p in recovery_roots):
+            raise ValueError("recovery root must be a real, non-mounted directory below HOME")
+        payload = make_plan(roots, recovery_roots, args.gc_project)
+        print(json.dumps(payload, indent=2, ensure_ascii=True))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))

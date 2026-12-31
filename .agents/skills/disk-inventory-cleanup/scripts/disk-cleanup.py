@@ -701,4 +701,5 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import accepted_cleanup
+    sys.exit(accepted_cleanup.main())

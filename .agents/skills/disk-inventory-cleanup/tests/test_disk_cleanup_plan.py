@@ -552,8 +552,8 @@ class PlanTest(unittest.TestCase):
             result = subprocess.run([*cmd, "--dry-run", "--root", str(home / "Sources")],
                                     env=env, capture_output=True, text=True, check=True)
             payload = json.loads(result.stdout)
-            self.assertEqual(payload["repositories"][0]["candidates"][0]["bytes"], 9)
-            self.assertEqual(payload["estimated_removable_logical_bytes"], 0)
+            self.assertEqual(payload["version"], 2)
+            self.assertEqual(payload["repositories"], [str(repo)])
             self.assertEqual(data.read_text(), "generated")
             applied = subprocess.run([*cmd, "--apply"], env=env, capture_output=True)
             self.assertNotEqual(applied.returncode, 0)
