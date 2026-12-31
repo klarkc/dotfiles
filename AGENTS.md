@@ -33,8 +33,9 @@
 ## Disk cleanup: accepted race risk
 
 For the `disk-inventory-cleanup` skill, the operator accepts repository cleanup
-without plan hashes or revalidation of host, repository identity, activity or
-contents. Require approval of the listed repository paths before execution;
+without plan hashes or revalidation of host, repository identity or contents.
+Skip repositories with recent or ongoing activity unless the operator approves
+an explicit opt-out. Require approval of the listed repository paths before execution;
 run `git clean -fdx -e '.env.local'` once per approved repository. This
 preserves `.env.local` but may irrecoverably remove other changes, including
 changes made after approval. Legacy recovery-tree purges require their own
