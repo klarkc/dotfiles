@@ -130,8 +130,14 @@ statistical guarantee.
 
 ## Deliverable
 
-Give the user a prioritized, implementable plan grounded in evidence. For each
-proposed change include the failure mode, exact tracked paths and section,
+In the same response as the review, proactively give the user the complete,
+prioritized, implementable plan for every improvement justified by the evidence.
+Do not merely mention a finding, refer to a private report, or wait for the user
+to ask for the plan. A partial review can still justify a plan; clearly separate
+proven findings from hypotheses and state the coverage limitations. If no
+improvement is justified, explicitly say so instead of inventing a plan.
+
+For each proposed change include the failure mode, exact tracked paths and section,
 complete proposed instruction wording or concrete code behavior and integration
 point, dependencies and commit order, commands, positive and negative
 regression cases, and acceptance criteria. Compare proposed instructions with
