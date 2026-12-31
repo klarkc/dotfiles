@@ -33,11 +33,18 @@ def normalized_digest(text: str) -> str:
     return writer.checksum(writer.normalized_memory_text(text).encode())
 
 
+def validate_store_values(logical_key: str, text: str) -> None:
+    """Validate types before deriving a request ID or touching storage."""
+    if not isinstance(logical_key,str) or not KEY_RE.fullmatch(logical_key):
+        raise writer.InvalidInputError("A stable, shared semantic key is required")
+    if not isinstance(text,str):
+        raise writer.InvalidInputError("Memory text must be a string")
+
+
 def validate(harness: str, logical_key: str, text: str, request_id: str) -> dict:
     if harness not in ALLOWED:
         raise ValueError("Unsupported trusted tool adapter")
-    if not isinstance(logical_key,str) or not KEY_RE.fullmatch(logical_key):
-        raise ValueError("A stable, shared semantic key is required")
+    validate_store_values(logical_key,text)
     if not isinstance(request_id,str) or not REQUEST_RE.fullmatch(request_id):
         raise ValueError("Invalid idempotency request ID")
     digest=normalized_digest(text) if isinstance(text,str) else ""
@@ -339,5 +346,6 @@ def search_memories(memory: Path, sidecar: Path, query: str) -> dict:
 
 def stable_request_id(harness: str, logical_key: str, text: str) -> str:
     """Tool adapter derives replay identity; caller need not invent one."""
+    validate_store_values(logical_key,text)
     digest=normalized_digest(text)
     return hashlib.sha256((harness+"\0"+logical_key+"\0"+digest).encode()).hexdigest()[:40]

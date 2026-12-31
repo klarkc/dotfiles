@@ -222,6 +222,8 @@ class StageAgentMCP:
                 name=params["name"]
                 args=params["arguments"]
                 if not isinstance(args,dict):
+                    if name=="optmem_store":
+                        raise w.InvalidInputError("Invalid store arguments")
                     raise ValueError("Invalid tool arguments")
                 if name=="optmem_search":
                     if set(args)!={"query"}:
@@ -235,7 +237,7 @@ class StageAgentMCP:
                     content=json.dumps(outcome,sort_keys=True,ensure_ascii=False)
                 elif name=="optmem_store":
                     if set(args)!={"memory_key","text"}:
-                        raise ValueError("Only fixed memory_key and text permitted")
+                        raise w.InvalidInputError("Only fixed memory_key and text permitted")
                     key=args["memory_key"]
                     text=args["text"]
                     rid=agent_store.stable_request_id(self.harness,key,text)

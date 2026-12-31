@@ -151,6 +151,40 @@ class AgentMCPTests(unittest.TestCase):
         self.assertNotIn("synthetic disk failure",text)
         self.assertEqual(w.log_count(self.memory),0)
 
+    def test_store_invalid_arguments_are_not_operational_failures(self):
+        a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
+        valid="Synthetic durable test memory"
+        cases=[
+            {"memory_key":"BAD KEY","text":valid},
+            {"memory_key":42,"text":valid},
+            {"memory_key":"synthetic.key","text":42},
+            {"memory_key":"synthetic.key"},
+            {"memory_key":"synthetic.key","text":valid,"extra":"private-marker"},
+            [],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                out=a.dispatch(rpc("optmem_store",args))["result"]
+                self.assertTrue(out["isError"])
+                message=out["content"][0]["text"]
+                self.assertIn("invalid input",message)
+                self.assertNotIn("unconfirmed",message)
+                self.assertNotIn("private-marker",message)
+        self.assertEqual(w.log_count(self.memory),0)
+
+    def test_pending_failure_after_write_is_unconfirmed_and_retry_is_safe(self):
+        a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
+        with mock.patch.object(a.reader,"pending",side_effect=OSError("private detail")):
+            result=self.store(a)["result"]
+        self.assertTrue(result["isError"])
+        self.assertIn("write unconfirmed",result["content"][0]["text"])
+        self.assertNotIn("private detail",result["content"][0]["text"])
+        self.assertEqual(w.log_count(self.memory),1)
+        retry=self.store(a)["result"]
+        self.assertFalse(retry["isError"])
+        self.assertIn("ALREADY_PRESENT #0",retry["content"][0]["text"])
+        self.assertEqual(w.log_count(self.memory),1)
+
     def test_alias_and_normalized_text(self):
         a=m.StageAgentMCP(self.memory,self.sidecar,"opencode")
         b=m.StageAgentMCP(self.memory,self.sidecar,"zeroclaw")

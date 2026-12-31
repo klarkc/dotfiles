@@ -254,6 +254,17 @@ class AgentStoreTests(unittest.TestCase):
             w.safe_input("agent-memory:synthetic.categorised",multiline,
                          {**ctx,"normalized_sha256":a.normalized_digest(multiline)})
 
+    def test_invalid_values_are_typed_before_request_id_or_write(self):
+        for key,text in [("BAD KEY","Synthetic durable memory"),
+                         (42,"Synthetic durable memory"),
+                         ("synthetic.key",42)]:
+            with self.subTest(key=key,text=text):
+                with self.assertRaises(w.InvalidInputError):
+                    a.stable_request_id("opencode",key,text)
+                with self.assertRaises(w.InvalidInputError):
+                    self.store(key=key,text=text)
+        self.assertEqual(self.count(),0)
+
     def test_manual_out_of_band_log_change_fails_closed(self):
         self.store()
         with (self.memory/"LOG.txt").open("r+b") as f:
