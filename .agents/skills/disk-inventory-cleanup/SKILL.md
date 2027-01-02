@@ -45,7 +45,10 @@ By default the planner skips repositories with ongoing activity or changes in
 the last 24 hours; it checks tracked, untracked and ignored paths by metadata,
 without reading working-file contents. The executor rechecks activity before
 each clean and records every skip and its reason. Incomplete activity
-visibility also causes a skip. `--active-window-hours <hours>` changes the
+visibility for a same-user process or an unknown process owner also causes a
+skip. Permission-denied details of processes belonging only to other users
+are excluded from process inspection; activity by those processes can be
+missed. `--active-window-hours <hours>` changes the
 lookback; zero disables only the time window, not ongoing activity checks.
 `--include-active` disables both checks and must be visible in the approved
 plan. These options are supplied when planning, not applying.

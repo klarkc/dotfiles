@@ -430,6 +430,21 @@ def process_activity(p):
         if pid.name == me:
             continue
         try:
+            status = (pid / 'status').read_text()
+            uid_lines = [line for line in status.splitlines() if line.startswith('Uid:')]
+            if len(uid_lines) != 1:
+                return 'process visibility incomplete: process ' + pid.name
+            uid_fields = uid_lines[0].split()[1:]
+            if len(uid_fields) != 4 or not all(field.isdecimal() for field in uid_fields):
+                return 'process visibility incomplete: process ' + pid.name
+            same_user = str(os.geteuid()) in uid_fields
+        except FileNotFoundError:
+            if pid.exists():
+                return 'process visibility incomplete: process ' + pid.name
+            continue
+        except OSError:
+            return 'process visibility incomplete: process ' + pid.name
+        try:
             if under(pathlib.Path(os.readlink(pid / 'cwd')), p):
                 return 'process cwd ' + pid.name
             for fd in (pid / 'fd').iterdir():
@@ -440,6 +455,9 @@ def process_activity(p):
                 return 'command line ' + pid.name
         except FileNotFoundError:
             if pid.exists():
+                return 'process visibility incomplete: process ' + pid.name
+        except PermissionError:
+            if same_user:
                 return 'process visibility incomplete: process ' + pid.name
         except OSError:
             return 'process visibility incomplete: process ' + pid.name

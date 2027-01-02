@@ -17,6 +17,21 @@ import inventory
 POLICY = "Repository identity and contents are not revalidated; data may be irrecoverably deleted."
 
 
+def is_btrfs_subvolume(path, entry):
+    """Btrfs subvolume roots use inode 256; other filesystems may also use it."""
+    if not stat.S_ISDIR(entry.st_mode) or entry.st_ino != 256:
+        return False
+    try:
+        result = subprocess.run(["stat", "-f", "-c", "%T", "--", str(path)],
+                                capture_output=True, text=True, check=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError("cannot verify recovery filesystem type") from exc
+    kind = result.stdout.strip()
+    if not kind or kind.startswith("UNKNOWN"):
+        raise ValueError("cannot verify recovery filesystem type")
+    return kind == "btrfs"
+
+
 def recovery_row(tree, timestamp):
     """Record metadata of one recovery tree; never read the recovered contents."""
     tree = Path(tree)
@@ -29,7 +44,7 @@ def recovery_row(tree, timestamp):
         nonlocal size, evidence
         st = path.lstat()
         if (stat.S_ISLNK(st.st_mode) or st.st_dev != device or path.is_mount() or
-                (stat.S_ISDIR(st.st_mode) and st.st_ino == 256)):
+                is_btrfs_subvolume(path, st)):
             raise ValueError("recovery contains symlink, mount or possible Btrfs subvolume")
         if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
             raise ValueError("recovery contains unsupported file type")

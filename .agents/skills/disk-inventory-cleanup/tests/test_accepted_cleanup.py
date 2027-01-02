@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+import stat
 from pathlib import Path
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+from types import SimpleNamespace
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -24,6 +26,17 @@ def fixture_plan(repositories=(), recovery=(), collectors=None):
 
 
 class AcceptedCleanupTest(unittest.TestCase):
+    def test_inode_256_requires_btrfs_before_blocking_subvolume(self):
+        entry = SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_ino=256)
+        with mock.patch.object(policy.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "tmpfs\n", "")
+            self.assertFalse(policy.is_btrfs_subvolume(Path("/fixture"), entry))
+            run.return_value = subprocess.CompletedProcess([], 0, "btrfs\n", "")
+            self.assertTrue(policy.is_btrfs_subvolume(Path("/fixture"), entry))
+            run.side_effect = subprocess.CalledProcessError(1, "stat")
+            with self.assertRaises(ValueError):
+                policy.is_btrfs_subvolume(Path("/fixture"), entry)
+
     def test_recent_ignored_file_marks_repository_active(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
